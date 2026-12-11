@@ -523,6 +523,12 @@ class _ConfigData:
     ENTITY_CACHE_MAX_SIZE: int
     PROCESSED_HASHES_MAX_SIZE: int
     GC_INTERVAL: int
+    # v18.0.0: عتبة التنبيه الإداري للذاكرة (MB).
+    #   0 = تلقائي (مستحسن) — يُشتق من حد memory_guard × نسبة التحذير 70%
+    #   (480×0.70 = 336MB) بحيث يتوافق التنبيه مع طبقة الإنفاذ الحقيقية
+    #   دائماً. القيمة القديمة 256 كانت تحت الاستهلاك الأساسي الثابت
+    #   (~284MB) فتسببت بتنبيهات كل 10 دقائق بلا أي إجراء فعلي.
+    #   قيمة موجبة صريحة من env تُحترم كما هي (override يدوي).
     MEMORY_THRESHOLD_MB: int
 
     # ── Dead Letter ──
@@ -763,6 +769,10 @@ class _ConfigData:
     ACTIVITY_ADMIN_ALERTS_ENABLED: bool
     ACTIVITY_IDLE_ALERT_MINUTES: int
     ACTIVITY_ADMIN_ALERT_COOLDOWN_SECONDS: int
+    # v18.0.0: فاصل التذكير أثناء بقاء حالة الذاكرة العالية (بعد تنبيه
+    # الدخول) — يمنع تكرار التنبيه كل 10 دقائق ويستبدله بتذكير ساعي
+    # ما دامت الحالة مستمرة بلا تغيّرseverity.
+    ACTIVITY_MEMORY_ALERT_REMINDER_SECONDS: int
 
 # =============================================================================
 # Config Builder v14.5.1
@@ -1055,7 +1065,10 @@ class Config:
             ENTITY_CACHE_MAX_SIZE=SecretManager.get_int("ENTITY_CACHE_MAX_SIZE", 1500, required=False),
             PROCESSED_HASHES_MAX_SIZE=SecretManager.get_int("PROCESSED_HASHES_MAX_SIZE", 8000, required=False),
             GC_INTERVAL=SecretManager.get_int("GC_INTERVAL", 60, required=False),
-            MEMORY_THRESHOLD_MB=SecretManager.get_int("MEMORY_THRESHOLD_MB", 256, required=False),
+            # v18.0.0: 0 = تلقائي — العتبة تُشتق من memory_guard (limit×0.70)
+            # بدل قيمة 256 الثابتة التي كانت تحت الاستهلاك الأساسي (~284MB)
+            # فتطلق تنبيهاً كل 10 دقائق بلا سبب فعلي. env صريح يُحترم.
+            MEMORY_THRESHOLD_MB=SecretManager.get_int("MEMORY_THRESHOLD_MB", 0, required=False),
             # ========== Dead Letter ==========
             DEAD_LETTER_MAX_RETRIES=SecretManager.get_int("DEAD_LETTER_MAX_RETRIES", 5, required=False),
             DEAD_LETTER_RETRY_DELAY=SecretManager.get_float("DEAD_LETTER_RETRY_DELAY", 2.0, required=False),
@@ -1171,6 +1184,9 @@ class Config:
             ),
             ACTIVITY_ADMIN_ALERT_COOLDOWN_SECONDS=SecretManager.get_int(
                 "ACTIVITY_ADMIN_ALERT_COOLDOWN_SECONDS", 600, required=False
+            ),
+            ACTIVITY_MEMORY_ALERT_REMINDER_SECONDS=SecretManager.get_int(
+                "ACTIVITY_MEMORY_ALERT_REMINDER_SECONDS", 3600, required=False
             ),
             # ========== Prefilter ==========
             PREFILTER_ENABLED=SecretManager.get_bool("PREFILTER_ENABLED", True),
@@ -1362,7 +1378,7 @@ class Config:
 #     الحدث الطازج يُسلّم متأخراً بدل إسقاطه (قتل نمط stale_dropped_
 #     queue_wait=285 أسقاط من بوت حي). فوق التشبع يبقى صمام القبول
 #     عند الالتقاط هو الحارس (تكلفة صفر كما v15.4.1).
-BOT_VERSION: Final = "17.8.0"
+BOT_VERSION: Final = "18.0.0"
 BOT_CODENAME: Final = "موثوقية أزرار التنبيهات — إيصالات تسليم 100% + مخطط تنبيه AlertSpec + مدقق روابط صارم + سلّم مرشّحي المرسل مع reach_class + محرك تسليم deliver_alert بميزانيات منفصلة + outbox بقفل ذرّي + إصلاح متدهور من اللوحة + مراقبة [DELIVERY] | v17.6: طبقة الوصول للمرسل وللرسالة (link-access) — أسماء المرسل النشطة وصحة المسارات وبروفايل المحادثات تعلّم الإنتاج ويصحح الزرين من جذورها | v17.7: الحل اللحظي للهوية — يوزرات/معرفات كل مرسل لحظة البناء مكتوبة فوراً في DB وزر «مراسلة» يفتح المحادثة بـ t.me عند توفر أي يوزرنيم"
 
 # =============================================================================

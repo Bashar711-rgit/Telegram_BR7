@@ -3125,6 +3125,18 @@ class EnhancedTelegramBot:
         self._boot_complete = True
         # v14.6.1: تحرير فحص الصحة — /health يتحول من starting إلى liveness 200
         self._health_snapshot.set_boot_complete()
+        # ══ v18.0.0: تثبيت أجسام الإقلاع في الجيل الدائم (gc.freeze) ══
+        # بعد اكتمال التهيئة كلها: gc.collect() يجمع القمم العابرة للإقلاع،
+        # وgc.freeze() ينقل كل ما تبقى (وحدات، كاشات ثابتة، عملاء Telethon)
+        # إلى جيل دائم لا يُمس دورة GC أصلاً — أقل scan لكل دورة GC لاحقة
+        # (CPU أقل + churn أقل). بلا أي تأثير وظيفي — الأجسام المجمّدة
+        # تبقى قابلة للاستخدام طبيعياً (الجديد فقط لا يدخل الجيل المجمد).
+        try:
+            gc.collect()
+            gc.freeze()
+            logger.info("gc.freeze applied after boot — startup objects promoted to permanent generation")
+        except Exception as _gf_err:
+            logger.debug(f"gc.freeze skipped: {type(_gf_err).__name__}: {_gf_err}")
         logger.info("✅ Initialization complete (Render Edition, hardened) — /health now full contract")
         return True
 

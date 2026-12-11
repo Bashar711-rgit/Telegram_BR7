@@ -38,6 +38,18 @@ unified_alerts/activity.py — نظام صيانة النشاط (Activity Mainte
   يُسجَّل فقط.
 * رسالة النشاط لا تلمس قاعدة البيانات إطلاقاً (لا ضغط على Supabase).
 * لا جلسات ولا توكنات ولا session strings في أي مخرجات.
+
+v18.0.0 — تنبيه الذاكرة الذكي (طلب المالك: إيقاف تكرار التنبيهات):
+* العتبة: MEMORY_THRESHOLD_MB الصريح أولاً؛ وإلا مشتقة من memory_guard
+  (limit × 70%) — لغة واحدة بين التنبيه والإنفاذ. الافتراضي القديم
+  256MB كان تحت الاستهلاك الأساسي الصحي (~284MB) → تنبيه كل 10 دقائق
+  بلا أي إجراء فعلي من الحارس (عتباته 408/456MB).
+* التنبيه بحالة (Episode): دخول واحد بعد عينتين متتاليتين + تذكير
+  ساعي (ACTIVITY_MEMORY_ALERT_REMINDER_SECONDS، افتراضي 3600) ما دامت
+  الحالة مستمرة + نهاية حالة عند هبوط 5% تحت العتبة (hysteresis).
+* النص صادق: يعرض عتبات الحارس الحقيقية والاتجاه ويفرّق الاستقرار
+  عن النمو المستمر.
+* لقطة /health/full تضيف قسم memory كامل (إضافي — لا كسر قارئ قديم).
 """
 
 from __future__ import annotations
@@ -97,6 +109,18 @@ class ActivityWatchdog:
         self._admin_alerts_cooldown_skipped: int = 0
         self._admin_alerts_failed: int = 0
         self._alert_cooldowns: Dict[str, float] = {}
+        # ── v18.0.0: حالة الذاكرة العالية (Episode-based) ──
+        # تنبيه الدخول مرة واحدة عند تجاوز العتبة (بعد عينتين متتاليتين
+        # — مضاد التذبذب)، تذكير ساعي ما دامت الحالة مستمرة، ونهاية
+        # الحلقة عند هبوط 5% تحت العتبة (hysteresis). بديل التكرار
+        # القديم كل 10 دقائق بلا داعٍ.
+        self._memory_high_streak: int = 0
+        self._memory_episode_active: bool = False
+        self._memory_episode_started_ts: float = 0.0
+        self._memory_last_alert_ts: float = 0.0
+        self._memory_episodes: int = 0
+        self._memory_threshold_effective: Optional[int] = None
+        self._memory_threshold_source: str = ""
 
     # ═══════════════════ استدعاءات خارجية (ذرّية، بلا I/O) ═══════════════════
 
@@ -296,20 +320,64 @@ class ActivityWatchdog:
         except Exception:
             pass
 
-        # 3) الذاكرة — نفس عتبة MEMORY_THRESHOLD_MB (فحص psutil خفيف).
+        # 3) الذاكرة — عتبة موحّدة مع memory_guard + تنبيه بحالة (Episode).
+        #    v18.0.0: العتبة القديمة الثابتة 256MB كانت تحت الاستهلاك
+        #    الأساسي الصحي (~284MB لحاوية سليمة) فتنبيه كل 10 دقائق بلا
+        #    أي إجراء فعلي (عتبات memory_guard عند 408/456MB). الآن:
+        #    عتبة واحدة مشتقة من memory_guard (70%) ما لم يحدد المالك
+        #    MEMORY_THRESHOLD_MB صراحة، وتنبيه عند دخول الحالة + تذكير
+        #    ساعي فقط، مع نص صادق يفرّق الاستقرار عن النمو المستمر.
         try:
             import psutil as _psu
 
             rss_mb = round(
                 _psu.Process().memory_info().rss / (1024 * 1024), 1
             )
-            threshold = float(getattr(CFG, "MEMORY_THRESHOLD_MB", 400) or 400)
+            threshold, threshold_src = self._memory_threshold_mb()
+            self._memory_threshold_effective = int(threshold)
+            self._memory_threshold_source = threshold_src
+            trend, guard = "unknown", None
+            try:
+                from memory_guard import snapshot as _mg_snap
+                guard = _mg_snap() or None
+                if guard:
+                    trend = str(guard.get("trend", "unknown"))
+            except Exception:
+                guard = None
             if rss_mb and rss_mb > threshold:
-                await self._admin_alert(
-                    "memory_high",
-                    f"⚠️ تنبيه نظام: استهلاك الذاكرة {rss_mb}MB تجاوز الحد "
-                    f"{int(threshold)}MB — memory_guard يعالج تلقائياً عند 85%/95%.",
-                )
+                self._memory_high_streak += 1
+                now_ts = time.time()
+                if not self._memory_episode_active:
+                    # دخول حالة جديدة — يتطلب عينتين متتاليتين فوق العتبة
+                    if self._memory_high_streak >= 2:
+                        self._memory_episode_active = True
+                        self._memory_episode_started_ts = now_ts
+                        self._memory_last_alert_ts = now_ts
+                        self._memory_episodes += 1
+                        await self._admin_alert(
+                            "memory_high",
+                            self._memory_alert_text(rss_mb, threshold, threshold_src, trend, guard, entering=True),
+                        )
+                else:
+                    reminder_s = max(
+                        60,
+                        int(getattr(CFG, "ACTIVITY_MEMORY_ALERT_REMINDER_SECONDS", 3600) or 3600),
+                    )
+                    if now_ts - self._memory_last_alert_ts >= reminder_s:
+                        self._memory_last_alert_ts = now_ts
+                        await self._admin_alert(
+                            "memory_high",
+                            self._memory_alert_text(rss_mb, threshold, threshold_src, trend, guard, entering=False),
+                        )
+            else:
+                self._memory_high_streak = 0
+                if self._memory_episode_active and rss_mb and rss_mb <= threshold * 0.95:
+                    dur_min = int((time.time() - self._memory_episode_started_ts) / 60)
+                    self._memory_episode_active = False
+                    logger.info(
+                        f"memory_high episode ended after {dur_min}min "
+                        f"(rss {rss_mb}MB <= {threshold}MB hysteresis)"
+                    )
         except ImportError:
             pass
         except Exception:
@@ -359,6 +427,78 @@ class ActivityWatchdog:
             return int(snap.get("filter_ok", 0)) + int(snap.get("recovered_resend", 0))
         except Exception:
             return None
+
+    # ═══════ v18.0.0: عتبة الذاكرة الموحدة + نص التنبيه الصادق ═══════
+
+    def _memory_threshold_mb(self) -> "tuple[float, str]":
+        """عتبة التنبيه الإداري — مصدر واحد للحقيقة مع memory_guard.
+
+        الأولوية:
+        1) MEMORY_THRESHOLD_MB > 0 (صريح من env المالك) — يحترم كما هو.
+        2) تلقائي: memory_guard.limit_mb × 0.70 (نفس نسبة التحذير في
+           طبقة الإنفاذ) — التنبيه والإنفاذ يتشاركان نفس اللغة.
+        3) fallback: 480 × 0.70 = 336MB (نفس افتراضي الحارس) إن لم يكن
+           الحارس متاحاً — لا نعود للقيمة القديمة 256 المسببة للضجيج.
+        """
+        try:
+            explicit = int(getattr(CFG, "MEMORY_THRESHOLD_MB", 0) or 0)
+            if explicit > 0:
+                return float(explicit), "env:MEMORY_THRESHOLD_MB"
+        except Exception:
+            pass
+        try:
+            from memory_guard import snapshot as _mg_snap
+            limit = int((_mg_snap() or {}).get("limit_mb") or 0)
+            if limit > 0:
+                return float(int(limit * 0.70)), f"auto:memory_guard({limit}MB)×0.70"
+        except Exception:
+            pass
+        return float(int(480 * 0.70)), "auto:default(480MB)×0.70"
+
+    def _memory_alert_text(
+        self,
+        rss_mb: float,
+        threshold: float,
+        threshold_src: str,
+        trend: str,
+        guard: Optional[Dict[str, Any]],
+        entering: bool,
+    ) -> str:
+        """نص تنبيه الذاكرة — صادق ومفيد: يوضح عتبات الإنفاذ الحقيقية
+        والاتجاه، ويفرّق الاستقرار (حالة تشغيل سليمة) عن النمو المستمر
+        (اشتباه تسريب) بدل رسالة عامة مضللة."""
+        try:
+            limit_mb = int((guard or {}).get("limit_mb") or 480)
+            soft_mb = int(limit_mb * 0.85)
+            hard_mb = int(limit_mb * 0.95)
+            soft_n = int((guard or {}).get("soft_resets") or 0)
+            hard_n = int((guard or {}).get("hard_resets") or 0)
+            prec_n = int((guard or {}).get("precleans") or 0)
+            if trend == "rising":
+                verdict = "الاستهلاك في نمو متصاعد — يُراقب ويُسجل"
+            elif trend == "falling":
+                verdict = "الاستهلاك في انخفاض"
+            else:
+                verdict = "الاستهلاك مستقر (حالة تشغيل طبيعية لا تسريب)"
+            head = (
+                "⚠️ تنبيه نظام: استهلاك الذاكرة"
+                if entering
+                else "⏱️ تذكير: حالة الذاكرة العالية مستمرة — الاستهلاك"
+            )
+            return (
+                f"{head} {rss_mb}MB تجاوز عتبة التنبيه {int(threshold)}MB "
+                f"[{threshold_src}]\n"
+                f"حد الإنفاذ memory_guard: {limit_mb}MB (تنظيف آمن 70% / "
+                f"إعادة ناعمة {soft_mb}MB / إعادة صلبة {hard_mb}MB)\n"
+                f"الاتجاه: {trend} — {verdict}\n"
+                f"إجراءات الحارس حتى الآن: تنظيف مبكر {prec_n}، إعادة ناعمة "
+                f"{soft_n}، إعادة صلبة {hard_n}"
+            )
+        except Exception:
+            return (
+                f"⚠️ تنبيه نظام: استهلاك الذاكرة {rss_mb}MB تجاوز الحد "
+                f"{int(threshold)}MB — memory_guard يعالج تلقائياً عند 85%/95%."
+            )
 
     async def _admin_alert(self, kind: str, text: str) -> None:
         """تحذير إداري عبر Bot API مع cooldown لكل نوع — فشل-آمن كلياً."""
@@ -433,6 +573,24 @@ class ActivityWatchdog:
                     "admin_alerts_sent": self._admin_alerts_sent,
                     "admin_alerts_cooldown_skipped": self._admin_alerts_cooldown_skipped,
                     "admin_alerts_failed": self._admin_alerts_failed,
+                },
+                # ═══ v18.0.0: حالة الذاكرة العالية (إضافية — لا كسر قارئ قديم) ═══
+                "memory": {
+                    "threshold_mb": self._memory_threshold_effective,
+                    "threshold_source": self._memory_threshold_source,
+                    "episode_active": self._memory_episode_active,
+                    "episode_started_age_s": (
+                        round(now - self._memory_episode_started_ts, 1)
+                        if self._memory_episode_active and self._memory_episode_started_ts
+                        else None
+                    ),
+                    "episodes_total": self._memory_episodes,
+                    "high_streak_cycles": self._memory_high_streak,
+                    "last_alert_age_s": (
+                        round(now - self._memory_last_alert_ts, 1)
+                        if self._memory_last_alert_ts
+                        else None
+                    ),
                 },
             }
         except Exception:

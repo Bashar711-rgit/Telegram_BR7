@@ -41,6 +41,23 @@ memory_guard.py — RSS Enforcement Layer v14.5.1 (HARDENED EDITION)
     لألغت نفسها في منتصف إعادة التعيين (db مغلق بلا إعادة اتصال).
 
 v14.5.1 — الجزء T3 من بوابة الاستقرار (memory guard + DB hygiene).
+
+v18.0.0 — طبقة الذكاء (طلب المالك: معالجة تنبيهات الذاكرة المتكررة):
+  * التشخيص المباشر: RSS الثابت (~284MB) مع عتبة تنبيه اللوحة 256MB
+    كانت أسفل الاستهلاك الأساسي → تنبيه كل 10 دقائق بلا أي إجراء، لأن
+    عتبات الإنفاذ (408/456MB فوق سقف 480MB) أبعد من الواقع. البوت سليم
+    بلا تسريب (صفر soft/hard resets خلال 8.8 يوم uptime).
+  * تنظيف آمن مبكر (70..85%): مسح الكاشات + gc فقط — بلا إغلاق DB —
+    مرة كل 15 دقيقة كحد أقصى، لتأخير/منع الوصول إلى Soft Reset.
+  * مضاد دوامة الإعادة: لا Soft Reset كامل مرتين خلال 15 دقيقة —
+    التجاوز بعد إعادة قريبة يعالَج بالتنظيف الآمن أولاً.
+  * مضاد تذبذب التحذير: عينتان متتاليتان فوق 70% قبل إصدار التحذير.
+  * تصنيف الاتجاه: stable/rising/falling + اشتباه تسريب (نمو مستمر
+    غير متناقص فوق التحذير) — تشخيص سجلات فقط، لا يغيّر الإجراءات.
+  * تسجيل الأسباب: عند كل إجراء يُدوَّن سطر MEM CAUSE بأحجام كل
+    الكاشات المعروفة (db/monitors/dedup/fast_capture/bg_tasks).
+  * حقول /health/full الجديدة إضافية فقط (trend, leak_suspected,
+    precleans, last_preclean) — لا كسر لأي قارئ قديم.
 """
 
 from __future__ import annotations
@@ -49,12 +66,13 @@ import asyncio
 import gc
 import os
 import time
-from typing import Any, List, Optional
+from collections import deque
+from typing import Any, Dict, List, Optional
 
 import psutil
 from loguru import logger
 
-__version__ = "14.5.1"
+__version__ = "18.0.0"
 
 # ═══════════════════════════════════════════════════════════════════════
 # العتبات (كلها كنسب من السقف)
@@ -66,6 +84,22 @@ MEMORY_SOFT_RATIO = 0.85            # Soft Reset عند 85%
 MEMORY_HARD_RATIO = 0.95            # Hard Reset عند 95%
 MEMORY_WARN_COOLDOWN = 300          # 5 دقائق بين تحذيرات 70%
 _MEMORY_LIMIT_MB_DEFAULT = 480
+
+# ═══ v18.0.0: طبقة ذكاء إضافية فوق العتبات الثلاثة ═══
+# 1) تنظيف آمن مبكر: في النطاق 70..85% تُمسح الكاشات فقط (بلا إغلاق
+#    DB إطلاقاً — لا يقطع الكتابة) مرة كل 15 دقيقة كحد أقصى، لتأخير
+#    الوصول إلى Soft Reset بدل انتظار 85% بلا فعل.
+MEMORY_PRECLEAN_MIN_INTERVAL = 900
+# 2) مضاد دوامة الإعادة: لا Soft Reset كامل مرتين خلال 15 دقيقة —
+#    التجاوز المتكرر بعد إعادة قريبة يعالَج بالتنظيف الآمن أولاً
+#    (إغلاق/فتح DB المتكرر كان يسبب churn + أرضية RSS متذبذبة).
+MEMORY_SOFT_RESET_MIN_INTERVAL = 900
+# 3) مضاد التذبذب في التحذيرات: عينتان متتاليتان فوق 70% قبل إصدار
+#    التحذير — الذروة العابرة (فحص/إرسال) لا تُنذر أحداً.
+MEMORY_WARN_SUSTAIN_SAMPLES = 2
+# 4) تصنيف الاتجاه: نافذة 10 عينات (5 دقائق) × 2 — يفرّق بين الذروة
+#    العابرة والنمو المستمر (اشتباه تسريب) بلا ادعاءات سابقة لأوانها.
+MEMORY_TREND_WINDOW = 10
 
 # قفل إعادة التعيين — يمنع تداخل Soft Reset مع دورة أخرى
 _RESET_LOCK = asyncio.Lock()
@@ -91,6 +125,11 @@ _stats: Dict[str, Any] = {
     "last_action": "",
     "last_action_ts": 0.0,
     "limit_mb": None,
+    # ═══ v18.0.0: حقول ذكاء إضافية (إضافية فقط — لا كسر لأي قارئ قديم) ═══
+    "trend": "unknown",          # sampling/stable/rising/falling
+    "leak_suspected": False,     # نمو مستمر فوق التحذير — تشخيص فقط
+    "precleans": 0,              # عدد عمليات التنظيف الآمن المبكر
+    "last_preclean": None,       # {rss_before_mb, rss_after_mb, freed_mb, reason, ts}
 }
 
 
@@ -137,6 +176,141 @@ class MemoryGuard:
         self._last_warn = 0.0
         self._soft_resets = 0
         self._hard_resets = 0
+        # ═══ v18.0.0 ═══
+        self._rss_history: "deque[float]" = deque(maxlen=MEMORY_TREND_WINDOW * 4)
+        self._warn_streak = 0
+        self._last_preclean_ts = 0.0
+        self._last_soft_reset_ts = 0.0
+        self._precleans = 0
+
+    # ── v18.0.0: تصنيف الاتجاه — ذروة عابرة أم نمو مستمر؟ ──────────────
+    def _classify_trend(self, rss: float, warn_mb: float) -> "tuple[str, bool]":
+        """نافذتان متتاليتان (كل منهما MEMORY_TREND_WINDOW عينة):
+        العائد (trend, leak_suspected):
+          ("sampling", False)   — النافذة لم تكتمل بعد بعد الإقلاع
+          ("stable", False)     — التغيّر < ±2% بين النافذتين
+          ("rising"/"falling")  — اتجاه واضح ≥ ±2%
+          leak_suspected = rising + كل العينات الحديثة غير متناقصة + فوق التحذير
+        تشخيص فقط — لا يغيّر أي إجراء (الإجراءات عتبة-based كما كانت).
+        """
+        try:
+            self._rss_history.append(float(rss))
+            hist = list(self._rss_history)
+            w = MEMORY_TREND_WINDOW
+            if len(hist) < w * 2:
+                return "sampling", False
+            recent = hist[-w:]
+            prior = hist[-2 * w:-w]
+            avg_recent = sum(recent) / len(recent)
+            avg_prior = sum(prior) / len(prior)
+            if avg_prior <= 0:
+                return "stable", False
+            if avg_recent > avg_prior * 1.02:
+                trend = "rising"
+            elif avg_recent < avg_prior * 0.98:
+                trend = "falling"
+            else:
+                trend = "stable"
+            leak = (
+                trend == "rising"
+                and recent[-1] >= warn_mb
+                and all(b >= a * 0.995 for a, b in zip(recent, recent[1:]))
+            )
+            return trend, bool(leak)
+        except Exception:
+            return "unknown", False
+
+    # ── v18.0.0: تسجيل أسباب ارتفاع الذاكرة في السجل ───────────────────
+    def _log_cause(self, stage: str) -> None:
+        """سطر MEM CAUSE واحد بأحجام كل الكاشات/الهياكل المعروفة —
+        بلا I/O ولا استثناءات (فشل-آمن كلياً). الهدف: عند أي إجراء
+        يكون السجل قد دوّن ما كان يحمل الذاكرة فعلاً."""
+        try:
+            parts: List[str] = []
+            db = self._db
+            if db is not None:
+                for attr in (
+                    "message_cache",
+                    "_blocked_senders_cache",
+                    "_blocked_chats_cache",
+                    "_can_send_alert_cache",
+                    "_features_cache",
+                ):
+                    try:
+                        obj = getattr(db, attr, None)
+                        if obj is not None and hasattr(obj, "__len__"):
+                            parts.append(f"{attr}={len(obj)}")
+                    except Exception:
+                        pass
+            for mon in list(self._monitors_ref or []):
+                try:
+                    acct = getattr(mon, "account", None)
+                    name = acct.get("name", "?") if isinstance(acct, dict) else "?"
+                    cache = getattr(mon, "_entity_cache", None)
+                    if cache is not None and hasattr(cache, "__len__"):
+                        parts.append(f"{name}.entity={len(cache)}")
+                except Exception:
+                    pass
+            try:
+                from dedup import get_dedup_snapshot
+                parts.append(f"dedup={int(get_dedup_snapshot().get('mem_size', 0))}")
+            except Exception:
+                pass
+            try:
+                from monitors import get_capture_snapshot
+                parts.append(f"fast_capture={int(get_capture_snapshot().get('size', 0))}")
+            except Exception:
+                pass
+            try:
+                from task_util import pending_count as _pc
+                parts.append(f"bg_tasks={_pc()}")
+            except Exception:
+                pass
+            logger.warning(
+                f"MEM CAUSE [{stage}]: rss={_rss_mb():.1f}MB | "
+                + (" ".join(parts) if parts else "no cache introspection available")
+            )
+        except Exception:
+            pass
+
+    # ── v18.0.0: التنظيف الآمن المبكر (بلا إغلاق DB) ───────────────────
+    async def _safe_preclean(self, reason: str) -> None:
+        """مسح الكاشات + gc — نفس مسار manual_cleanup لكن تلقائي ومقيّد
+        زمنياً (مرة كل MEMORY_PRECLEAN_MIN_INTERVAL). لا يلمس DB ولا
+        المهام العابرة — آمن ليُستدعى في النطاق 70..85% قبل الحاجة إلى
+        Soft Reset الثقيل."""
+        async with _RESET_LOCK:
+            rss0 = _rss_mb()
+            self._clear_caches()
+            gc_n = 0
+            try:
+                gc_n = gc.collect()
+            except Exception:
+                pass
+            rss1 = _rss_mb()
+            self._precleans += 1
+            self._last_preclean_ts = time.monotonic()
+            freed = max(0.0, rss0 - rss1)
+            try:
+                _stats["precleans"] = self._precleans
+                _stats["last_preclean"] = {
+                    "rss_before_mb": round(rss0, 1),
+                    "rss_after_mb": round(rss1, 1),
+                    "freed_mb": round(freed, 1),
+                    "gc_objects": int(gc_n),
+                    "reason": str(reason),
+                    "ts": time.time(),
+                }
+                _stats["last_action"] = f"safe_preclean:{reason}"
+                _stats["last_action_ts"] = time.time()
+                if rss1 > 0:
+                    _stats["last_rss_mb"] = round(rss1, 1)
+            except Exception:
+                pass
+            logger.info(
+                f"MEMORY SAFE PRECLEAN #{self._precleans} ({reason}): "
+                f"rss {rss0:.1f}→{rss1:.1f}MB (freed {freed:.1f}MB, gc {gc_n})"
+            )
 
     # ── الحلقة الرئيسية ────────────────────────────────────────────────
     async def run_loop(self) -> None:
@@ -167,28 +341,82 @@ class MemoryGuard:
                 except Exception:
                     pass
 
+                # v18.0.0: تصنيف الاتجاه (عابر/مستقر/متصاعد) — تشخيص فقط
+                trend, leak_suspected = self._classify_trend(rss, warn_mb)
+                try:
+                    _stats["trend"] = trend
+                    _stats["leak_suspected"] = bool(leak_suspected)
+                except Exception:
+                    pass
+                if leak_suspected:
+                    logger.warning(
+                        f"MEM: sustained growth suspected — {rss:.1f}MB, trend {trend} "
+                        f"(non-decreasing across {MEMORY_TREND_WINDOW} samples, "
+                        f"above warn {warn_mb:.0f}MB)"
+                    )
+                    self._log_cause("leak_suspected")
+
                 # سطر الحالة الدوري — دائماً بمستوى info كل 5 دقائق
                 if now - self._last_report >= MEMORY_REPORT_EVERY:
                     self._last_report = now
-                    logger.info(f"MEM: {rss:.1f}MB / limit {limit_mb}MB")
+                    logger.info(f"MEM: {rss:.1f}MB / limit {limit_mb}MB — trend {trend}")
 
                 try:
                     if rss >= hard_mb:
+                        self._log_cause(f"hard reset: {rss:.1f}MB >= {hard_mb:.0f}MB")
                         await self._hard_reset(f"{rss:.1f}MB >= {hard_mb:.0f}MB")
                         return  # os._exit لا يعود أصلاً — احتياط إن فشل
                     if rss >= soft_mb:
+                        # v18.0.0: مضاد دوامة الإعادة — Soft Reset قريب جداً
+                        # يعني أن إغلاق/فتح DB لن يعيد الذاكرة الآن؛ التنظيف
+                        # الآمن أولاً والدورة التالية (بعد انقضاء النافذة)
+                        # تعيد Soft Reset الكامل. Hard Reset يبقى صمام الأمان.
+                        since_soft = now - self._last_soft_reset_ts
+                        if self._last_soft_reset_ts and since_soft < MEMORY_SOFT_RESET_MIN_INTERVAL:
+                            logger.warning(
+                                f"MEM: {rss:.1f}MB >= soft {soft_mb:.0f}MB but soft reset ran "
+                                f"{int(since_soft)}s ago (< {MEMORY_SOFT_RESET_MIN_INTERVAL}s) — "
+                                "safe preclean instead (reset churn guard)"
+                            )
+                            self._log_cause("soft_churn_guard")
+                            await self._safe_preclean(reason="soft_churn_guard")
+                            continue
                         logger.warning(
                             f"MEM: {rss:.1f}MB >= soft threshold {soft_mb:.0f}MB — soft reset scheduled"
                         )
+                        self._log_cause(f"soft reset: {rss:.1f}MB >= {soft_mb:.0f}MB")
+                        self._last_soft_reset_ts = time.monotonic()
                         await self._soft_reset()
                         continue
                     if rss >= warn_mb:
-                        # rate-limit: تحذير واحد كل 5 دقائق كحد أقصى
-                        if now - self._last_warn >= MEMORY_WARN_COOLDOWN:
+                        # v18.0.0: تنظيف آمن مبكر في النطاق 70..85% — كاشات
+                        # فقط بلا أي إغلاق DB، مرة كل 15 دقيقة كحد أقصى.
+                        since_preclean = now - self._last_preclean_ts
+                        if not self._last_preclean_ts or since_preclean >= MEMORY_PRECLEAN_MIN_INTERVAL:
+                            self._log_cause(
+                                f"preclean: {rss:.1f}MB in warn band "
+                                f"{warn_mb:.0f}..{soft_mb:.0f}MB"
+                            )
+                            await self._safe_preclean(reason="warn_band")
+                        # v18.0.0: تحذير مضاد للتذبذب — عينتان متتاليتان فوق
+                        # 70% قبل التحذير، ثم rate-limit كما كان (5 دقائق).
+                        self._warn_streak += 1
+                        if (
+                            self._warn_streak >= MEMORY_WARN_SUSTAIN_SAMPLES
+                            and now - self._last_warn >= MEMORY_WARN_COOLDOWN
+                        ):
                             self._last_warn = now
                             logger.warning(
-                                f"MEM: {rss:.1f}MB >= 70% of {limit_mb}MB — watching trend"
+                                f"MEM: {rss:.1f}MB >= 70% of {limit_mb}MB — "
+                                f"trend {trend} ({self._warn_streak} sustained samples), watching"
                             )
+                    else:
+                        if self._warn_streak:
+                            logger.info(
+                                f"MEM: back below warn ({rss:.1f}MB < {warn_mb:.0f}MB) — "
+                                f"high-memory episode ended (trend {trend})"
+                            )
+                        self._warn_streak = 0
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
