@@ -4552,7 +4552,11 @@ class EnhancedDatabase(LinkAccessMixin):
                         "delivery_attempts = COALESCE(delivery_attempts, 0) + 1 "
                         "WHERE id = (SELECT id FROM alerts WHERE " + pg_state_clause +
                         " AND (lease_until IS NULL OR lease_until < $1) "
-                        "AND (next_attempt_at IS NULL OR next_attempt_at <= $5) "
+                        # v18.0.1: كان $5 هنا (آخر حالة claims) والصحيح $6 = now —
+                        # asyncpg كان يرفض العبارة (عدد الوسائط 6 مقابل مراجع حتى $5)
+                        # والاستثناء يُبتلع في except → عامل الـoutbox لم يسحب أي صف
+                        # على PostgreSQL يوماً.
+                        "AND (next_attempt_at IS NULL OR next_attempt_at <= $6) "
                         "ORDER BY timestamp ASC FOR UPDATE SKIP LOCKED LIMIT 1) "
                         "RETURNING *",
                         lease_until, *states, now,
