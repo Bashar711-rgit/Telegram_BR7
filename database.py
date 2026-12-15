@@ -424,6 +424,7 @@ class EnhancedDatabase(LinkAccessMixin):
             await self._migrate_intel_entities()
             await self._migrate_queue_inflight()
             await self._migrate_panel_auth()
+            await self._migrate_panel_accounts_v18()  # v18.0.1: أعمدة وحدة إدارة الحسابات
             await self._migrate_link_access_v176()  # v17.6
             await self._ensure_queue_dedup_index()
             await self._create_indexes()
@@ -1337,8 +1338,11 @@ class EnhancedDatabase(LinkAccessMixin):
                     f"{type(e).__name__}: {str(e)[:120]}"
                 )
         # 2) جدول alert_deliveries (سجل محاولات التسليم لكل تنبيه)
+        # v18.0.1: كان DDL خاماً بلهجة SQLite (AUTOINCREMENT) فيفشل على
+        # PostgreSQL (PostgresSyntaxError) ويُتخطى الجدول صامتاً عند كل إقلاع —
+        # الآن يمر عبر _pg_translate_ddl مثل باقي الترحيلات (panel_auth وغيرها).
         try:
-            await self._execute(
+            stmt = (
                 "CREATE TABLE IF NOT EXISTS alert_deliveries ("
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, "
                 "message_hash TEXT NOT NULL, "
@@ -1360,6 +1364,9 @@ class EnhancedDatabase(LinkAccessMixin):
                 "degraded INTEGER DEFAULT 0, "
                 "repair_state TEXT DEFAULT '')"
             )
+            if self.db_type == "postgresql":
+                stmt = self._pg_translate_ddl(stmt)
+            await self._execute(stmt)
         except Exception as e:
             logger.warning(
                 f"alert_deliveries table skipped: {type(e).__name__}: {str(e)[:120]}"
@@ -1819,6 +1826,58 @@ class EnhancedDatabase(LinkAccessMixin):
                     f"audit enrichment column {name} skipped: {type(e).__name__}")
         await self._commit()
         logger.info("Database migration v16.1.0: panel auth tables ready")
+
+    async def _migrate_panel_accounts_v18(self) -> None:
+        """v18.0.1 (إصلاح انحراف المخطط): أعمدة وحدة إدارة الحسابات في panel_accounts.
+
+        v18 أضاف حقولاً جديدة (وصف/دور/حالة المعالجة/طوابع النشاط/محاولات
+        إعادة الاتصال) إلى get_panel_accounts/get_panel_account/update_panel_account
+        دون ترحيل ADD COLUMN — فكان كل استعلام يفشل على قاعدة أنشئت قبل v18
+        (OperationalError: no such column: description) وترجع اللوحة قائمة فارغة.
+        هذا الترحيل إضافي بحت: يفحص وجود العمود على المحركين ثم يضيف الناقص.
+        """
+        v18_columns = (
+            ("description", "TEXT DEFAULT ''"),
+            ("role", "TEXT DEFAULT ''"),
+            ("processing_status", "TEXT DEFAULT ''"),
+            ("last_active_at", "DOUBLE PRECISION"),
+            ("last_connected_at", "DOUBLE PRECISION"),
+            ("last_disconnected_at", "DOUBLE PRECISION"),
+            ("reconnect_attempts", "INTEGER DEFAULT 0"),
+        )
+        existing: set = set()
+        if self.db_type == "postgresql":
+            rows = await self._fetchall(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = 'panel_accounts'", ())
+            existing = {str((r or {}).get("column_name") or "") for r in rows or []}
+        else:
+            rows = await self._fetchall("PRAGMA table_info(panel_accounts)", ())
+            existing = {str((r or {}).get("name") or "") for r in rows or []}
+        added = 0
+        for name, decl in v18_columns:
+            if name in existing:
+                continue
+            try:
+                if self.db_type == "postgresql":
+                    await self._execute(
+                        f"ALTER TABLE panel_accounts ADD COLUMN {name} {decl}")
+                else:
+                    sqlite_decl = decl.replace("DOUBLE PRECISION", "REAL")
+                    await self._execute(
+                        f"ALTER TABLE panel_accounts ADD COLUMN {name} {sqlite_decl}")
+                added += 1
+            except Exception as e:
+                logger.warning(
+                    f"panel_accounts v18 migration: panel_accounts.{name} skipped: "
+                    f"{type(e).__name__}: {str(e)[:120]}"
+                )
+        await self._commit()
+        if added:
+            logger.info(
+                f"Database migration v18.0.1: panel accounts management columns "
+                f"(+{added} columns)"
+            )
 
     @staticmethod
     def _claim_payload(event_id: Any, raw: Any) -> dict:

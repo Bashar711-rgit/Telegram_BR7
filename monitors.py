@@ -164,6 +164,12 @@ from telethon.errors import (
     UserBannedInChannelError,
 )
 try:
+    # v18.0.1: حساب مجمّد (frozen) — GetParticipantRequest ممنوع له
+    # ويُرفع FrozenMethodInvalidError؛ نلتقطه لتفعيل فحص العضوية البديل.
+    from telethon.errors import FrozenMethodInvalidError
+except Exception:  # pragma: no cover — telethon قديم بلا هذا الخطأ
+    class FrozenMethodInvalidError(Exception): pass
+try:
     # v10.4: RPC errors raised when a mention InputUser is not valid for
     # the SENDING account — the mention ladder advances immediately.
     from telethon.errors import UserIDInvalidError, EntityMentionUserInvalidError
@@ -3272,6 +3278,11 @@ class EnhancedAccountMonitor:
         except asyncio.TimeoutError:
             logger.debug(f"target-membership check timeout [{name}]")
             result = "timeout"
+        except FrozenMethodInvalidError:
+            # v18.0.1: الحساب مجمّد — GetParticipantRequest غير متاح له، لكن قراءة
+            # الحوارات تعمل: نفحص وجود قناة الهدف في قائمة الحوارات بدلاً منه
+            # بدل إطلاق تحذير مخيف لا يميز بين مجمّد/فاشل فعلاً.
+            result = await self._membership_via_dialogs(name)
         except Exception as e:
             logger.warning(
                 f"⚠️ target-membership check failed [{name}]: {type(e).__name__}: "
@@ -3281,6 +3292,44 @@ class EnhancedAccountMonitor:
         finally:
             _target_membership_warned.add(name)
         return result
+
+    async def _membership_via_dialogs(self, name: str) -> str:
+        """v18.0.1: فحص عضوية بديل للحسابات المجمّدة — عبر قائمة الحوارات.
+
+        الخلفية: الحساب المجمّد (frozen) يُمنع من GetParticipantRequest
+        (FrozenMethodInvalidError) رغم أن الاتصال واستقبال التحديثات يعملان.
+        قراءة الحوارات (iter_dialogs) وصف قرائية متاحة، ووجود قناة الهدف
+        في القائمة دليل عضوية كافٍ — لأن الحاوية تظهر في الحوارات ما دام
+        الحساب عضواً فيها (حتى وهي مؤرشفة).
+        """
+        try:
+            target_id = int(str(CFG.TARGET_GROUP_ID).strip())
+        except (TypeError, ValueError):
+            return "unknown"
+        try:
+            found = False
+            async for d in self.client.iter_dialogs(limit=500):
+                if int(getattr(d, "id", 0) or 0) == target_id:
+                    found = True
+                    break
+            if found:
+                logger.info(
+                    f"✅ target-membership ok [{name}] (frozen-safe dialogs probe) "
+                    "— الحساب مجمّد لكنه عضو في قناة الهدف"
+                )
+                return "ok"
+            logger.warning(
+                f"⚠️ target-membership MISSING [{name}] (frozen) — قناة الهدف "
+                f"({CFG.TARGET_GROUP_ID}) غير موجودة في حوارات الحساب المجمّد: "
+                "انشر تنبيهات هذا الحساب سيفشل — أضف الحساب إلى قناة الهدف يدوياً."
+            )
+            return "missing"
+        except Exception as e:
+            logger.debug(
+                f"target-membership dialogs probe failed [{name}]: "
+                f"{type(e).__name__}: {str(e)[:120]} — تُعتبر العضوية غير معلومة"
+            )
+            return "unknown"
 
     async def _verify_alertbot_delivery(self, ui_client: Any, expected_norm_prefix: str) -> bool:
         if ui_client is None:
