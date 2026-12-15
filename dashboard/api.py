@@ -20,6 +20,7 @@ dashboard.api — منطق الواجهة الخلفية للوحة (v15.1.0)
 
 from __future__ import annotations
 
+import asyncio
 import json as _json
 import os
 import re as _re
