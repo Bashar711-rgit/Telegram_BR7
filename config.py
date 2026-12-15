@@ -568,6 +568,9 @@ class _ConfigData:
     ALERT_RECEIPTS_ENABLED: bool
     # محرك التسليم الجديد: off = المسار القديم فقط | shadow = المخطط الجديد
     # يعمل بجانب القديم ويسجّل الفروق بلا إرسال | on = المحرك الجديد يرسل فعلاً.
+    # v18.0.1: الافتراضي shadow → on (طلب المالك «فعيل كل الميزات») — المراقبة
+    # الظلية رافقنا من v17.5 إلى v18 وجرى التحقق الحي (430/430). لإرجاع السلوك
+    # القديم فوراً: ALERT_DELIVERY_V2=shadow أو off في env (env يتجاوز الافتراضي).
     ALERT_DELIVERY_V2: str
     # الإمهال عند فقدان عضوية البوت قبل التسليم المتدهور (ثوانٍ).
     ALERT_BOT_HOLD_SECONDS: int
@@ -1090,7 +1093,7 @@ class Config:
             # ══ v17.5 موثوقية أزرار التنبيهات — الأعلام (مواصفة المالك §9) ══
             ALERT_LINK_FIXES_ENABLED=SecretManager.get_bool("ALERT_LINK_FIXES_ENABLED", True),
             ALERT_RECEIPTS_ENABLED=SecretManager.get_bool("ALERT_RECEIPTS_ENABLED", True),
-            ALERT_DELIVERY_V2=str(SecretManager.get("ALERT_DELIVERY_V2", "shadow", required=False) or "shadow").strip().lower(),
+            ALERT_DELIVERY_V2=str(SecretManager.get("ALERT_DELIVERY_V2", "on", required=False) or "on").strip().lower(),
             ALERT_BOT_HOLD_SECONDS=SecretManager.get_int("ALERT_BOT_HOLD_SECONDS", 180, required=False),
             ALERT_VIEW_BUTTON_MODE=str(SecretManager.get("ALERT_VIEW_BUTTON_MODE", "fallback", required=False) or "fallback").strip().lower(),
             ALERT_INVITE_EXPORT_ENABLED=SecretManager.get_bool("ALERT_INVITE_EXPORT_ENABLED", False),
