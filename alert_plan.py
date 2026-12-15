@@ -226,7 +226,14 @@ class AlertSpec:
     @staticmethod
     def from_json(raw: Any) -> Optional["AlertSpec"]:
         try:
-            data = json.loads(str(raw or ""))
+            # v18.0.1: تقبل dict مباشرة (get_alert_spec يعيد dict مفكوكاً —
+            # json.loads(str(dict)) يفشل لأن repr باقتباسات مفردة) — بدون
+            # هذا كان أي صف outbox يملك spec_json يُحوّل لـ None ثم spec
+            # افتراضي فارغ بدل المواصفة المحفوظة.
+            if isinstance(raw, dict):
+                data = raw
+            else:
+                data = json.loads(str(raw or ""))
             if not isinstance(data, dict):
                 return None
             chat = ChatSpec(**{k: v for k, v in (data.get("chat") or {}).items()

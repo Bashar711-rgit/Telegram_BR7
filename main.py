@@ -1935,6 +1935,12 @@ class EnhancedTelegramBot:
                                     f"err=HOLD_EXPIRED_NO_BOT (resendable from dashboard)")
                             continue
                         spec_raw = await self.db.get_alert_spec(msg_hash)
+                        if isinstance(spec_raw, dict):
+                            # v18.0.1: get_alert_spec يعيد dict مفكوكاً لا كائن
+                            # AlertSpec — تمريره كما هو كان يفجّر AttributeError
+                            # عند spec.message_hash داخل deliver_alert فيُبتلع
+                            # في except الصف ويبقى الصف SENDING إلى الأبد.
+                            spec_raw = _AS.from_json(spec_raw)
                         if not spec_raw:
                             from alert_plan import AlertSpec as _AS
                             spec_raw = _AS.from_json(None)
