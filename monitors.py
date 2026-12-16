@@ -2553,6 +2553,76 @@ class EnhancedAccountMonitor:
             event_data, keyword=keyword, text=text, msg_hash=msg_hash, analysis=analysis, retry_count=retry_count
         )
 
+    # ══ v18.2.0 (المرحلة أ — التوزيع المزدوج، مواصفة المالك §4/§11) ══
+    # نسخة إدارية مستقلة لكل بطاقة تنبيه ناجحة على وجهة الأعضاء:
+    # * تستدعى فقط بعد تأكيد تسليم الأعضاء — لا تؤخر ولا تمنع ولا تعكس
+    #   نتيجة مسار الأعضاء إطلاقاً (استقلال الوجهتين §4 بند 4).
+    # * مهمة خلفية عبر spawn_bg (بلا حجب للخط الأساسي) وفشلها يُسجل فقط
+    #   مع عدّادات موحّدة (admin_card_sent/admin_card_failed).
+    # * نفس القالب الموحد (build_alert_html/build_alert_buttons) — بطاقة
+    #   كاملة بالأزرار لوجهة الإدارة، بفحص عضوية مستقل داخل النسخة
+    #   الإدارية من AlertBot (chat_id = وجهة الإدارة).
+    # * الاستدعاءات المباشرة لوجهة الأعضاء لا تتغير حرفياً — لا قيمة
+    #   إدارية تمر عبر مسار الأعضاء (حصرية القناة §7 محفوظة).
+    def _maybe_send_admin_alert(
+        self,
+        data: Dict[str, Any],
+        *,
+        analysis: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """إطلاق النسخة الإدارية (فشل-آمن متزامن — يقرأ الحالة فقط)."""
+        try:
+            from unified_alerts.stats import get_unified_stats as _gus
+            bot_ref = getattr(self, "_bot_ref", None)
+            admin_bot = getattr(bot_ref, "admin_alert_bot", None) if bot_ref is not None else None
+            if admin_bot is None or not getattr(admin_bot, "enabled", False):
+                return  # التوزيع المزدوج معطل أو بلا وجهة — صمت مقصود موثق
+            _gus().inc("admin_card_attempted")
+            spawn_bg(
+                self._admin_alert_copy_task(admin_bot, data, analysis),
+                name=f"admin-alert-copy-{self.account.get('name', '?')}"
+            )
+        except Exception as _dual_err:
+            logger.debug(
+                f"[ADMIN-CARD] dispatch skipped: {type(_dual_err).__name__}: {str(_dual_err)[:120]}"
+            )
+
+    async def _admin_alert_copy_task(
+        self,
+        admin_bot: Any,
+        data: Dict[str, Any],
+        analysis: Optional[Dict[str, Any]],
+    ) -> None:
+        """مهمة الإرسال للوجهة الإدارية — فشلها لوج وعدّاد فقط."""
+        from unified_alerts.stats import get_unified_stats as _gus
+        _t0 = time.perf_counter()
+        try:
+            # نسخة سطحية من البيانات — مسار الإدارة لا يعدّل مدخلات الأعضاء
+            # (AlertBot.send يبني الحمولة من data عبر build_alert_html داخلياً
+            # ويملك فحص العضوية والسلّم المستقل لقناته الإدارية).
+            payload = dict(data)
+            ok, method, reason = await admin_bot.send(payload, analysis=analysis)
+            _ms = (time.perf_counter() - _t0) * 1000.0
+            if ok:
+                _gus().inc("admin_card_sent")
+                logger.info(
+                    f"[ADMIN-CARD] delivered dest={admin_bot.chat_id} "
+                    f"method={method or '-'} latency_ms={_ms:.0f}"
+                )
+            else:
+                _gus().inc("admin_card_failed")
+                logger.warning(
+                    f"[ADMIN-CARD] FAILED dest={admin_bot.chat_id} "
+                    f"reason={reason or 'unknown'} latency_ms={_ms:.0f} — "
+                    "members delivery unaffected (fail-soft)"
+                )
+        except Exception as e:
+            _gus().inc("admin_card_failed")
+            logger.warning(
+                f"[ADMIN-CARD] error dest={getattr(admin_bot, 'chat_id', '?')}: "
+                f"{type(e).__name__}: {str(e)[:150]} — members delivery unaffected"
+            )
+
     async def process_event_from_queue(self, event_data: Dict[str, Any], retry_count: int = 0) -> None:
         start_time = time.perf_counter()
         async with self._pipeline_sem:
@@ -2910,6 +2980,9 @@ class EnhancedAccountMonitor:
             if _delivered:
                 await self._inc_stat("alerts_sent")
                 async with self._stats_lock: self._stats["last_alert_time"] = time.time()
+                # v18.2.0 (المرحلة أ): نسخة إدارية مستقلة — بعد تأكيد تسليم
+                # الأعضاء حصراً، خلفية بلا حجب، وفشلها لا يغير هذه النتيجة.
+                self._maybe_send_admin_alert(data, analysis=analysis)
         try:
             _fb_links = build_telegram_links(
                 data.get("chat_id"), data.get("message_id"), username=data.get("chat_username")

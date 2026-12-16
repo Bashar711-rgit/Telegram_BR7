@@ -537,6 +537,30 @@ class EnhancedTelegramBot:
             # (فحص بجليزة 60 ثانية داخل AlertBot.send — بلا تغيير واجهة).
             db=self.db,
         )
+        # ══ v18.2.0 (المرحلة أ — التوزيع المزدوج، مواصفة المالك §4) ══
+        # بوت التنبيهات لوجهة الإدارة: نسخة AlertBot مستقلة مرتبطة بوجهة
+        # الإدارة (ADMIN_ALERT_CHAT_ID أو المشتق من ADMIN_CHAT_ID) — نفس
+        # التوكن والقالب والأزرار، لكن بفحص عضوية مستقل للقناة الإدارية
+        # وسلّم إعادة محاولات مستقل (ADMIN_SEND_MAX_RETRIES). None إن كان
+        # التوزيع المزدوج معطلاً أو الوجهة غائبة — مسار الأعضاء لا يتأثر
+        # إطلاقاً بحالة هذه النسخة (فشل-آمن حرفياً: None ⇒ لا استدعاء).
+        self.admin_alert_bot: Optional[AlertBot] = None
+        if getattr(CFG, "DUAL_ALERTS_ENABLED", False) and getattr(CFG, "ADMIN_CARD_ENABLED", False):
+            _admin_dest = int(getattr(CFG, "ADMIN_ALERT_CHAT_ID", 0) or 0)
+            if _admin_dest:
+                self.admin_alert_bot = AlertBot(
+                    token=(getattr(CFG, "ALERT_BOT_TOKEN", None) or os.getenv("BOT_TOKEN")),
+                    chat_id=_admin_dest,
+                    timeout=getattr(CFG, "ALERT_BOT_TIMEOUT", 12.0),
+                    max_retries=getattr(CFG, "ADMIN_SEND_MAX_RETRIES", 5),
+                    db=self.db,
+                )
+                logger.info(
+                    f"[DUAL] admin alert bot created — dest={_admin_dest} "
+                    "(members path untouched; fail-soft)"
+                )
+            else:
+                logger.warning("[DUAL] enabled but no admin destination resolved — admin cards off")
         # v11.0: عميل بوت التنبيهات الحي (alert_ui.AlertBotClient) —
         # يستقبل CallbackQuery فعلياً ويعمل طبقة إرسال احتياطية بالأزرار.
         # يُشغَّل في initialize() بعد نجاح فحص AlertBot، ويُربط بـalert_bot
@@ -1365,6 +1389,46 @@ class EnhancedTelegramBot:
         self._alert_delivery_health_cache = (now, section)
         return section
 
+    def _dual_alerts_health(self) -> Dict[str, Any]:
+        """v18.2.0 (المرحلة أ — التوزيع المزدوج): لقطة /health/full.
+
+        بلا أسرار إطلاقاً — الأعلام والجاهزية والعضوية وعدّادات التسليم
+        (attempted/sent/failed من العدّادات الموحدة). فشل-آمن: أي خلل
+        يعيد لقطة صادقة بدل استثناء يكسر الحمولة.
+        """
+        section: Dict[str, Any] = {}
+        try:
+            ab = getattr(self, "admin_alert_bot", None)
+            section["enabled"] = bool(
+                getattr(CFG, "DUAL_ALERTS_ENABLED", False)
+                and getattr(CFG, "ADMIN_CARD_ENABLED", False)
+            )
+            section["admin_bot_ready"] = bool(ab is not None and getattr(ab, "enabled", False))
+            if ab is not None:
+                snap = ab.status_snapshot()
+                section["admin_bot"] = {
+                    "membership_ok": snap.get("membership_ok"),
+                    "membership_status": snap.get("membership_status"),
+                    "membership_error": snap.get("membership_error"),
+                    "membership_last_check_age_s": snap.get("membership_last_check_age_s"),
+                }
+            else:
+                section["admin_bot"] = None
+            try:
+                from unified_alerts.stats import get_unified_stats
+                st = get_unified_stats().snapshot()
+            except Exception:
+                st = {}
+            section["counters"] = {
+                "attempted": int(st.get("admin_card_attempted", 0) or 0),
+                "sent": int(st.get("admin_card_sent", 0) or 0),
+                "failed": int(st.get("admin_card_failed", 0) or 0),
+            }
+        except Exception as e:
+            section["available"] = False
+            section["error"] = type(e).__name__
+        return section
+
     async def _build_full_payload(self) -> Dict[str, Any]:
         """بناء حمولة /health/full كاملة — تُستدعى من حلقة اللقطة (كل 10s).
 
@@ -1404,6 +1468,10 @@ class EnhancedTelegramBot:
                 for m in getattr(self, "monitors", [])
             ),
             "antispam": get_antispam_snapshot(),
+            # ══ v18.2.0 (المرحلة أ — التوزيع المزدوج): حالة النسخة الإدارية ══
+            # بلا أسرار إطلاقاً: أعلام + جاهزية + عضوية + عدّادات التسليم فقط.
+            "dual_alerts": self._dual_alerts_health(),
+
             # ══ v14.9.1: حالة أزرار التنبيهات (عضوية بوت التنبيهات) ══
             "alert_bot": (
                 self.alert_bot.status_snapshot()
