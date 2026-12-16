@@ -554,7 +554,10 @@ class TestMonitorIntegration:
         row = await db._fetchone(
             "SELECT contact_method FROM alerts WHERE message_hash = 'h_v109_ok'"
         )
-        assert row is not None and row["contact_method"] == "mention_button"
+        # v18.0.1 (مواصفة §5.4 لمحرك التسليم V2): الوسيط on افتراضياً —
+        # نجاح deliver_alert يسجل contact_method=bot_delivery الموثق حصراً،
+        # وقيمة السلّم الداخلية للـstub (mention_button) تبقى تفاصيل داخلية.
+        assert row is not None and row["contact_method"] == "bot_delivery"
         # الحسابات لم تُرسل شيئاً (المراقب يبني البيانات فقط)
         assert m.client.calls == []
 

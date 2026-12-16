@@ -54,6 +54,11 @@ def _reset_dash():
     from dashboard.state import DASH
     DASH.overview_cache.invalidate()
     DASH.groups_cache.invalidate()
+    # عزل المعدلات والأقفال بين الاختبارات (أقفال 900 ثانية لا تمتد بين الملفات)
+    DASH.api_rate._windows.clear()
+    DASH.login_rate._windows.clear()
+    DASH.guard._entries.clear()
+    DASH.guard_user._entries.clear()
     yield
     DASH.overview_cache.invalidate()
     DASH.groups_cache.invalidate()
@@ -538,6 +543,14 @@ async def dash_env(db):
     bot = make_http_bot(db)
     app = aioweb.Application()
     setup_dashboard(app, bot)
+    # ══ v16.1.0 عقد المصادقة: بذر مالك بوحدة must_change=0 (الاختبارات
+    # تجرّب وحدات اللوحة لا بوابة كلمة المرور الافتراضية 428) ══
+    from dashboard.auth import passwords as _auth_pw
+    from dashboard.auth import users as _auth_users
+    _u = await _auth_users.create_user(
+        db, REAL_USERNAME, _auth_pw.hash_password(REAL_PASSWORD),
+        _auth_pw.backend_name(), "owner", display_name="Owner", must_change=0)
+    assert _u is not None, "فشل بذر مالك الاختبار"
     client = TestClient(TestServer(app))
     await client.start_server()
     try:
@@ -552,6 +565,13 @@ async def _login(client):
     raw = r.headers.get("Set-Cookie", "")
     if "br7dash=" in raw:
         client._dash_token = raw.split("br7dash=", 1)[1].split(";", 1)[0]
+    # v16.1.0: CSRF انفصل عن الجلسة — التوكن يعاد في جسم الرد
+    try:
+        _data = await r.json()
+    except Exception:
+        _data = None
+    if isinstance(_data, dict) and _data.get("csrf"):
+        client._dash_token = str(_data["csrf"])
     return r
 
 
@@ -587,7 +607,7 @@ class TestDashboardHTTPv157:
         assert r.status == 200
         body = await r.text()
         for marker in ("tab-blocked", "tab-people", "tab-rules", "tab-features",
-                       "v15.8.0"):
+                       "v16.2.0"):
             assert marker in body, marker
 
     async def test_blocked_full_flow_http(self, dash_env, db):
