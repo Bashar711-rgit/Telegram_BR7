@@ -345,6 +345,17 @@ class _ConfigData:
     TARGET_GROUP_ID: int
     ADMIN_CHAT_ID: int
 
+    # ── v18.2.0 (المرحلة أ — التوزيع المزدوج، مواصفة المالك §4) ──
+    # ADMIN_ALERT_CHAT_ID: وجهة بطاقات الطلبات الإدارية — الغياب/0 يعني
+    # الاشتقاق من ADMIN_CHAT_ID (قاعدة التوافق §4 حرفياً).
+    # DUAL_ALERTS_ENABLED/ADMIN_CARD_ENABLED: أعلام قابلة للإيقاف من البيئة
+    # بلا نشر كود (قاطع طوارئ). الإرسال المزدوج لنفس المحادثة ممنوع —
+    # تساوي الوجهتين ⇒ تعطيل قسري بخطأ واضح (يُسجل عند الإقلاع).
+    ADMIN_ALERT_CHAT_ID: int
+    DUAL_ALERTS_ENABLED: bool
+    ADMIN_CARD_ENABLED: bool
+    ADMIN_SEND_MAX_RETRIES: int
+
     # ── Paths ──
     LOG_FILE: str
     DB_TYPE: str
@@ -809,6 +820,36 @@ class Config:
             if tg == 0 or admin == 0:
                 raise ValueError("TARGET_GROUP_ID and ADMIN_CHAT_ID must be non-zero")
 
+        # ══ v18.2.0 (المرحلة أ — التوزيع المزدوج، مواصفة المالك §4) ══
+        # وجهة بطاقات الطلبات الإدارية: ADMIN_ALERT_CHAT_ID تغلب إن وُجدت،
+        # وإلا تُشتق من ADMIN_CHAT_ID (قاعدة التوافق §4 حرفياً). أي قيمة
+        # غير رقمية تُتجاهل بتحذير ولا تُسقط التحميل (فشل-آمن).
+        _admin_alert_raw = str(
+            SecretManager.get("ADMIN_ALERT_CHAT_ID", None, required=False) or ""
+        ).strip()
+        try:
+            admin_alert = int(_admin_alert_raw) if _admin_alert_raw else 0
+        except Exception:
+            logger.warning(
+                f"ADMIN_ALERT_CHAT_ID non-numeric ({_admin_alert_raw[:8]}…) — "
+                "ignored, deriving admin destination from ADMIN_CHAT_ID"
+            )
+            admin_alert = 0
+        admin_alert_dest = admin_alert if admin_alert else admin
+        dual_alerts_enabled = SecretManager.get_bool("DUAL_ALERTS_ENABLED", True)
+        admin_card_enabled = SecretManager.get_bool("ADMIN_CARD_ENABLED", True)
+        admin_send_max_retries = max(1, SecretManager.get_int(
+            "ADMIN_SEND_MAX_RETRIES", 5, required=False) or 5)
+        # منع الإرسال المزدوج (مواصفة §4): الوجهتان نفس المحادثة ⇒ تعطيل قسري
+        # للوجهة الإدارية بخطأ واضح — لا تُرسل البطاقتان للمكان نفسه أبداً.
+        if (dual_alerts_enabled and admin_card_enabled
+                and admin_alert_dest and admin_alert_dest == tg):
+            logger.error(
+                "DUAL ALERTS REFUSED: members destination == admin destination "
+                f"({admin_alert_dest}) — admin card disabled to prevent double-send"
+            )
+            admin_card_enabled = False
+
         # v15.4.0 (طلب المالك — «معالجة الرسائل بنفس الوقت»): 3 → 8 عمال
         # متوازيين للمعالجة — الطابور الداخلي asyncio.Queue، كل عالٍ يعالج
         # حدثاً مستقلاً (_pipeline_sem سقف 20 لكل مراقب يبقى الحاجز الفعلي).
@@ -904,6 +945,10 @@ class Config:
             # ========== الأساسيات ==========
             TARGET_GROUP_ID=tg,
             ADMIN_CHAT_ID=admin,
+            ADMIN_ALERT_CHAT_ID=admin_alert_dest,
+            DUAL_ALERTS_ENABLED=dual_alerts_enabled,
+            ADMIN_CARD_ENABLED=admin_card_enabled,
+            ADMIN_SEND_MAX_RETRIES=admin_send_max_retries,
             LOG_FILE=log_file_path,
             DB_TYPE=db_type,
             DB_FILE=db_file_path,
@@ -1381,8 +1426,8 @@ class Config:
 #     الحدث الطازج يُسلّم متأخراً بدل إسقاطه (قتل نمط stale_dropped_
 #     queue_wait=285 أسقاط من بوت حي). فوق التشبع يبقى صمام القبول
 #     عند الالتقاط هو الحارس (تكلفة صفر كما v15.4.1).
-BOT_VERSION: Final = "18.1.0"
-BOT_CODENAME: Final = "النسخة المكتملة الموحّدة (v18.1.0) — تسليم أزرار 100% بإيصالات كاملة + محرك تسليم V2 حي (deliver_alert/outbox ذرّي) + وصول المرسل من جذوره (link-access v17.6) + الحل اللحظي للهوية (v17.7) + اتجاه عربي RTL موحّد (v17.8) + صيغة openmessage الحصرية للمراسلة (v17.9) + حارس ذاكرة ذكي بعتبة موحّدة (v18.0.0) + إصلاحات إنتاج الجذرية الستة (v18.0.1: DDL/ترحيلات/عضوية مجمّد/outbox PG/spec_json) + خط أساس اختباري مصفّر (1552/1552 صفر فشل)"
+BOT_VERSION: Final = "18.2.0"
+BOT_CODENAME: Final = "التوزيع المزدوج — المرحلة أ (v18.2.0): كل بطاقة طلب تُرسل لوجهتين مستقلتين (الأعضاء عبر المسار القائم حرفياً + الإدارة عبر بوت إداري مستقل خلف DUAL_ALERTS_ENABLED/ADMIN_CARD_ENABLED بفشل-آمن لا يمس مسار الأعضاء) على قاعدة النسخة المكتملة الموحّدة (v18.1.0): أزرار 100% بإيصالات كاملة + محرك تسليم V2 حي (deliver_alert/outbox ذرّي) + وصول المرسل من جذوره (link-access v17.6) + الحل اللحظي للهوية (v17.7) + اتجاه عربي RTL موحّد (v17.8) + صيغة openmessage الحصرية للمراسلة (v17.9) + حارس ذاكرة ذكي بعتبة موحّدة (v18.0.0) + إصلاحات إنتاج الجذرية الستة (v18.0.1) + خط أساس اختباري مصفّر (1552/1552 صفر فشل)"
 
 # =============================================================================
 # Pre-built config instance
