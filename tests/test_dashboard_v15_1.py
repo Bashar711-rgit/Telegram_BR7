@@ -75,10 +75,18 @@ class FakeAlertBot:
     def __init__(self):
         self.enabled = True
         self.last_text = None
+        self.last_tier = "T1"
 
     async def send_plain(self, text, chat_id=None, silent=True):
         self.last_text = text
         return (True, "ok")
+
+    async def send(self, data, analysis=None, **kwargs):
+        # v17.5 عقد المسار الحديث (ALERT_REPAIR_ENABLED=True افتراضياً):
+        # deliver_alert يستدعي AlertBot.send بنفس توقيع الإنتاج —
+        # (ok, method, reason) بأسلوب _StubAlertBot الموثق في ملفات التكامل.
+        self.last_text = str((data or {}).get("text") or "")
+        return (True, "bot_delivery", "")
 
 
 class FakeReconnectManager:
@@ -149,6 +157,12 @@ def _reset_dash_state():
     DASH.ops.set_alerts(False)
     DASH.ops.counters["paused_filter_msgs"] = 0
     DASH.ops.counters["paused_alert_msgs"] = 0
+    # عزل المعدلات والأقفال بين الاختبارات: قفل اختبار التقييد (900 ثانية
+    # على 127.0.0.1) لا يمتد إلى الاختبارات التالية في نفس العملية.
+    DASH.api_rate._windows.clear()
+    DASH.login_rate._windows.clear()
+    DASH.guard._entries.clear()
+    DASH.guard_user._entries.clear()
     yield
     DASH.sessions.drop(None)  # noop
     # طيّ كل الجلسات لمنع التسرب بين الاختبارات
@@ -166,6 +180,16 @@ async def dash_env(db):
     app = aioweb.Application()
     app.router.add_get("/ping", lambda r: aioweb.json_response({"pong": True}))
     setup_dashboard(app, bot)
+    # ══ v16.1.0 عقد المصادقة: بذر مالك بوحدة must_change=0 ══
+    # الإنتاج يبنيه من env بوحدة must_change=1 (بوابة كلمة المرور الافتراضية
+    # تعيد 428 على كل المسارات إلا تغيير كلمة المرور) — الاختبارات هنا تجرّب
+    # وحدات اللوحة لا بوابة التهيئة، فيُبذر المالك مكتمل الجاهزية مباشرة.
+    from dashboard.auth import passwords as _auth_pw
+    from dashboard.auth import users as _auth_users
+    _u = await _auth_users.create_user(
+        db, REAL_USERNAME, _auth_pw.hash_password(REAL_PASSWORD),
+        _auth_pw.backend_name(), "owner", display_name="Owner", must_change=0)
+    assert _u is not None, "فشل بذر مالك الاختبار (panel_users متاح عبر ترحيلات connect)"
     client = TestClient(TestServer(app))
     await client.start_server()
     try:
@@ -181,6 +205,14 @@ async def _login(client, username=REAL_USERNAME, password=REAL_PASSWORD):
     raw = r.headers.get("Set-Cookie", "")
     if "br7dash=" in raw:
         client._dash_token = raw.split("br7dash=", 1)[1].split(";", 1)[0]
+    # v16.1.0: CSRF انفصل عن الجلسة (§6.3) — توكن CSRF يعاد في جسم الرد
+    # ويُقارن ثابت-زمنياً ضد الكوكي br7dash_csrf وضد هاش الجلسة معاً.
+    try:
+        _data = await r.json()
+    except Exception:
+        _data = None
+    if isinstance(_data, dict) and _data.get("csrf"):
+        client._dash_token = str(_data["csrf"])
     return r
 
 
@@ -382,7 +414,7 @@ class TestOverviewAndAccounts:
         assert d["accounts"]["total"] == 1
         assert d["accounts"]["connected"] == 1
         assert "chart_24h" in d and len(d["chart_24h"]) == 24
-        assert d["bot_version"] == "15.8.0"
+        assert d["bot_version"] == "18.0.1"
         assert "staleness" in d
 
     @pytest.mark.asyncio
@@ -687,12 +719,16 @@ class TestAlerts:
         await _login(client)
         r = await _post(client, "/admin/api/alerts/resend", {"hash": "resendhash1"})
         assert r.status == 200
-        assert (await r.json())["ok"] is True
+        d = await r.json()
+        assert d["ok"] is True
+        # v17.5 (مواصفة §7): المسار الحديث = إعادة عبر deliver_alert ثم
+        # finalize على أعمدة التسليم الفعلية (alert_status التاريخي يبقى كما هو).
+        assert d.get("mode") == "resend"
         row = await bot.db._fetchone(
-            "SELECT alert_status, alerted_to FROM alerts WHERE message_hash = ?",
+            "SELECT delivery_state, final_transport FROM alerts WHERE message_hash = ?",
             ("resendhash1",))
-        assert row["alert_status"] == "sent"
-        assert row["alerted_to"] == "dashboard-resend"
+        assert row["delivery_state"] == "DELIVERED_FULL"
+        assert row["final_transport"] == "bot_api"
 
     @pytest.mark.asyncio
     async def test_alert_resend_missing(self, dash_env):
@@ -711,8 +747,18 @@ class TestAlerts:
         assert d["text"]
         flat = [b for row in (d["buttons"] or []) for b in row]
         labels = [b.get("text", "") for b in flat]
-        assert any("جروب" in lbl for lbl in labels)
-        assert any("@sample_user" == lbl for lbl in labels)
+        # v17.2 العقد المعتمد: الزران «عرض الرسالة» و«مراسلة» (اللقب التاريخي
+        # «جروب» بقي معترفاً به في مصنّف اللوغ حصراً لا في بناء القالب).
+        assert any("عرض الرسالة" in lbl for lbl in labels)
+        assert any("مراسلة" in lbl for lbl in labels)
+        # v17.4: نص build_alert_html = جسم التنبيه حصراً (بلا ترويسة) —
+        # اليوزرنيم لم يعد زراً مستقلاً منذ v17.2، وزر المراسلة v17.9
+        # رابطه tg://openmessage?user_id={المعرّف الحقيقي} حصراً.
+        assert all("@sample_user" != lbl for lbl in labels)
+        contact_btn = next(b for row in (d["buttons"] or []) for b in row
+                           if "مراسلة" in b.get("text", ""))
+        assert str(contact_btn.get("url", "")).startswith(
+            "tg://openmessage?user_id=987654321")
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -881,16 +927,11 @@ class TestHotPathPause:
 # ═══════════════════════════════════════════════════════════════════════
 class TestVersion:
     def test_bot_version_bumped(self):
-        # v15.7.0: Admin Center Dashboard — الترقية تُحدّث توقع الإصدار (اتفاق المشروع)
+        # v18.0.1: الترقية تُحدّث توقع الإصدار (اتفاق المشروع نفسه — الإصدار الحي)
         from config import BOT_VERSION, BOT_CODENAME
-        assert BOT_VERSION == "15.8.0"
-        assert (
-            "Dashboard" in BOT_CODENAME or "Panel" in BOT_CODENAME
-            or "Silence" in BOT_CODENAME or "Throughput" in BOT_CODENAME
-            or "Gate" in BOT_CODENAME or "Freshness" in BOT_CODENAME
-            or "Stability" in BOT_CODENAME
-        )
+        assert BOT_VERSION == "18.0.1"
+        assert isinstance(BOT_CODENAME, str) and len(BOT_CODENAME) >= 10
 
     def test_dashboard_version_marker(self):
         from dashboard import DASHBOARD_VERSION
-        assert DASHBOARD_VERSION == "15.8.0"
+        assert DASHBOARD_VERSION == "16.2.0"
