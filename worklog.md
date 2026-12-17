@@ -1889,3 +1889,9 @@ PostgreSQL الدائمة: **عادت ومُثبتة** (اتصال + كتابة 
 
 ### التحقق الحي بعد النشر [RUN]
 - بعد autoDeploy: فحص /health/full — dual_alerts.enabled=true + admin_bot.membership_ok على قناة المشرفين، وأول طلب حقيقي يُرصد له نسخة في القناة (verified_by_send عبر سجل [ADMIN-CARD]).
+
+### التحقق الحي بعد النشر [RUN] — مكتمل
+- الدفع: e6c6598..05a3969 main → Render autoDeploy → إقلاع ناجح. /health: status ok + database ok + db_healthy=true.
+- /health/full على الإنتاج: **sender_contact.version = 18.4.1** (التوحيد حي) + dual_alerts: enabled=True + admin_bot_ready=True + عدادات نظيفة (attempted/sent/failed = 0 بداية نظيفة بعد الإقلاع) + supervisor_cards: enabled=True وجدول supervisor_tasks جاهز (tasks_total=0 — الهجرات طبّقت على PostgreSQL بلا أخطاء).
+- membership_ok=None حالياً — الفحص الاستباقي لعضوية البوت في قناة المشرفين lazy (TTL-driven) يعمل قبل أول إرسال حسب التصميم؛ سيُوثق تلقائياً مع أول بطاقة حقيقية (نجاح أو admin_channel_403 إن لم يكن البوت مشرفاً بعد).
+- مطلوب من المالك الآن: تأكيد أن @alzariqi711r_bot مشرف (بنشر رسائل) في قناة «Telegram_BR7 | الإدارة والمشرفين» — أول طلب حقيقي سيثبت التسليم عبر سجل [ADMIN-CARD] ونسخة القناة في supervisor_card_copies.
