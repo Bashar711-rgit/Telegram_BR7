@@ -2564,11 +2564,17 @@ class EnhancedAccountMonitor:
     #   الإدارية من AlertBot (chat_id = وجهة الإدارة).
     # * الاستدعاءات المباشرة لوجهة الأعضاء لا تتغير حرفياً — لا قيمة
     #   إدارية تمر عبر مسار الأعضاء (حصرية القناة §7 محفوظة).
+    # ══ v18.3.0 (المرحلة ب — بطاقة المشرفين) ══
+    # * msg_hash يمرر من مسار التنبيه — إنشاء/قراءة صف supervisor_tasks
+    #   وبناء صفوف أزرار العمل (استلام/تصنيف/تقييم/متقدم) خلف
+    #   ADMIN_TASKS_ENABLED — فشل أي خطوة من هذه يعني بطاقة إدارية
+    #   بلا صفوف إضافية (قالب المرحلة أ حرفياً) بلا أي أثر على الأعضاء.
     def _maybe_send_admin_alert(
         self,
         data: Dict[str, Any],
         *,
         analysis: Optional[Dict[str, Any]] = None,
+        msg_hash: str = "",
     ) -> None:
         """إطلاق النسخة الإدارية (فشل-آمن متزامن — يقرأ الحالة فقط)."""
         try:
@@ -2579,7 +2585,7 @@ class EnhancedAccountMonitor:
                 return  # التوزيع المزدوج معطل أو بلا وجهة — صمت مقصود موثق
             _gus().inc("admin_card_attempted")
             spawn_bg(
-                self._admin_alert_copy_task(admin_bot, data, analysis),
+                self._admin_alert_copy_task(admin_bot, data, analysis, msg_hash=msg_hash),
                 name=f"admin-alert-copy-{self.account.get('name', '?')}"
             )
         except Exception as _dual_err:
@@ -2592,23 +2598,64 @@ class EnhancedAccountMonitor:
         admin_bot: Any,
         data: Dict[str, Any],
         analysis: Optional[Dict[str, Any]],
+        msg_hash: str = "",
     ) -> None:
         """مهمة الإرسال للوجهة الإدارية — فشلها لوج وعدّاد فقط."""
         from unified_alerts.stats import get_unified_stats as _gus
         _t0 = time.perf_counter()
         try:
+            # ══ v18.3.0 (بطاقة المشرفين): صف مهمة + صفوف أزرار العمل ══
+            extra_rows = None
+            task = None
+            _db = getattr(self, "db", None)
+            _tasks_on = bool(getattr(CFG, "ADMIN_TASKS_ENABLED", False))
+            if msg_hash and _tasks_on and _db is not None:
+                try:
+                    task = await _db.get_or_create_supervisor_task(
+                        msg_hash,
+                        chat_id=int(data.get("chat_id") or 0),
+                        message_id=int(data.get("message_id") or 0),
+                        sender_id=int(data.get("sender_id") or 0),
+                        admin_chat_id=int(getattr(admin_bot, "chat_id", 0) or 0),
+                    )
+                    if task and int(task.get("task_id") or 0) > 0:
+                        from supervisor_card import supervisor_rows as _sv_rows
+                        extra_rows = _sv_rows(task)
+                except Exception as _sv_err:
+                    extra_rows = None
+                    _gus().inc("supervisor_rows_errors")
+                    logger.warning(
+                        f"[ADMIN-CARD] supervisor rows skipped: "
+                        f"{type(_sv_err).__name__}: {str(_sv_err)[:120]} — "
+                        "بطاقة المرحلة أ تُرسل كما هي (فشل-آمن)"
+                    )
             # نسخة سطحية من البيانات — مسار الإدارة لا يعدّل مدخلات الأعضاء
             # (AlertBot.send يبني الحمولة من data عبر build_alert_html داخلياً
             # ويملك فحص العضوية والسلّم المستقل لقناته الإدارية).
             payload = dict(data)
-            ok, method, reason = await admin_bot.send(payload, analysis=analysis)
+            ok, method, reason = await admin_bot.send(
+                payload, analysis=analysis, extra_rows=extra_rows)
             _ms = (time.perf_counter() - _t0) * 1000.0
             if ok:
                 _gus().inc("admin_card_sent")
+                if extra_rows:
+                    _gus().inc("supervisor_card_sent")
                 logger.info(
                     f"[ADMIN-CARD] delivered dest={admin_bot.chat_id} "
                     f"method={method or '-'} latency_ms={_ms:.0f}"
+                    + (" supervisor_rows=yes" if extra_rows else "")
                 )
+                # v18.3.0: ربط message_id البطاقة الإدارية بالمهمة —
+                # يسمح بأي إدارة لاحقة على البطاقة نفسها (فشله لوج فقط).
+                if task and int(task.get("task_id") or 0) > 0 and _db is not None:
+                    try:
+                        _amid = int(getattr(admin_bot, "last_alert_message_id", 0) or 0)
+                        if _amid:
+                            await _db.set_supervisor_task(
+                                int(task["task_id"]), admin_message_id=_amid)
+                    except Exception as _link_err:
+                        logger.debug(
+                            f"supervisor task link skipped: {type(_link_err).__name__}")
             else:
                 _gus().inc("admin_card_failed")
                 logger.warning(
@@ -2982,7 +3029,8 @@ class EnhancedAccountMonitor:
                 async with self._stats_lock: self._stats["last_alert_time"] = time.time()
                 # v18.2.0 (المرحلة أ): نسخة إدارية مستقلة — بعد تأكيد تسليم
                 # الأعضاء حصراً، خلفية بلا حجب، وفشلها لا يغير هذه النتيجة.
-                self._maybe_send_admin_alert(data, analysis=analysis)
+                # v18.3.0 (المرحلة ب): msg_hash يمرر لبناء بطاقة المشرفين.
+                self._maybe_send_admin_alert(data, analysis=analysis, msg_hash=msg_hash)
         try:
             _fb_links = build_telegram_links(
                 data.get("chat_id"), data.get("message_id"), username=data.get("chat_username")

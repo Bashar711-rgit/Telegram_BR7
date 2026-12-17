@@ -1553,6 +1553,7 @@ class AlertBot:
         use_group_fallback: bool = False,
         no_buttons: bool = False,
         force_contact_callback: bool = False,
+        extra_rows: Optional[List[List[Dict[str, Any]]]] = None,
     ) -> Dict[str, Any]:
         """حمولة sendMessage — الدالة المركزية build_alert_buttons تبني
         صف الأزرار الموحد [ @username|مراسلة ][ جروب ] (v14.9.2).
@@ -1600,6 +1601,27 @@ class AlertBot:
                 )
         except Exception:
             pass
+        # ══ v18.3.0 (المرحلة ب — بطاقة المشرفين): صفوف إضافية تُلحق بعد بوابة
+        # السلك — callback-only حصراً من supervisor_card.supervisor_rows
+        # (بلا url/copy) فلا تتأثر بوابة الروابط ولا سلّم المرشّحات، وتُسحق
+        # دفاعياً على 64 بايت هنا أيضاً (نفس سقف _convert_row).
+        if extra_rows:
+            try:
+                _sv_rows: List[List[Dict[str, Any]]] = []
+                for _row in extra_rows:
+                    _r = [
+                        {"text": str(b.get("text") or ""),
+                         "callback_data": str(b.get("callback_data") or "")[:64]}
+                        for b in (_row or [])
+                        if str(b.get("text") or "").strip()
+                        and str(b.get("callback_data") or "").strip()
+                    ]
+                    if _r:
+                        _sv_rows.append(_r)
+                if _sv_rows:
+                    kb = kb + _sv_rows
+            except Exception as _sv_err:
+                logger.debug(f"extra_rows attach skipped: {type(_sv_err).__name__}")
         payload: Dict[str, Any] = {
             "chat_id": self.chat_id,
             "text": built["text"],
@@ -1621,6 +1643,7 @@ class AlertBot:
         sender_username: Optional[str] = None,
         contact_target: Optional[ContactTarget] = None,
         context: Optional[Dict[str, Any]] = None,
+        extra_rows: Optional[List[List[Dict[str, Any]]]] = None,
     ) -> Tuple[bool, str, str]:
         """يرسل تنبيهاً واحداً عبر Bot API بالقالب الموحد.
 
@@ -1712,6 +1735,12 @@ class AlertBot:
             _mt_first = _has_tg_scheme_button(built)
         except Exception:
             _mt_first = False
+        # ══ v18.3.0: البطاقة الإدارية (extra_rows) تتخطى mtproto-first —
+        # مسار T5 يبني لوحته من built.buttons ويفتقد صفوف المشرفين؛ بدل
+        # بطاقتين مختلفتين لوحيتين، نذهب مباشرة لسلّم Bot API الذي يلحق
+        # الصفوف الإضافية على كل إعادة بناء (فشل-آمن وموحد).
+        if extra_rows:
+            _mt_first = False
         if _mt_first and self._client is not None:
             try:
                 _tgt = built.get("contact_target")
@@ -1802,13 +1831,15 @@ class AlertBot:
                 built, include_user_button=True,
                 contact_candidate_index=len(
                     list(((built.get("button_kwargs") or {}).get("contact_candidates")) or [])),
-                force_contact_callback=True)
+                force_contact_callback=True,
+                extra_rows=extra_rows)
             logger.info(
                 "[SENDER] tg_user_blocked=PREHEAL start=source_link "
                 "contact_button=callback (memory ttl=6h)"
             )
         else:
-            payload = self._build_payload(built, include_user_button=True)
+            payload = self._build_payload(built, include_user_button=True,
+                                          extra_rows=extra_rows)
         _sync_built_buttons(built, payload)
 
         for attempt in range(1, self.max_retries + 1):
@@ -1924,6 +1955,7 @@ class AlertBot:
                     payload = self._build_payload(
                         built, include_user_button=True,
                         contact_candidate_index=_contact_idx,
+                        extra_rows=extra_rows,
                     )
                     _sync_built_buttons(built, payload)
                     logger.warning(
@@ -1953,6 +1985,7 @@ class AlertBot:
                     built, include_user_button=True,
                     contact_candidate_index=len(_cands),  # بعد آخر مرشّح
                     force_contact_callback=True,
+                    extra_rows=extra_rows,
                 )
                 _sync_built_buttons(built, payload)
                 logger.warning(
@@ -1978,6 +2011,7 @@ class AlertBot:
                         include_user_button=not sender_dropped,
                         contact_candidate_index=_contact_idx,
                         use_group_fallback=True,
+                        extra_rows=extra_rows,
                     )
                     _sync_built_buttons(built, payload)
                     logger.warning(
@@ -1988,7 +2022,8 @@ class AlertBot:
                     continue
                 # الـ fallback رُفض أيضاً → الأزرار المعطوبة تُحذف والتنبيه يصل
                 buttons_dropped = True
-                payload = self._build_payload(built, no_buttons=True)
+                payload = self._build_payload(built, no_buttons=True,
+                                              extra_rows=extra_rows)
                 _sync_built_buttons(built, payload)
                 logger.warning(
                     f"⚠️ AlertBot BUTTON_URL_INVALID بعد الـ fallback "
@@ -2011,7 +2046,8 @@ class AlertBot:
                 )
                 if _has_tg and not sender_dropped:
                     sender_dropped = True  # إسقاط أزرار tg:// فقط — يبقى t.me
-                    payload = self._build_payload(built, sanitize_tg=True)
+                    payload = self._build_payload(built, sanitize_tg=True,
+                                                  extra_rows=extra_rows)
                     _sync_built_buttons(built, payload)
                     logger.warning(
                         f"⚠️ AlertBot button rejected ({desc[:80]}) — إعادة الإرسال "

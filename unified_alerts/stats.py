@@ -114,6 +114,16 @@ _BASE: Dict[str, int] = {
     "membership_canary_ok": 0,
     "membership_canary_lost": 0,
     "delivery_retention_purged": 0,
+    # ══ v18.3.0 بطاقة المشرفين (المرحلة ب) ══
+    "supervisor_card_sent": 0,
+    "supervisor_rows_errors": 0,
+    "supervisor_cb_ok": 0,
+    "supervisor_cb_denied": 0,
+    "supervisor_cb_errors": 0,
+    "supervisor_claimed": 0,
+    "supervisor_classified": 0,
+    "supervisor_rated": 0,
+    "supervisor_blocked": 0,
 }
 
 

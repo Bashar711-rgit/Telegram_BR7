@@ -356,6 +356,13 @@ class _ConfigData:
     ADMIN_CARD_ENABLED: bool
     ADMIN_SEND_MAX_RETRIES: int
 
+    # ── v18.3.0 (المرحلة ب — بطاقة المشرفين) ──
+    # ADMIN_TASKS_ENABLED: أزرار العمل التفاعلية (استلام/تصنيف/تقييم/متقدم)
+    # على البطاقة الإدارية — آلة حالات supervisor_tasks + callbacks. الافتراضي
+    # مفعّل (أحدث رسالة صريحة من المالك «فعيل كل الميزات»). قاطع طوارئ
+    # بلا نشر كود: false يعيد البطاقة الإدارية لقالب المرحلة أ حرفياً.
+    ADMIN_TASKS_ENABLED: bool
+
     # ── Paths ──
     LOG_FILE: str
     DB_TYPE: str
@@ -850,6 +857,9 @@ class Config:
             )
             admin_card_enabled = False
 
+        # ══ v18.3.0 (المرحلة ب — بطاقة المشرفين) ══
+        admin_tasks_enabled = SecretManager.get_bool("ADMIN_TASKS_ENABLED", True)
+
         # v15.4.0 (طلب المالك — «معالجة الرسائل بنفس الوقت»): 3 → 8 عمال
         # متوازيين للمعالجة — الطابور الداخلي asyncio.Queue، كل عالٍ يعالج
         # حدثاً مستقلاً (_pipeline_sem سقف 20 لكل مراقب يبقى الحاجز الفعلي).
@@ -949,6 +959,7 @@ class Config:
             DUAL_ALERTS_ENABLED=dual_alerts_enabled,
             ADMIN_CARD_ENABLED=admin_card_enabled,
             ADMIN_SEND_MAX_RETRIES=admin_send_max_retries,
+            ADMIN_TASKS_ENABLED=admin_tasks_enabled,
             LOG_FILE=log_file_path,
             DB_TYPE=db_type,
             DB_FILE=db_file_path,
@@ -1426,8 +1437,8 @@ class Config:
 #     الحدث الطازج يُسلّم متأخراً بدل إسقاطه (قتل نمط stale_dropped_
 #     queue_wait=285 أسقاط من بوت حي). فوق التشبع يبقى صمام القبول
 #     عند الالتقاط هو الحارس (تكلفة صفر كما v15.4.1).
-BOT_VERSION: Final = "18.2.0"
-BOT_CODENAME: Final = "التوزيع المزدوج — المرحلة أ (v18.2.0): كل بطاقة طلب تُرسل لوجهتين مستقلتين (الأعضاء عبر المسار القائم حرفياً + الإدارة عبر بوت إداري مستقل خلف DUAL_ALERTS_ENABLED/ADMIN_CARD_ENABLED بفشل-آمن لا يمس مسار الأعضاء) على قاعدة النسخة المكتملة الموحّدة (v18.1.0): أزرار 100% بإيصالات كاملة + محرك تسليم V2 حي (deliver_alert/outbox ذرّي) + وصول المرسل من جذوره (link-access v17.6) + الحل اللحظي للهوية (v17.7) + اتجاه عربي RTL موحّد (v17.8) + صيغة openmessage الحصرية للمراسلة (v17.9) + حارس ذاكرة ذكي بعتبة موحّدة (v18.0.0) + إصلاحات إنتاج الجذرية الستة (v18.0.1) + خط أساس اختباري مصفّر (1552/1552 صفر فشل)"
+BOT_VERSION: Final = "18.3.0"
+BOT_CODENAME: Final = "بطاقة المشرفين (v18.3.0): المرحلة ب من التوزيع المزدوج — كل بطاقة إدارية تحمل أزرار العمل التفاعلية (استلام/تصنيف/تقييم/متقدم) بآلة حالات supervisor_tasks + callbacks خلف ADMIN_TASKS_ENABLED (فشل-آمن لا يمس مسار الأعضاء ولا المرحلة أ) على قاعدة المرحلة أ (v18.2.0): كل بطاقة طلب تُرسل لوجهتين مستقلتين (الأعضاء عبر المسار القائم حرفياً + الإدارة عبر بوت إداري مستقل خلف DUAL_ALERTS_ENABLED/ADMIN_CARD_ENABLED بفشل-آمن لا يمس مسار الأعضاء) على قاعدة النسخة المكتملة الموحّدة (v18.1.0): أزرار 100% بإيصالات كاملة + محرك تسليم V2 حي (deliver_alert/outbox ذرّي) + وصول المرسل من جذوره (link-access v17.6) + الحل اللحظي للهوية (v17.7) + اتجاه عربي RTL موحّد (v17.8) + صيغة openmessage الحصرية للمراسلة (v17.9) + حارس ذاكرة ذكي بعتبة موحّدة (v18.0.0) + إصلاحات إنتاج الجذرية الستة (v18.0.1) + خط أساس اختباري مصفّر (1552/1552 صفر فشل)"
 
 # =============================================================================
 # Pre-built config instance

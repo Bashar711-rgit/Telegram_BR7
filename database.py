@@ -426,6 +426,7 @@ class EnhancedDatabase(LinkAccessMixin):
             await self._migrate_panel_auth()
             await self._migrate_panel_accounts_v18()  # v18.0.1: أعمدة وحدة إدارة الحسابات
             await self._migrate_link_access_v176()  # v17.6
+            await self._migrate_supervisor_tasks_v183()  # v18.3.0: بطاقة المشرفين
             await self._ensure_queue_dedup_index()
             await self._create_indexes()
             self.is_connected = True
@@ -5952,6 +5953,216 @@ class EnhancedDatabase(LinkAccessMixin):
                             )
         except Exception as e:
             logger.error(f"Backup upload error: {e}")
+
+    # ─── Supervisor Tasks (v18.3.0 — بطاقة المشرفين) ───────────────────────
+    _SUPERVISOR_TASK_COLUMNS = frozenset({
+        "state", "claimed_by", "claimed_by_id", "classification",
+        "rating", "advanced", "admin_chat_id", "admin_message_id",
+    })
+
+    async def _migrate_supervisor_tasks_v183(self) -> None:
+        """v18.3.0 (المرحلة ب — بطاقة المشرفين): جدولا آلة الحالة.
+
+        Additive بحت: CREATE IF NOT EXISTS + فهارس — فشل الجدولة لا يوقف
+        الإقلاع (الميزة تُعطل ذاتياً في المسارات المستدعية بفشل-آمن).
+        المرجع التوثيقي: migrations/0009_supervisor_tasks.sql
+        """
+        stmts = """
+            CREATE TABLE IF NOT EXISTS supervisor_tasks (
+                task_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                msg_hash TEXT UNIQUE NOT NULL,
+                chat_id INTEGER NOT NULL DEFAULT 0,
+                message_id INTEGER NOT NULL DEFAULT 0,
+                sender_id INTEGER NOT NULL DEFAULT 0,
+                state TEXT DEFAULT 'new',
+                claimed_by TEXT DEFAULT '',
+                claimed_by_id INTEGER DEFAULT 0,
+                classification TEXT DEFAULT '',
+                rating TEXT DEFAULT '',
+                advanced TEXT DEFAULT '',
+                admin_chat_id INTEGER DEFAULT 0,
+                admin_message_id INTEGER DEFAULT 0,
+                created_at REAL,
+                updated_at REAL
+            )
+        """
+        events = """
+            CREATE TABLE IF NOT EXISTS supervisor_task_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL,
+                action TEXT DEFAULT '',
+                actor TEXT DEFAULT '',
+                actor_id INTEGER DEFAULT 0,
+                detail TEXT DEFAULT '',
+                created_at REAL
+            )
+        """
+        for raw in (stmts, events):
+            try:
+                sql = self._pg_translate_ddl(raw) if self.db_type == "postgresql" else raw
+                await self._execute(sql)
+            except Exception as e:
+                logger.warning(
+                    f"supervisor tables migration skipped: {type(e).__name__}: "
+                    f"{str(e)[:120]}"
+                )
+        for stmt in (
+            "CREATE INDEX IF NOT EXISTS idx_supervisor_tasks_state "
+            "ON supervisor_tasks (state)",
+            "CREATE INDEX IF NOT EXISTS idx_supervisor_task_events_task "
+            "ON supervisor_task_events (task_id)",
+        ):
+            try:
+                await self._execute(stmt)
+            except Exception as e:
+                logger.debug(f"supervisor index skipped: {type(e).__name__}: {str(e)[:120]}")
+        await self._commit()
+
+    async def get_or_create_supervisor_task(
+        self,
+        msg_hash: str,
+        chat_id: int = 0,
+        message_id: int = 0,
+        sender_id: int = 0,
+        admin_chat_id: int = 0,
+    ) -> Optional[Dict[str, Any]]:
+        """إرجاع صف المهمة لمقعد التنبيه (msg_hash) — إنشاؤه إن غاب.
+
+        Upsert idempotent بآلية محايدتين: INSERT DO NOTHING ثم SELECT —
+        يعمل على المحركين بلا تعارض سباق (الفائز ينشئ، الباقي يقرأ).
+        أي فشل = None (المستدعي يرسل البطاقة بلا صفوف إدارية — فشل-آمن).
+        """
+        if not msg_hash or self.db_type not in ("sqlite", "postgresql"):
+            return None
+        try:
+            import time as _t
+            now = float(_t.time())
+            await self._execute(
+                "INSERT INTO supervisor_tasks "
+                "(msg_hash, chat_id, message_id, sender_id, admin_chat_id, "
+                "state, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, 'new', ?, ?) "
+                "ON CONFLICT (msg_hash) DO NOTHING",
+                (str(msg_hash), int(chat_id or 0), int(message_id or 0),
+                 int(sender_id or 0), int(admin_chat_id or 0), now, now),
+            )
+            await self._commit()
+        except Exception as e:
+            logger.debug(f"supervisor task insert skipped: {type(e).__name__}: {str(e)[:120]}")
+        try:
+            row = await self._fetchone(
+                "SELECT * FROM supervisor_tasks WHERE msg_hash = ?",
+                (str(msg_hash),),
+            )
+            return row
+        except Exception as e:
+            logger.debug(f"supervisor task read failed: {type(e).__name__}")
+            return None
+
+    async def set_supervisor_task(self, task_id: int, **fields: Any) -> bool:
+        """تحديث حقول مهمة محددة (قائمة بيضاء) — updated_at تلقائي.
+
+        أعمدة مسموحة فقط: state/claimed_by/claimed_by_id/classification/
+        rating/advanced/admin_chat_id/admin_message_id — أي اسم آخر
+        يُتجاهل بصدق (لا SQL مركب من مدخلات خارجية).
+        """
+        try:
+            tid = int(task_id or 0)
+        except Exception:
+            return False
+        if tid <= 0:
+            return False
+        updates = {k: v for k, v in (fields or {}).items()
+                   if k in self._SUPERVISOR_TASK_COLUMNS}
+        if not updates:
+            return False
+        import time as _t
+        updates["updated_at"] = float(_t.time())
+        sets = ", ".join(f"{k} = ?" for k in updates)
+        params = tuple(updates.values()) + (tid,)
+        try:
+            await self._execute(
+                f"UPDATE supervisor_tasks SET {sets} WHERE task_id = ?", params)
+            await self._commit()
+            return True
+        except Exception as e:
+            logger.debug(f"supervisor task update failed: {type(e).__name__}")
+            return False
+
+    async def record_supervisor_event(
+        self,
+        task_id: int,
+        action: str,
+        actor: str = "",
+        actor_id: int = 0,
+        detail: str = "",
+    ) -> bool:
+        """سجل تدقيق لكل انتقال حالة/إجراء مشرف — فشله لوج فقط."""
+        try:
+            tid = int(task_id or 0)
+        except Exception:
+            return False
+        if tid <= 0:
+            return False
+        try:
+            import time as _t
+            await self._execute(
+                "INSERT INTO supervisor_task_events "
+                "(task_id, action, actor, actor_id, detail, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (tid, str(action or "")[:40], str(actor or "")[:80],
+                 int(actor_id or 0), str(detail or "")[:200], float(_t.time())),
+            )
+            await self._commit()
+            return True
+        except Exception as e:
+            logger.debug(f"supervisor event record failed: {type(e).__name__}")
+            return False
+
+    async def get_supervisor_task(self, task_id: int) -> Optional[Dict[str, Any]]:
+        """قراءة صف مهمة بالمعرف — None بلا صف/فشل."""
+        try:
+            tid = int(task_id or 0)
+        except Exception:
+            return None
+        if tid <= 0:
+            return None
+        try:
+            return await self._fetchone(
+                "SELECT * FROM supervisor_tasks WHERE task_id = ?", (tid,))
+        except Exception:
+            return None
+
+    async def get_supervisor_task_stats(self) -> Dict[str, Any]:
+        """عدادات آلة الحالة لقسم /health/full — فشل-آمن (مفاتيح ثابتة)."""
+        out: Dict[str, Any] = {
+            "tasks_total": 0, "tasks_new": 0, "tasks_claimed": 0,
+            "tasks_rejected": 0, "tasks_closed": 0, "events_total": 0,
+        }
+        if self.db_type not in ("sqlite", "postgresql"):
+            return out
+        try:
+            rows = await self._fetchall(
+                "SELECT state, COUNT(*) AS n FROM supervisor_tasks "
+                "GROUP BY state", ())
+            total = 0
+            for r in rows or []:
+                n = int(r.get("n") or 0)
+                total += n
+                st = str(r.get("state") or "")
+                key = f"tasks_{st}" if f"tasks_{st}" in out else ""
+                if key:
+                    out[key] = n
+            out["tasks_total"] = total
+        except Exception as e:
+            logger.debug(f"supervisor stats tasks failed: {type(e).__name__}")
+        try:
+            row = await self._fetchone(
+                "SELECT COUNT(*) AS n FROM supervisor_task_events", ())
+            out["events_total"] = int((row or {}).get("n") or 0)
+        except Exception as e:
+            logger.debug(f"supervisor stats events failed: {type(e).__name__}")
+        return out
 
     # ─── Close ─────────────────────────────────────────────────────────────
     async def close(self) -> None:

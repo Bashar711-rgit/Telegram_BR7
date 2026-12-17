@@ -1429,6 +1429,48 @@ class EnhancedTelegramBot:
             section["error"] = type(e).__name__
         return section
 
+    async def _supervisor_cards_health(self) -> Dict[str, Any]:
+        """v18.3.0 (المرحلة ب — بطاقة المشرفين): لقطة /health/full.
+
+        بلا أسرار ولا معرفات: العلم + آلة الحالة (عدادات المهام بالحالة +
+        الأحداث) + عدّادات الضغطات (ok/denied/errors) من العدادات الموحدة.
+        فشل-آمن: أي خلل يعيد لقطة صادقة بدل استثناء يكسر الحمولة.
+        """
+        section: Dict[str, Any] = {}
+        try:
+            section["enabled"] = bool(
+                getattr(CFG, "ADMIN_TASKS_ENABLED", False)
+                and getattr(CFG, "ADMIN_CARD_ENABLED", False)
+            )
+            db = getattr(self, "db", None)
+            if db is not None and getattr(db, "is_connected", False):
+                try:
+                    section["tasks"] = await db.get_supervisor_task_stats()
+                except Exception as e:
+                    section["tasks"] = {"error": type(e).__name__}
+            else:
+                section["tasks"] = None
+            try:
+                from unified_alerts.stats import get_unified_stats
+                st = get_unified_stats().snapshot()
+            except Exception:
+                st = {}
+            section["counters"] = {
+                "cards_with_rows": int(st.get("supervisor_card_sent", 0) or 0),
+                "rows_errors": int(st.get("supervisor_rows_errors", 0) or 0),
+                "callback_ok": int(st.get("supervisor_cb_ok", 0) or 0),
+                "callback_denied": int(st.get("supervisor_cb_denied", 0) or 0),
+                "callback_errors": int(st.get("supervisor_cb_errors", 0) or 0),
+                "claimed": int(st.get("supervisor_claimed", 0) or 0),
+                "classified": int(st.get("supervisor_classified", 0) or 0),
+                "rated": int(st.get("supervisor_rated", 0) or 0),
+                "blocked": int(st.get("supervisor_blocked", 0) or 0),
+            }
+        except Exception as e:
+            section["available"] = False
+            section["error"] = type(e).__name__
+        return section
+
     async def _build_full_payload(self) -> Dict[str, Any]:
         """بناء حمولة /health/full كاملة — تُستدعى من حلقة اللقطة (كل 10s).
 
@@ -1471,6 +1513,8 @@ class EnhancedTelegramBot:
             # ══ v18.2.0 (المرحلة أ — التوزيع المزدوج): حالة النسخة الإدارية ══
             # بلا أسرار إطلاقاً: أعلام + جاهزية + عضوية + عدّادات التسليم فقط.
             "dual_alerts": self._dual_alerts_health(),
+            # ══ v18.3.0 (المرحلة ب — بطاقة المشرفين): آلة الحالة والضغطات ══
+            "supervisor_cards": await self._supervisor_cards_health(),
 
             # ══ v14.9.1: حالة أزرار التنبيهات (عضوية بوت التنبيهات) ══
             "alert_bot": (
