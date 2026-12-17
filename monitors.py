@@ -2682,6 +2682,7 @@ class EnhancedAccountMonitor:
                     )
             # ══ v18.4.0: قالب بطاقة المشرفين الكامل (من الجداول القائمة) ══
             card_html = None
+            _template_reason = ""
             if _db is not None and task and int(task.get("task_id") or 0) > 0:
                 try:
                     _ctx = await _db.get_supervisor_card_context(
@@ -2689,11 +2690,64 @@ class EnhancedAccountMonitor:
                     card_html = _supervisor_card_html_from_ctx(_ctx, analysis)
                 except Exception as _card_err:
                     card_html = None
+                    _template_reason = f"ctx:{type(_card_err).__name__}"
                     _gus().inc("admin_card_template_errors")
                     logger.debug(
                         f"admin card template skipped: "
                         f"{type(_card_err).__name__}: {str(_card_err)[:120]}"
                     )
+            # ══ v18.4.2 — «بنفس البطاقة» ممنوع: القالب الغني لا يهبط صامتاً
+            # إلى legacy (قرار المالك: بطاقة المشرفين في قناة المشرفين حرفياً).
+            # task مفقود (ADMIN_TASKS_ENABLED=false أو فشل إنشاء الصف) أو
+            # السياق فشل ⇒ بناء القالب من صف alerts مباشرة (بيانات موثقة
+            # حصراً — لا قيم مُختلقة). legacy يبقى فقط عند غياب الصف ذاته.
+            if card_html is None and _db is not None and msg_hash:
+                try:
+                    _arow = await _db.get_alert_row_basic(msg_hash)
+                    if _arow:
+                        _now = time.time()
+                        _ts = float(_arow.get("timestamp") or 0) or _now
+                        # alert_text مخزّن مهرَّب HTML (مخرج build_alert_html
+                        # v17.4) — فك الهروب كي لا يهرب القالب مرتين.
+                        from html import unescape as _html_unesc
+                        _raw_body = _html_unesc(
+                            str(_arow.get("alert_text") or "")).strip()
+                        # الرمز القصير: من المهمة إن وُجدت (اتساق مع الأزرار)،
+                        # وإلا فضاء منفصل بلا تصادم مع أرقام supervisor_tasks.
+                        if task and int(task.get("task_id") or 0) > 0:
+                            _code_id = int(task["task_id"])
+                            _fb_state = str(task.get("state") or "new")
+                        else:
+                            _code_id = 10_000_000 + int(_arow.get("id") or 0)
+                            _fb_state = "new"
+                        _fallback_ctx = {
+                            "task_id": _code_id,
+                            "state": _fb_state,
+                            "age_s": max(0, int(_now - _ts)),
+                            "display": str(_arow.get("sender_display") or ""),
+                            "username": str(_arow.get("sender_username") or ""),
+                            "sender_id": int(_arow.get("sender_id") or 0),
+                            "keyword": str(_arow.get("keyword") or ""),
+                            "confidence": _arow.get("confidence"),
+                            "account_name": str(_arow.get("account_name") or ""),
+                            "body_text": _raw_body,
+                            "contact_url": str(_arow.get("sender_contact_url") or ""),
+                            "msg_link": str(_arow.get("msg_link") or ""),
+                        }
+                        card_html = _supervisor_card_html_from_ctx(
+                            _fallback_ctx, analysis)
+                        if card_html:
+                            _template_reason = _template_reason or "task_missing"
+                except Exception as _fb_err:
+                    _template_reason = _template_reason or \
+                        f"fallback:{type(_fb_err).__name__}"
+            if card_html is None and msg_hash:
+                # هبوط legacy صادق — تحذير ظاهر لا صمت (سبب مقروء)
+                _gus().inc("admin_card_legacy_fallback")
+                logger.warning(
+                    f"[ADMIN-CARD] legacy fallback hash={str(msg_hash)[:16]} "
+                    f"reason={_template_reason or 'no_alert_row'} — "
+                    "بطاقة الأعضاء تُرسل للإدارة كما هي (فشل-آمن)")
             # ══ الوجهات (v18.4.1 — قرار المالك): قناة المشرفين أولاً ══
             # نسخة واحدة في القناة؛ غيابها يعيد وضع v18.4.0 (خاص كل
             # مشرف من ADMIN_USER_IDS) ثم التوافق الأقدم (وجهة واحدة).

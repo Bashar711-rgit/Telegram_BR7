@@ -573,9 +573,13 @@ class AlertBotClient:
     ) -> Tuple[bool, str]:
         """حارسا المحادثة والصلاحية معاً — (مسموح، سبب).
 
-        v18.4.0 (مواصفة حرفية): ADMIN_USER_IDS مضبوطة ⇒ الضاغط يجب أن
-        يكون ضمن القائمة حصراً — التحقق من from_user.id داخل معالج
-        الأزرار. القائمة فارغة ⇒ السلوك القديم (DM صاحبها / قناة مشرفها).
+        v18.4.0 (مواصفة حرفية): ADMIN_USER_IDS مضبوطة ⇒ الضاغط ضمن القائمة
+        حصراً — التحقق من from_user.id داخل معالج الأزرار.
+        v18.4.2 (قرار المالك الحي 2026-12-17): «أي عضو في قناة المشرفين
+        يعتبر مشرفاً مصرحاً له بكل الميزات» — الضغط من قناة المشرفين من
+        خارج القائمة يُفحص عضوياً: participant فعلي (بلا has_left/banned)
+        = مصرح. خارج القناة أو فشل الفحص ⇒ رفض صادق (فشل-مغلق).
+        القائمة تبقى تجاوزاً فورياً بلا شبكة (ويعمل حتى لو تعطل فحص العضوية).
         """
         chat_id = getattr(event, "chat_id", None)
         if not self._same_chat(chat_id, dest):
@@ -583,8 +587,25 @@ class AlertBotClient:
         sender_id = getattr(event, "sender_id", None)
         ids = self._sv_admin_ids()
         if ids:
-            return supervisor_card.is_privileged_press(
+            ok, reason = supervisor_card.is_privileged_press(
                 dest, sender_id, None, admin_ids=ids)
+            if ok:
+                return True, ""
+            # ══ v18.4.2 — حوكمة العضوية (قرار المالك): خارج القائمة لكنه
+            # عضو فعلي في قناة المشرفين ⇒ مصرح بكل الميزات.
+            if dest < 0 and sender_id:
+                try:
+                    perm = await event.client.get_permissions(dest, sender_id)
+                except Exception as e:
+                    logger.debug(
+                        f"sv membership check failed: {type(e).__name__} "
+                        "— deny honestly (fail-closed)")
+                    perm = None
+                if perm is not None \
+                        and not bool(getattr(perm, "has_left", True)) \
+                        and not bool(getattr(perm, "is_banned", False)):
+                    return True, "channel_member"
+            return False, reason
         if dest > 0:
             # محادثة خاصة مع البوت — صاحبها فقط (لا نظام صلاحيات هنا)
             return supervisor_card.is_privileged_press(dest, sender_id, None)

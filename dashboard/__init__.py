@@ -43,7 +43,7 @@ Telegram_BR7 — Lightweight Control Dashboard (v15.1.0)
 
 from __future__ import annotations
 
-DASHBOARD_VERSION: str = "18.4.1"  # موحّدة مع BOT_VERSION — بطاقة التنبيه — قناة المشرفين
+DASHBOARD_VERSION: str = "18.4.2"  # موحّدة مع BOT_VERSION — بطاقة التنبيه — قناة المشرفين
 
 __all__ = ["DASHBOARD_VERSION"]
 

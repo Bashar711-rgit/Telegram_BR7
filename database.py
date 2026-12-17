@@ -3474,6 +3474,22 @@ class EnhancedDatabase(LinkAccessMixin):
         except Exception:
             return None
 
+    async def get_alert_row_basic(self, msg_hash: str) -> Optional[Dict[str, Any]]:
+        """v18.4.2: صف التنبيه الأساسي لبناء بطاقة المشرفين الاحتياطي —
+        بيانات موثقة حصراً من alerts (بلا قيم مُختلقة). None عند الغياب."""
+        try:
+            row = await self._fetchone(
+                "SELECT id, message_hash, chat_id, sender_id, account_name, "
+                "keyword, alert_text, timestamp, decision, confidence, "
+                "intent_verb, academic_object, sender_username, sender_display, "
+                "sender_contact_url, msg_link, group_link, chat_username "
+                "FROM alerts WHERE message_hash = ? LIMIT 1",
+                (msg_hash,),
+            )
+            return dict(row) if row else None
+        except Exception:
+            return None
+
     async def get_message_text_by_hash(self, msg_hash: str) -> Optional[str]:
         try:
             row = await self._fetchone(
