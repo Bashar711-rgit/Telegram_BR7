@@ -480,7 +480,8 @@ def _wire_monitor(db, m: EnhancedAccountMonitor, client: FakeClient) -> None:
 async def test_do_send_advances_to_next_tier_on_invalid(db):
     """v17.4 (القالب الأدنى): القالب بلا مرساة اسم → build_mention_entities
     يعيد None → طبقة mention تُتخطى بأمان والمسار HTML العادي يسلّم التنبيه
-    بالنص الأصلي الحرفي والأزرار (لا فشل ولا رسالة مهدورة)."""
+    بالأزرار (لا فشل ولا رسالة مهدورة). v18.4 (بطاقة التنبيه): البطاقة
+    سطران — سطر اسم المرسل ثم النص الأصلي حرفياً."""
     client = FakeClient("Account 1", bad_hash=GOOD_HASH)
     client.set_chat(CHAT_ID, InputPeerUser(user_id=1, access_hash=2))
     m = _monitor(db, "Account 1", client)
@@ -490,10 +491,10 @@ async def test_do_send_advances_to_next_tier_on_invalid(db):
     # v17.4: بلا مرساة اسم → لا محاولة mention إطلاقاً (المسار المباشر)
     mention_calls = [c for c in client.calls if c.get("formatting_entities")]
     assert mention_calls == []
-    # الإرسال تم عبر المسار HTML العادي بنص القالب الأدنى الحرفي
+    # الإرسال تم عبر المسار HTML العادي ببطاقة v18.4 سطرين
     assert any(c.get("parse_mode") == "html" for c in client.calls)
     html_call = next(c for c in client.calls if c.get("parse_mode") == "html")
-    assert _strip_rtl(html_call["text"]) == "ابغي حل اسيمنت فيزياءجة"
+    assert _strip_rtl(html_call["text"]) == "أحمد\nابغي حل اسيمنت فيزياءجة"
 
 
 @pytest.mark.asyncio
@@ -633,14 +634,15 @@ async def test_add_to_queue_signals_wakeup_event(db):
 async def test_alert_builder_output_is_mention_fixable(db):
     """v17.4 (القالب الأدنى): مخرج _build_alert الفعلي بلا مرساة اسم →
     build_mention_entities يعيد None بأمان (لا شيء ليُصلح — النقر في
-    الأزرار) والمسار HTML العادي يرسل النص الأصلي الحرفي."""
+    الأزرار) والمسار HTML العادي يرسل البطاقة. v18.4 (بطاقة التنبيه):
+    البطاقة سطران — سطر 1 اسم المرسل، سطر 2 النص الأصلي حرفياً."""
     m = _monitor(db, "Account 1", FakeClient("Account 1"))
     sender = {"id": SENDER_ID, "display": "أحمد", "username": None, "access_hash": GOOD_HASH}
     chat = {"entity": None, "title": "مجموعة", "group_link": "#", "msg_link": "#",
             "id": CHAT_ID, "message_id": MSG_ID, "username": None}
     alert_text, _buttons = m._build_alert(sender, chat, "واجب", "محتاج حل واجب", {"rule_tag": None})
-    # v17.4: النص الأصلي حرفياً — بلا مرساة → لا mention fixer
-    assert _strip_rtl(alert_text) == "محتاج حل واجب"
+    # v18.4: بطاقة الأعضاء سطران — سطر الاسم ثم النص الأصلي حرفياً
+    assert _strip_rtl(alert_text) == "أحمد\nمحتاج حل واجب"
     out = build_mention_entities(alert_text, SENDER_ID, _iu(GOOD_HASH))
     assert out is None
     # والأزرار محمولة كاملة (النقر فيها لا في النص)

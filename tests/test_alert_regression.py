@@ -4,21 +4,27 @@
 deploys. These tests pin the EXACT expected text/buttons produced by
 the current code.
 
-⚠️ v17.4 (2026) — GOLDEN UPDATED BY OWNER DECISION «القالب الأدنى»:
-نمط واجهة موحد لكل التنبيهات دون استثناء (parse_mode=HTML):
+⚠️ v18.4.0 (2026) — GOLDEN UPDATED BY OWNER SPEC «بطاقة التنبيه
+(2026-12-17)» — بطاقة الأعضاء سطران وزران (parse_mode=HTML):
 
-    {النص الأصلي كما ورد حرفياً}   — بلا أي ترويسة أو تسمية أو معرف
+    أحمد الزهراني (كذاب)            ← سطر الاسم (القوسان فقط عند وجود
+                                      تصنيف مشرفين؛ بلا اسم → «مرسل غير محدد»)
+    {النص الأصلي كما ورد حرفياً}    ← بلا أي ترويسة إيموجي أو تسمية أو معرف
 
-حُذفت نهائياً من النص الظاهر: ترويسة اسم المرسل (👤 …)، «نص الرساله :»،
-«رابط الرساله :» والرابط كنص ظاهر، معرف المرسل، أسماء قنوات التنبيهات
-(S_boot/B_Bot)، «🏷 قاعدة:» — وأي ترويسة أخرى.
+ممنوع ظهور أي من: ترويسة اسم المرسل (👤 …)، «نص الرساله :»، «رابط الرساله :»
+والرابط كنص ظاهر، معرف المرسل، أسماء قنوات التنبيهات (S_boot/B_Bot)،
+«🏷 قاعدة:» — وأي ترويسة أخرى.
 
 البيانات كلها تبقى داخلياً عاملة: المعرفات/الروابط تُبنى منها الأزرار،
 وقاعدة البيانات (v17.3) تحفظ كل بيانات كل تنبيه.
 
-    [ عرض الرسالة ] [ مراسلة ]   ← التخطيط المعتمد (v17.2)
+    [ مراسلة ] [ عرض الرسالة ]     ← التخطيط المعتمد (v18.4.0)
 
-الأزرار (التخطيط المرجعي): Inline Keyboard صف واحد أسفل كل تنبيه مباشرة.
+سلّم زر «مراسلة» (v18.4.0): https://t.me/{username} عند يوزرنيم صالح نشط،
+وإلا tg://openmessage?user_id بالمعرّف الحقيقي، وإلا زر callback الاحتياطي
+— لا يُختلق رابط أبداً.
+
+الأزرار (التخطيط المعتمد): Inline Keyboard صف واحد أسفل كل تنبيه مباشرة.
 تُبنى حصراً عبر الدالة المركزية alert_bot.build_alert_buttons وترسل عبر
 بوت التنبيهات (Bot API). حسابات المستخدمين لا ترسل أزراراً — _build_alert
 يعيد buttons=None دائماً. النسخ بالضغط على نص الرسالة.
@@ -45,41 +51,43 @@ from alert_bot import build_alert_html  # noqa: E402
 import pytest  # noqa: E402
 
 
-# ── GOLDEN OUTPUT (v17.4 — القالب الأدنى: النص الأصلي حرفياً + الأزرار) ──
+# ── GOLDEN OUTPUT (v18.4.0 — بطاقة الأعضاء: سطرا الاسم والجسم + الأزرار) ──
+TEXT = "أبي مساعدة في واجب الاحصاء ضروري"
+BODY_ESC = escape_alert_body(TEXT)
 GOLDEN = {
     "S1_username_chat": {
-        "alert": escape_alert_body("أبي مساعدة في واجب الاحصاء ضروري"),
-        # أزرار بوت التنبيهات: صف واحد بالتخطيط المعتمد v17.2
+        # v18.4: سطر الاسم ثم النص الأصلي حرفياً (سطران حصراً)
+        "alert": "أحمد محمد\n" + BODY_ESC,
+        # أزرار بوت التنبيهات: صف واحد بالتخطيط المعتمد v18.4.0 —
+        # سلّم المراسلة يبدأ بـ t.me/{username}
         "bot_buttons": [
+            {"text": "مراسلة", "url": "https://t.me/ahmed_99"},
             {"text": "عرض الرسالة", "url": "https://t.me/mygroup/123"},
-            {"text": "مراسلة", "url": "tg://openmessage?user_id=555000111"},  # v17.9
         ],
     },
     "S2_private_chat": {
-        "alert": escape_alert_body("أبي مساعدة في واجب الاحصاء ضروري"),
+        "alert": "سارة\n" + BODY_ESC,
         "bot_buttons": [
-            # بلا username: مرشّح المعرّف الأول tg://user?id — MTProto-first
+            # بلا username: الدرجة الثانية من السلّم tg://openmessage
+            {"text": "مراسلة", "url": "tg://openmessage?user_id=777000222"},
             {"text": "عرض الرسالة", "url": "https://t.me/c/1234567890/456"},
-            {"text": "مراسلة", "url": "tg://openmessage?user_id=777000222"},  # v17.9
         ],
     },
     "S3_no_username_hash": {
-        "alert": escape_alert_body("أبي مساعدة في واجب الاحصاء ضروري"),
+        "alert": "خالد\n" + BODY_ESC,
         # بلا روابط → تُحذف أزرار التنقل بصدق (لا روابط وهمية)
         "bot_buttons": [
-            {"text": "مراسلة", "url": "tg://openmessage?user_id=888000333"},  # v17.9
+            {"text": "مراسلة", "url": "tg://openmessage?user_id=888000333"},
         ],
     },
     "S4_unknown_title": {
-        "alert": escape_alert_body("أبي مساعدة في واجب الاحصاء ضروري"),
+        "alert": "مستخدم\n" + BODY_ESC,
         "bot_buttons": [
+            {"text": "مراسلة", "url": "https://t.me/user_x"},
             {"text": "عرض الرسالة", "url": "https://t.me/eng_group/789"},
-            {"text": "مراسلة", "url": "tg://openmessage?user_id=999000444"},  # v17.9
         ],
     },
 }
-
-TEXT = "أبي مساعدة في واجب الاحصاء ضروري"
 
 
 @pytest.fixture(scope="module")
@@ -192,7 +200,7 @@ class TestAlertRegression:
     async def test_alerts_never_carry_buttons_from_user_accounts(self, monitor):
         """v10.9: حُذف Button.inline/Button.url (cnt_/copy_) من بناء
         التنبيه بالكامل — حسابات المستخدمين لا ترسل أزراراً مهما كانت
-        المفاتيح (الأزرار الأربعة حصراً من بوت التنبيهات عبر Bot API)."""
+        المفاتيح (الأزرار حصراً من بوت التنبيهات عبر Bot API)."""
         old = getattr(CFG, "ALERT_BUTTONS_ENABLED", False)
         try:
             object.__setattr__(CFG, "ALERT_BUTTONS_ENABLED", True)
@@ -210,6 +218,7 @@ class TestAlertRegression:
             assert "copy_abc123" not in alert
             # v17.4: سطر «🏷 قاعدة:» حُذف من النص الظاهر نهائياً (أي تسمية ممنوعة)
             assert "🏷 قاعدة:" not in alert
+            # v18.4: بطاقة الأعضاء سطرا الاسم والجسم حرفياً
             assert _strip_rtl(alert) == GOLDEN["S1_username_chat"]["alert"]
         finally:
             object.__setattr__(CFG, "ALERT_BUTTONS_ENABLED", old)
@@ -217,11 +226,8 @@ class TestAlertRegression:
     @pytest.mark.asyncio
     async def test_bot_api_payload_shape(self, monitor):
         """حمولة Bot API: parse_mode=HTML + link_preview_options disabled
-        + صف أزرار واحد [@username][جروب]
-        (طريقة الإرسال المطلوبة حرفياً).
-
-        v11.3: الاستجابة تحمل كيانات الرسالة الفعلية — عند وجود text_link
-        لموضع الاسم لا يحدث أي edit (الاسم قابل للنقر فعلاً)."""
+        + صف أزرار واحد [مراسلة][عرض الرسالة] بترتيب v18.4.0
+        (طريقة الإرسال المطلوبة حرفياً)."""
         from alert_bot import AlertBot
 
         class _CaptureBot(AlertBot):
@@ -282,17 +288,18 @@ class TestAlertRegression:
         methods = [m for m, _ in bot.methods]
         assert methods == ["sendMessage"]
         sent_payload = bot.methods[0][1]
-        # النص الأصلي حرفياً (v17.4) والأزرار كاملة
-        assert _strip_rtl(sent_payload["text"]) == escape_alert_body(TEXT)
+        # بطاقة الأعضاء v18.4: سطر الاسم («سارة») ثم النص الأصلي حرفياً
+        assert _strip_rtl(sent_payload["text"]) == "سارة\n" + escape_alert_body(TEXT)
         assert "نص الرساله :" not in sent_payload["text"]
         assert "👤" not in sent_payload["text"]
         assert "<blockquote>" not in sent_payload["text"]
         row = sent_payload["reply_markup"]["inline_keyboard"][0]
-        # v17.2: [ عرض الرسالة ] [ مراسلة ] — مرشّح المعرّف tg://user?id
-        assert row[0]["text"] == "عرض الرسالة"
+        # v18.4.0: [ مراسلة openmessage بالمعرّف الحقيقي ] [ عرض الرسالة ]
+        # (بلا يوزرنيم → الدرجة الثانية من السلّم)
+        assert row[0]["text"] == "مراسلة"
+        assert row[0]["url"] == "tg://openmessage?user_id=777000222"
         assert "https://t.me/c/1234567890/456" in [b["url"] for b in row]
-        assert row[1]["text"] == "مراسلة"
-        assert row[1]["url"] == "tg://openmessage?user_id=777000222"
+        assert row[1]["text"] == "عرض الرسالة"
 
     @pytest.mark.asyncio
     async def test_bot_api_no_edit_when_name_entity_present(self, monitor):

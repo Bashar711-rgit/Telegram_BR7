@@ -459,7 +459,9 @@ class TestDeliveryVerifierFixed:
         التوقيعات التاريخية (👤/B_Bot/المرسل:) تبقى معترفاً بها للبطاقات
         القديمة الموجودة في القناة."""
         plain = _card_plain_text()
-        assert _strip_rtl(plain) == TEXT  # v17.4: النص الأصلي حرفياً — بلا توقيع نصي
+        # v18.4.0: بطاقة الأعضاء سطران — سطر الاسم ثم النص الأصلي حرفياً
+        # (بلا توقيع نصي إضافي)
+        assert _strip_rtl(plain) == f"هناء العنزي\n{TEXT}"
         # التوقيعات التاريخية تبقى معترفاً بها (بطاقات القناة القديمة)
         legacy = "👤 هناء العنزي\nنص الرساله :\nنص"
         assert mon._is_current_card_header(legacy.lstrip()) is True
@@ -503,11 +505,12 @@ class TestUnifiedCardCompleteness:
                                 group_link="https://t.me/src_group")
 
     def test_card_has_bot_name_sender_and_label(self):
-        """البطاقة الكاملة — الصيغة الدنيا v17.4: النص الأصلي حرفياً فقط —
-        كل الترويسات والتسميات والروابط الظاهرة محذوفة نهائياً."""
+        """البطاقة الكاملة — v18.4.0 (بطاقة الأعضاء سطران): سطر الاسم
+        («هناء العنزي») ثم النص الأصلي حرفياً — بلا إيموجي ولا تسميات ولا
+        روابط ظاهرة ولا حقول إدارية."""
         built = self._built()
         t = built["text"]
-        assert _strip_rtl(t) == TEXT  # v17.4: النص الأصلي حرفياً
+        assert _strip_rtl(t) == f"هناء العنزي\n{TEXT}"  # سطر الاسم + النص
         assert "👤" not in t
         assert "المرسل : " not in t
         assert "نص الرساله :" not in t
@@ -515,19 +518,20 @@ class TestUnifiedCardCompleteness:
         assert "https://t.me/src_group" not in t  # الرابط في الزر حصراً
 
     def test_card_has_both_buttons_with_correct_targets(self):
-        """v17.9: زر «مراسلة» بالصيغة الحصرية بالمعرّف الحقيقي."""
+        """v18.4.0: سلّم «مراسلة» — يوزرنيم نشط صالح يتصدر
+        (https://t.me/{username}) وترتيب الصف [ مراسلة ][ عرض الرسالة ]."""
         built = self._built()
         row = built["buttons"][0]
         by_text = {b["text"]: b for b in row}
-        assert set(by_text) == {"عرض الرسالة", "مراسلة"}  # v17.2
+        assert set(by_text) == {"عرض الرسالة", "مراسلة"}
         assert by_text["عرض الرسالة"]["url"] == "https://t.me/src_group/531011"
-        assert by_text["مراسلة"]["url"] == f"tg://openmessage?user_id={SENDER_ID}"
+        assert by_text["مراسلة"]["url"] == "https://t.me/Lara507"
     def test_no_username_still_reachable_and_complete(self):
-        """بلا username: النص الأصلي حرفياً + زر «مراسلة» بالصيغة الحصرية
-        بالمعرّف الحقيقي — لا بيانات مختلقة (v17.4 + v17.9)."""
+        """بلا username: سطر الاسم ثم النص الأصلي حرفياً + زر «مراسلة»
+        openmessage بالمعرّف الحقيقي — لا بيانات مختلقة (v18.4.0)."""
         built = self._built(sender_username=None)
         t = built["text"]
-        assert _strip_rtl(t) == TEXT
+        assert _strip_rtl(t) == f"هناء العنزي\n{TEXT}"
         assert "— @" not in t  # لا @username مُختلق
         row = built["buttons"][0]
         by_text = {b["text"]: b for b in row}

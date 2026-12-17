@@ -13,8 +13,11 @@
   T9  اختلاف المرفقات ← هوية محتوى مختلفة
   T10 الرسائل القديمة المؤكدة ← لا إعادة تنبيه
 
-وعقد البطاقة — الصيغة المرجعية الموحدة v14.9.3:
-  👤 {@username | الاسم} ← المرسل : ID ← نص الرساله : ← المحتوى ← رابط الرساله : ← [زر المرسل][جروب]
+وعقد البطاقة — سطران وزران (v18.4.0 — مواصفة بطاقة التنبيه 2026-12-17):
+  سطر 1 اسم المرسل (بلا تصنيف): ليان
+  سطر 2 النص الأصلي حرفياً ← [ مراسلة ][ عرض الرسالة ]
+  (القوسان «(كذاب)» فقط عند وجود تصنيف مشرفين — MEMBERS_LABEL_DISPLAY،
+  وترتيب الزرين بعد v18.4.0: المراسلة أولاً ثم عرض الرسالة)
   (B_Bot حُذف من البطاقات نهائياً — توقيع echo-guard فقط للبطاقات التاريخية)
 """
 
@@ -376,20 +379,21 @@ class TestT10_OldEvents:
 
 class TestCardV13:
     def test_1_minimal_template_no_header(self):
-        """v17.4 (القالب الأدنى): النص = النص الأصلي حرفياً — بلا ترويسة
-        ولا اسم ولا يوزرنيم ظاهر (الهوية في الخلفية/الأزرار)."""
+        """v18.4.0 (بطاقة الأعضاء سطران): سطر الاسم («ليان») ثم النص الأصلي
+        حرفياً — بلا إيموجي ولا ترويسة إدارية ولا يوزرنيم ظاهر في النص
+        (اليوزرنيم يعيش على زر المراسلة بعد أولوية سلّم v18.4)."""
         built = build_alert_html(_data())
-        assert _strip_rtl(built["text"]) == escape_alert_body(ORIG)
-        assert "👤" not in built["text"] and "ليان" not in built["text"]
-        assert "@layan_l9" not in built["text"]
+        assert _strip_rtl(built["text"]) == f"ليان\n{escape_alert_body(ORIG)}"
+        assert "👤" not in built["text"] and "@layan_l9" not in built["text"]
 
     def test_2_sender_id_background_only(self):
-        """v17.4: المعرف يعمل في الخلفية حصراً — ولا تسمية ظاهرة إطلاقاً."""
+        """v18.4.0: المعرف يعمل في الخلفية حصراً — البطاقة سطر الاسم + النص
+        بلا تسميات إدارية ظاهرة (لا «المرسل :» ولا «نص الرساله :»)."""
         built = build_alert_html(_data())
         visible = _visible(built["text"])
         assert "المرسل : " not in visible
         assert "نص الرساله :" not in visible
-        assert _strip_rtl(visible) == ORIG
+        assert _strip_rtl(visible) == f"ليان\n{ORIG}"
 
     def test_3_message_label_absent(self):
         """v17.4: تسمية «نص الرساله :» حُذفت من القالب الظاهر (الثابت تاريخي)."""
@@ -401,7 +405,8 @@ class TestCardV13:
     def test_4_arabic_content_preserved(self):
         orig = "أَبِي حل الواجب — اللغة العربية 📚\nوالسطر الثاني"
         built = build_alert_html(_data(text=orig))
-        assert _strip_rtl(built["text"]) == escape_alert_body(orig)
+        # v18.4.0: سطر الاسم لا يغيّر جسم الرسالة — النص الأصلي كما هو بعده
+        assert _strip_rtl(built["text"]) == f"ليان\n{escape_alert_body(orig)}"
 
     def test_5_long_text_truncated_within_limit(self):
         long_text = "ط" * 6000
@@ -411,17 +416,23 @@ class TestCardV13:
         assert built["text"].rstrip().endswith("…")
 
     def test_6_buttons_present_in_one_row_v13_order(self):
+        """v18.4.0 (مواصفة بطاقة التنبيه): ترتيب الصف [ مراسلة ][ عرض الرسالة ]."""
         built = build_alert_html(_data())
         assert built["buttons"], "اللوحة مطلوبة"
         row = built["buttons"][0]
         texts = [b["text"] for b in row]
-        assert texts == ["عرض الرسالة", "مراسلة"]  # v17.2 (التخطيط المعتمد)
+        assert texts == ["مراسلة", "عرض الرسالة"]  # v18.4.0 (التخطيط المعتمد)
 
     def test_7_contact_button_linked_to_correct_sender(self):
-        """v17.9: زر «مراسلة» مربوط بالمعرّف الحقيقي للمرسل (الصيغة الحصرية)."""
+        """v18.4.0: سلّم زر «مراسلة» — يوزرنيم نشط صالح أولاً
+        (https://t.me/{username}) ثم tg://openmessage?user_id={USER_ID}
+        بمعرّف تيليجرام الحقيقي للمرسل (المرشّحان معاً في السلّم)."""
         built = build_alert_html(_data(sender_username="layan_l9"))
         contact = next(b for b in built["buttons"][0] if _strip_rtl(b["text"]) == "مراسلة")
-        assert contact["url"] == f"tg://openmessage?user_id={SENDER_ID}"
+        assert contact["url"] == "https://t.me/layan_l9"
+        # السلّم كامل: الأولوية لليوزرنيم، openmessage ثاني مرشّح
+        assert built["button_kwargs"]["contact_candidates"] == [
+            "https://t.me/layan_l9", f"tg://openmessage?user_id={SENDER_ID}"]
     def test_8_view_button_linked_to_correct_source_public(self):
         """v16.5.0: جروب → الرسالة داخل القروب (t.me/{u}/{id})."""
         built = build_alert_html(_data(chat_username="mygroup"))
@@ -466,7 +477,8 @@ class TestCardV13:
         تبقى مكتشفة للتوافق (بطاقات القناة القديمة)."""
         built = build_alert_html(_data())
         visible = _visible(built["text"])
-        assert _strip_rtl(visible) == ORIG  # بلا توقيع نصي — بطاقة v17.4 شفافة
+        # v18.4.0: بطاقة الأعضاء سطران — سطر الاسم ثم الجسم (بلا توقيع نصي)
+        assert _strip_rtl(visible) == f"ليان\n{ORIG}"
         # التوقيعات التاريخية تبقى معترفاً بها
         assert is_alert_card_echo("👤 ليان\nنص الرساله :\nنص") is True
         assert is_alert_card_echo("المرسل: ليان\n\nنص الرسالة:\nنص") is True
@@ -493,19 +505,20 @@ class TestCardV13:
 
     def test_13_media_message_caption_handled(self):
         built = build_alert_html(_data(text="شرح الواجب في الصورة", media_type="photo"))
-        # v17.4: نص التسمية (caption) يعرض كما ورد حرفياً
-        assert _strip_rtl(built["text"]) == escape_alert_body("شرح الواجب في الصورة")
+        # v18.4.0: نص التسمية (caption) يعرض كما ورد حرفياً بعد سطر الاسم
+        assert _strip_rtl(built["text"]) == f"ليان\n{escape_alert_body('شرح الواجب في الصورة')}"
 
     def test_14_no_text_message_safe_card(self):
-        """رسالة بلا نص (وسائط فقط) — وصف واضح صادق بلا تنبيه فارغ (v17.4)."""
+        """رسالة بلا نص (وسائط فقط) — وصف واضح صادق بلا تنبيه فارغ
+        (v17.4) بعد سطر الاسم (v18.4.0)."""
         built = build_alert_html(_data(text="", media_type="photo"))
         assert built["text"]
-        assert _strip_rtl(_visible(built["text"])) == "📷 رسالة صورة بلا نص"
+        assert _strip_rtl(_visible(built["text"])) == "ليان\n📷 رسالة صورة بلا نص"
 
     def test_15_empty_media_label_not_fabricated(self):
         """لا يُعرض نص بديل يوهم بأنه النص الأصلي — الوصف الواضح الصادق
-        (📎 رسالة وسائط بلا نص) هو الآلية المعتمدة v17.4."""
+        (📎 رسالة وسائط بلا نص) بعد سطر الاسم (v18.4.0)."""
         built = build_alert_html(_data(text=""))
         visible = _visible(built["text"])
-        assert _strip_rtl(visible) == MEDIA_ONLY_PLACEHOLDER
+        assert _strip_rtl(visible) == f"ليان\n{MEDIA_ONLY_PLACEHOLDER}"
         assert "رابط الرساله :" not in visible

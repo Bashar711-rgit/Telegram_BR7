@@ -363,6 +363,24 @@ class _ConfigData:
     # بلا نشر كود: false يعيد البطاقة الإدارية لقالب المرحلة أ حرفياً.
     ADMIN_TASKS_ENABLED: bool
 
+    # ── v18.4.0/18.4.1 (بطاقة التنبيه — التوزيع المزدوج الكامل) ──
+    # v18.4.1 (قرار المالك الحي): SUPERVISORS_CHANNEL_ID = وجهة بطاقة
+    # المشرفين — قناة «Telegram_BR7 | الإدارة والمشرفين» (-1005786934817
+    # افتراضياً من مواصفة المالك). نسخة واحدة من كل بطاقة في القناة،
+    # والقيمة غير الرقمية/الصفرية تعيد الوضع القديم (خاص كل مشرف من
+    # ADMIN_USER_IDS ثم ADMIN_ALERT_CHAT_ID) — فشل-آمن بلا انهيار.
+    # ADMIN_USER_IDS: معرفات المشرفين المصرح لهم — الحوكمة فقط (لم تعد
+    # وجهات): أزرار بطاقة المشرفين تعمل لهم حصراً (فحص from_user.id داخل
+    # معالج الأزرار). المالك 8131176720 مضاف دائماً حتى لو كان ENV فارغاً
+    # (مواصفة بطاقة التنبيه حرفياً). القائمة فارغة ⇒ السلوك القديم
+    # (DM صاحبها / قناة مشرفها الفعلي عبر get_permissions).
+    ADMIN_USER_IDS: tuple
+    SUPERVISORS_CHANNEL_ID: int
+    # MEMBERS_LABEL_DISPLAY: عرض تصنيف المشرفين على بطاقة الأعضاء —
+    # full (الافتراضية) = التصنيفات الخمسة، soft = «طالب / يجب الحذر /
+    # انتباه» فقط، off = إخفاء. أي قيمة أخرى تعامل كـ full (فشل-آمن).
+    MEMBERS_LABEL_DISPLAY: str
+
     # ── Paths ──
     LOG_FILE: str
     DB_TYPE: str
@@ -843,7 +861,69 @@ class Config:
             )
             admin_alert = 0
         admin_alert_dest = admin_alert if admin_alert else admin
+        # v18.4.1: الافتراضي True كما هو منذ v18.2.0 — قاطع طوارئ من البيئة
+        # فقط (DUAL_ALERTS_ENABLED=false). قلب الافتراضي إلى false كان سيعطّل
+        # بطاقة المشرفين بصمت عند أي نشر جديد لو كان الإنتاج يعتمد الافتراضي
+        # (تسليم 3/3 موثق حياً) — التوافق الخلفي أولاً بلا مفاجآت نشر.
         dual_alerts_enabled = SecretManager.get_bool("DUAL_ALERTS_ENABLED", True)
+        # v18.4.0: قائمة المشرفين المصرح لهم — ADMIN_USER_IDS (مفصولة بفواصل)
+        # + المالك 8131176720 مضاف دائماً (مواصفة حرفية). قيم غير رقمية
+        # تُتجاهل بتحذير، والمكرر يُزال مع حفظ الترتيب.
+        _admin_ids: list = []
+        _admin_ids_raw = str(
+            SecretManager.get("ADMIN_USER_IDS", None, required=False) or ""
+        ).strip()
+        if _admin_ids_raw:
+            for _chunk in _admin_ids_raw.replace(";", ",").split(","):
+                _c = _chunk.strip().lstrip("@")
+                if not _c:
+                    continue
+                try:
+                    _v = int(_c)
+                except Exception:
+                    logger.warning(
+                        f"ADMIN_USER_IDS non-numeric entry ignored: {_c[:8]}…"
+                    )
+                    continue
+                if _v > 0 and _v not in _admin_ids:
+                    _admin_ids.append(_v)
+        _OWNER_ADMIN_ID = 8131176720
+        if _OWNER_ADMIN_ID not in _admin_ids:
+            _admin_ids.append(_OWNER_ADMIN_ID)
+        admin_user_ids = tuple(_admin_ids)
+        # v18.4.1 (قرار المالك الحي): وجهة بطاقة المشرفين = قناة
+        # «الإدارة والمشرفين» — الافتراضي -1005786934817 (المعرّف الذي
+        # وثّقه المالك بإعادة توجيه رسالة من القناة نفسها). القيمة غير
+        # الرقمية تُتجاهل بتحذير ⇒ 0 (الوضع القديم: خاص كل مشرف)، والقيمة
+        # الصفرية الصريحة تعطّل وضع القناة عمداً (توافق خلفي موثق).
+        _SV_CHANNEL_DEFAULT = -1005786934817
+        _sv_ch_raw = str(
+            SecretManager.get("SUPERVISORS_CHANNEL_ID", None, required=False)
+            or ""
+        ).strip()
+        if not _sv_ch_raw:
+            supervisors_channel_id = _SV_CHANNEL_DEFAULT
+        else:
+            try:
+                supervisors_channel_id = int(_sv_ch_raw.lstrip("@"))
+            except Exception:
+                logger.warning(
+                    f"SUPERVISORS_CHANNEL_ID non-numeric "
+                    f"({_sv_ch_raw[:8]}…) — وضع القناة معطل، "
+                    "الوجهة القديمة (خاص كل مشرف) مستخدمة"
+                )
+                supervisors_channel_id = 0
+        # v18.4.0: عرض التصنيفات على بطاقة الأعضاء — full/soft/off.
+        _mld_raw = str(
+            SecretManager.get("MEMBERS_LABEL_DISPLAY", "full", required=False)
+            or "full"
+        ).strip().lower()
+        if _mld_raw not in ("full", "soft", "off"):
+            logger.warning(
+                f"MEMBERS_LABEL_DISPLAY={_mld_raw!r} غير صالح — full مستخدمة"
+            )
+            _mld_raw = "full"
+        members_label_display = _mld_raw
         admin_card_enabled = SecretManager.get_bool("ADMIN_CARD_ENABLED", True)
         admin_send_max_retries = max(1, SecretManager.get_int(
             "ADMIN_SEND_MAX_RETRIES", 5, required=False) or 5)
@@ -960,6 +1040,9 @@ class Config:
             ADMIN_CARD_ENABLED=admin_card_enabled,
             ADMIN_SEND_MAX_RETRIES=admin_send_max_retries,
             ADMIN_TASKS_ENABLED=admin_tasks_enabled,
+            ADMIN_USER_IDS=admin_user_ids,
+            SUPERVISORS_CHANNEL_ID=supervisors_channel_id,
+            MEMBERS_LABEL_DISPLAY=members_label_display,
             LOG_FILE=log_file_path,
             DB_TYPE=db_type,
             DB_FILE=db_file_path,
@@ -1437,7 +1520,7 @@ class Config:
 #     الحدث الطازج يُسلّم متأخراً بدل إسقاطه (قتل نمط stale_dropped_
 #     queue_wait=285 أسقاط من بوت حي). فوق التشبع يبقى صمام القبول
 #     عند الالتقاط هو الحارس (تكلفة صفر كما v15.4.1).
-BOT_VERSION: Final = "18.3.0"
+BOT_VERSION: Final = "18.4.1"
 BOT_CODENAME: Final = "بطاقة المشرفين (v18.3.0): المرحلة ب من التوزيع المزدوج — كل بطاقة إدارية تحمل أزرار العمل التفاعلية (استلام/تصنيف/تقييم/متقدم) بآلة حالات supervisor_tasks + callbacks خلف ADMIN_TASKS_ENABLED (فشل-آمن لا يمس مسار الأعضاء ولا المرحلة أ) على قاعدة المرحلة أ (v18.2.0): كل بطاقة طلب تُرسل لوجهتين مستقلتين (الأعضاء عبر المسار القائم حرفياً + الإدارة عبر بوت إداري مستقل خلف DUAL_ALERTS_ENABLED/ADMIN_CARD_ENABLED بفشل-آمن لا يمس مسار الأعضاء) على قاعدة النسخة المكتملة الموحّدة (v18.1.0): أزرار 100% بإيصالات كاملة + محرك تسليم V2 حي (deliver_alert/outbox ذرّي) + وصول المرسل من جذوره (link-access v17.6) + الحل اللحظي للهوية (v17.7) + اتجاه عربي RTL موحّد (v17.8) + صيغة openmessage الحصرية للمراسلة (v17.9) + حارس ذاكرة ذكي بعتبة موحّدة (v18.0.0) + إصلاحات إنتاج الجذرية الستة (v18.0.1) + خط أساس اختباري مصفّر (1552/1552 صفر فشل)"
 
 # =============================================================================

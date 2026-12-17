@@ -68,7 +68,7 @@ from message_context import (  # noqa: E402
     is_forbidden_identity_name as _mc_forbidden_identity,
 )
 
-__version__ = "18.3.0"  # موحّدة مع BOT_VERSION — بطاقة المشرفين — المرحلة ب (آخر تغيير خوارزمي للوحدة: v16.5.0)
+__version__ = "18.4.1"  # موحّدة مع BOT_VERSION — بطاقة التنبيه — قناة المشرفين (آخر تغيير خوارزمي للوحدة: v16.5.0)
 
 _TG_URL = "https://t.me/"
 
@@ -644,15 +644,21 @@ def build_alert_entity_pack(
     header_name: Optional[str] = None,
     chat_id: Any = None,
     media_type: Any = None,
+    name_line: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """يبني نص البطاقة — الصيغة الدنيا الإلزامية v17.4 (طلب المالك):
+    """يبني نص البطاقة — مواصفة «بطاقة التنبيه» v18.4.0 (بطاقة الأعضاء):
 
+        أحمد الزهراني (كذاب)        ← سطر الاسم عند تمرير name_line فقط
         {النص الأصلي كما ورد حرفياً}
 
-    * العناصر المحذوفة نهائياً من نص التنبيه: ترويسة اسم المرسل،
+    * العناصر المحذوفة نهائياً من نص التنبيه: ترويسة إيموجي،
       «نص الرساله :»، «رابط الرساله :»، الرابط كنص ظاهر، معرف المرسل،
       أسماء قنوات التنبيهات (S_boot/B_Bot)، «🏷 قاعدة:» — وأي ترويسة
       أو تسمية أخرى.
+    * v18.4.0: name_line (سطر اسم بطاقة الأعضاء من build_alert_html —
+      «member_name_line») يُعالج بنفس المعالج المركزي ثم يُلحق أعلى الجسم
+      كي تبقى بطاقة الأعضاء سطرين على كل المسارات (Bot API وMTProto/T5)
+      حرفياً. غيابه (مستدعو v17.4 القدامى) = جسم حصراً — توافق خلفي.
     * البيانات تبقى داخلياً عاملة: sender_id/username/روابط المراسلة
       والرسالة/chat_id/msg_id — في الأزرار وقاعدة البيانات واللوج.
     * display_name/rule_tag/name_url_override/sender_id/msg_link/header_name
@@ -670,6 +676,12 @@ def build_alert_entity_pack(
         raw = raw[: max(64, int(plain_budget)) - 1].rstrip() + "…"
 
     plain_text = escape_alert_body(raw)
+    # ══ v18.4.0: سطر الاسم يُعالج بنفس خط المعالجة (RTL ثم escape) ويُلحق
+    # أعلى الجسم — تطابق حرفي مع نص مسار Bot API (سطرا الاسم والجسم).
+    # apply_alert_rtl_layout idempotent — سطر مُثبّت من المستدعِ لا يتضاعف.
+    _nl = str(name_line or "").strip()
+    if _nl:
+        plain_text = escape_alert_body(apply_alert_rtl_layout(_nl)) + "\n" + plain_text
 
     # v17.4: بلا مرساة اسم في القالب → لا كيانات formatting إطلاقاً
     # (clickable=False صادق — النقر يأتي من الأزرار المرفقة لا من النص).

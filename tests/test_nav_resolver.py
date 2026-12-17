@@ -410,36 +410,40 @@ class TestEntryPoint:
 # ═══════════════════════════════════════════════════════════════════════════
 class TestFrozenBuilderIntegration:
     async def test_alert_from_enriched_chat_info(self, monitor):
-        """التنبيه النهائي من بيانات مُحلّى — الصيغة الدنيا v17.4: النص الأصلي
-        حرفياً — بلا ترويسة ولا تسميات ولا سطر رابط — والهوية/الروابط في
-        الخلفية والأزرار. v17.9: زر «مراسلة» بالصيغة الحصرية بالمعرّف الحقيقي."""
+        """التنبيه النهائي من بيانات مُحلّى — v18.4 (بطاقة التنبيه): البطاقة
+        سطران: سطر 1 اسم المرسل، سطر 2 النص الأصلي حرفياً — بلا إيموجي ولا
+        ترويسة ولا سطر رابط — والهوية/الروابط في الخلفية والأزرار.
+        v18.4: ترتيب الزرين [ مراسلة ][ عرض الرسالة ] وزر «مراسلة» من سلّم
+        contact_candidates: t.me/{username} أولاً (يوزرنيم نشط)."""
         sender = {"id": 777000111, "display": "أحمد", "username": "ahmed_99", "access_hash": None}
         chat = {"entity": None, "title": "مجموعة الطلاب", "id": -1001234567890,
                 "message_id": 789, "username": "mygroup",
                 "group_link": "https://t.me/mygroup", "msg_link": "https://t.me/mygroup/789"}
         alert, buttons = monitor._build_alert(sender, chat, "واجب", "نص التنبيه", {"msg_hash": "h1"})
-        # v17.4: النص الأصلي حرفياً — بلا أي إضافات
-        assert _strip_rtl(alert) == "نص التنبيه"
+        # v18.4: سطر الاسم ثم النص الأصلي حرفياً — بلا أي إضافات على الجسم
+        assert _strip_rtl(alert) == "أحمد\nنص التنبيه"
         assert '💬' not in alert and '<blockquote>' not in alert
         assert '👤' not in alert and "ahmed_99" not in alert
         assert 'https://t.me/mygroup/789' not in alert  # الرابط في الزر حصراً
-        # v17.2 + v17.9: [ عرض الرسالة ] [ مراسلة بالصيغة الحصرية ]
+        # v18.4: [ مراسلة بالسلّم الجديد t.me أولاً ][ عرض الرسالة ]
         assert buttons == [[
+            {"text": "مراسلة", "url": "https://t.me/ahmed_99"},
             {"text": "عرض الرسالة", "url": "https://t.me/mygroup/789"},
-            {"text": "مراسلة", "url": "tg://openmessage?user_id=777000111"},
         ]]
     async def test_no_username_uses_recovered_db_username(self, monitor):
         """مرسل بلا username في الحدث لكن له اسم محفوظ → اليوزرنيم المستعاد
-        بيانات سجل فقط؛ زر «مراسلة» بالصيغة الحصرية بالمعرّف الحقيقي (v17.9)."""
+        بيانات سجل فقط؛ زر «مراسلة» من سلّم v18.4: t.me/{username} أولاً
+        (يوزرنيم نشط) وtg://openmessage بالمعرّف الحقيقي مرشّحاً ثانياً."""
         sender = {"id": 777000111, "display": "سارة", "username": "recovered_user", "access_hash": None}
         chat = {"entity": None, "title": None, "id": -1001234567890,
                 "message_id": 456, "username": None,
                 "group_link": "https://t.me/c/1234567890", "msg_link": "https://t.me/c/1234567890/456"}
         alert, buttons = monitor._build_alert(sender, chat, "ك", "نص", {"msg_hash": "h2"})
-        assert _strip_rtl(alert) == "نص"
+        # v18.4: بطاقة الأعضاء سطران — سطر الاسم ثم النص الأصلي حرفياً
+        assert _strip_rtl(alert) == "سارة\nنص"
         assert buttons == [[
+            {"text": "مراسلة", "url": "https://t.me/recovered_user"},
             {"text": "عرض الرسالة", "url": "https://t.me/c/1234567890/456"},
-            {"text": "مراسلة", "url": "tg://openmessage?user_id=777000111"},
         ]]
 # ═══════════════════════════════════════════════════════════════════════════
 # 7) قناة الإثراء في خط المعالجة — username مفقود → استعلام DB
@@ -529,7 +533,9 @@ class TestSpecScenarios:
             _restore()
 
     async def test_missing_access_hash_keeps_id_anchor(self, resolver, monitor):
-        """access_hash مفقود → لا openmessage — زر «مراسلة» tg://user?id= كما هي."""
+        """access_hash مفقود → لا openmessage حي — زر «مراسلة» يبقى
+        tg://openmessage?user_id بالمعرّف الحقيقي (مرشّح السلّم v18.4
+        الوحيد بلا يوزرنيم نشط)."""
         _restore = _nav_export_enabled(False)
         try:
             data, chat, uname = await self._run(
@@ -538,10 +544,11 @@ class TestSpecScenarios:
                 sender_username=None,
             )
             assert uname is None
-            # البنّاء المتجمّد يحافظ على سلوكه: بلا username وبلا hash → زر tg://user
+            # البنّاء المتجمّد يحافظ على سلوكه: بلا username وبلا hash → زر tg://openmessage
             sender = {"id": 777000111, "display": "خالد", "username": None, "access_hash": None}
             alert, buttons = monitor._build_alert(sender, chat, "ك", "ن", {"msg_hash": "h3"})
-            assert _strip_rtl(alert) == "ن"  # v17.4: النص الأصلي حرفياً
+            # v18.4: بطاقة الأعضاء سطران — سطر الاسم ثم النص الأصلي حرفياً
+            assert _strip_rtl(alert) == "خالد\nن"
             assert "tg://openmessage?user_id=777000111" in [b["url"] for row in buttons for b in row]
         finally:
             _restore()
@@ -821,14 +828,16 @@ class TestHardenSenderAnchor:
 
     def test_integration_build_alert_no_username(self, monitor):
         """تكامل مع البانِر المجمد: harden_sender_anchor عدي التأثير على
-        القالب الأدنى (v17.4 — بلا مرساة في النص؛ النقر في الأزرار).
-        v17.9: زر «مراسلة» بالصيغة الحصرية بالمعرّف الحقيقي."""
+        القالب (v17.4 — بلا مرساة في النص؛ النقر في الأزرار — v18.4:
+        البطاقة سطران، سطر الاسم ثم النص الأصلي حرفياً).
+        v18.4: زر «مراسلة» بالسلّم الجديد — بلا يوزرنيم نشط يبقى
+        tg://openmessage بالمعرّف الحقيقي."""
         sender = {"id": 777000111, "display": "سارة", "username": None, "access_hash": None}
         chat = {"entity": None, "title": "ق", "id": -1001234567890, "message_id": 456,
                 "username": None, "group_link": "https://t.me/c/1234567890",
                 "msg_link": "https://t.me/c/1234567890/456"}
         alert, buttons = monitor._build_alert(sender, chat, "ك", "نص", {"msg_hash": "h3"})
-        assert _strip_rtl(alert) == "نص"                                  # v17.4: النص الأصلي حرفياً
+        assert _strip_rtl(alert) == "سارة\nنص"      # v18.4: سطر الاسم + النص الأصلي حرفياً
         hardened = harden_sender_anchor(alert, 777000111, chat["msg_link"])
         assert hardened == alert  # بلا مرساة → جراحة نصية عدي التأثير
         # الوصول للمرسل عبر زر «مراسلة» بالصيغة الحصرية (الخلفية)

@@ -166,14 +166,19 @@ class TestSupervisorRows:
         assert any("مستلمة بواسطة بشار" in t for t in texts)
 
     def test_menus_have_back_and_choices(self):
+        # v18.4.0: التصنيف على المرسل (sender_labels) — LABEL_CHOICES خمسة
+        # + إزالة، بدل CLASSIFY_CHOICES القديمة (done/rejected/...).
         c = sv.supervisor_rows(_task(), menu="classify")
-        assert len(c[0]) == len(sv.CLASSIFY_CHOICES)
+        assert len(c[0]) == len(sv.LABEL_CHOICES)
+        assert any("إزالة التصنيف" in b["text"] for b in c[0])
         assert c[-1][0]["text"].startswith("↩️")
         r = sv.supervisor_rows(_task(), menu="rate")
         assert len(r[0]) == len(sv.RATING_CHOICES)
         a = sv.supervisor_rows(_task(), menu="advanced")
         flat = " ".join(b["text"] for b in _all_buttons(a))
-        assert "حظر" in flat and "معلومات" in flat and "رفض" in flat
+        # v18.4.0: قائمة متقدم بدون «معلومات المرسل»/«رفض الطلب» —
+        # الحظر والتصعيد والقائمة البيضاء هي العمود الفقري.
+        assert "حظر" in flat and "قائمة بيضاء" in flat and "تصعيد" in flat
         bc = sv.supervisor_rows(_task(), menu="block_confirm")
         flat_bc = " ".join(b["text"] for b in _all_buttons(bc))
         assert "نعم" in flat_bc and "تراجع" in flat_bc
@@ -183,21 +188,27 @@ class TestSupervisorRows:
         assert sv.supervisor_rows({}) == []
 
     def test_reset_row_present_when_classified(self):
-        rows = sv.supervisor_rows(_task(classification="done", rating="hi"))
+        # v18.4.0: التصنيف على المرسل — الإزالة من قائمة التصنيف نفسها
+        # (خيار «🧹 إزالة التصنيف») لا زر تصفير على الصفوف الرئيسية.
+        rows = sv.supervisor_rows(_task(classification="liar", rating="hi"))
         texts = [b["text"] for b in _all_buttons(rows)]
-        assert any("تصفير" in t for t in texts)
-        # بدون تصنيف/تقييم — لا زر تصفير
+        assert any("تصنيف المرسل" in t for t in texts)  # التصنيف متاح دائماً
+        menu = sv.supervisor_rows(_task(), menu="classify")
+        flat = " ".join(b["text"] for b in _all_buttons(menu))
+        assert "إزالة التصنيف" in flat  # مسار الإزالة موجود
+        # بلا تصنيف — نفس القائمة (الإزالة idempotent بلا أثر)
         rows2 = sv.supervisor_rows(_task())
-        assert not any("تصفير" in b["text"] for b in _all_buttons(rows2))
+        assert any("تصنيف المرسل" in b["text"] for b in _all_buttons(rows2))
 
 
 class TestStateSummary:
 
     def test_summary_honest(self):
+        # v18.4.0: التصنيف مفتاح من LABEL_AR (liar=كذاب) — لا done/rejected.
         s = sv.state_summary(_task(state="claimed", claimed_by="بشار",
-                                   classification="done", rating="hi"))
+                                   classification="liar", rating="hi"))
         assert "مستلمة بواسطة بشار" in s
-        assert "منجز" in s and "ممتاز" in s
+        assert "كذاب" in s and "ممتاز" in s
 
     def test_new_task_summary(self):
         s = sv.state_summary(_task())

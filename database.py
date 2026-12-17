@@ -427,6 +427,7 @@ class EnhancedDatabase(LinkAccessMixin):
             await self._migrate_panel_accounts_v18()  # v18.0.1: أعمدة وحدة إدارة الحسابات
             await self._migrate_link_access_v176()  # v17.6
             await self._migrate_supervisor_tasks_v183()  # v18.3.0: بطاقة المشرفين
+            await self._migrate_dual_alert_channels_v184()  # v18.4.0: بطاقة التنبيه
             await self._ensure_queue_dedup_index()
             await self._create_indexes()
             self.is_connected = True
@@ -5958,6 +5959,7 @@ class EnhancedDatabase(LinkAccessMixin):
     _SUPERVISOR_TASK_COLUMNS = frozenset({
         "state", "claimed_by", "claimed_by_id", "classification",
         "rating", "advanced", "admin_chat_id", "admin_message_id",
+        "note", "quality", "claimed_at",  # v18.4.0 بطاقة التنبيه
     })
 
     async def _migrate_supervisor_tasks_v183(self) -> None:
@@ -6163,6 +6165,468 @@ class EnhancedDatabase(LinkAccessMixin):
         except Exception as e:
             logger.debug(f"supervisor stats events failed: {type(e).__name__}")
         return out
+
+    # ─── Dual Alert Channels (v18.4.0 — بطاقة التنبيه) ───────────────────
+
+    async def _migrate_dual_alert_channels_v184(self) -> None:
+        """v18.4.0 (بطاقة التنبيه — التوزيع المزدوج الكامل):
+
+        * supervisor_tasks: أعمدة الملاحظة/الجودة/زمن الاستلام (additive).
+        * sender_labels: تصنيف المرسلين على sender_id مع من صنّف ومتى.
+        * supervisor_card_copies: نسخة بطاقة إدارية لكل مشرف
+          (alert_id, chat_id, message_id) — تحديث كل النسخ مع أي تغيير.
+        Additive بحت فشل-آمن — المرجع التوثيقي:
+        migrations/0010_dual_alert_channels.sql
+        """
+        alter_stmts = (
+            "ALTER TABLE supervisor_tasks ADD COLUMN note TEXT DEFAULT ''",
+            "ALTER TABLE supervisor_tasks ADD COLUMN quality TEXT DEFAULT ''",
+            "ALTER TABLE supervisor_tasks ADD COLUMN claimed_at REAL",
+        )
+        for raw in alter_stmts:
+            try:
+                await self._execute(raw)
+            except Exception as e:
+                logger.debug(
+                    f"supervisor_tasks column add skipped: {type(e).__name__}")
+        stmts = """
+            CREATE TABLE IF NOT EXISTS sender_labels (
+                sender_id INTEGER PRIMARY KEY,
+                label TEXT DEFAULT '',
+                labeled_by TEXT DEFAULT '',
+                labeled_by_id INTEGER DEFAULT 0,
+                created_at REAL,
+                updated_at REAL
+            )
+        """
+        copies = """
+            CREATE TABLE IF NOT EXISTS supervisor_card_copies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL,
+                alert_id INTEGER DEFAULT 0,
+                msg_hash TEXT DEFAULT '',
+                admin_id INTEGER NOT NULL DEFAULT 0,
+                chat_id INTEGER NOT NULL DEFAULT 0,
+                message_id INTEGER NOT NULL DEFAULT 0,
+                created_at REAL,
+                updated_at REAL,
+                UNIQUE (task_id, chat_id)
+            )
+        """
+        for raw in (stmts, copies):
+            try:
+                sql = self._pg_translate_ddl(raw) if self.db_type == "postgresql" else raw
+                await self._execute(sql)
+            except Exception as e:
+                logger.warning(
+                    f"dual alert tables migration skipped: {type(e).__name__}: "
+                    f"{str(e)[:120]}"
+                )
+        for stmt in (
+            "CREATE INDEX IF NOT EXISTS idx_sender_labels_updated "
+            "ON sender_labels (updated_at)",
+            "CREATE INDEX IF NOT EXISTS idx_supervisor_copies_task "
+            "ON supervisor_card_copies (task_id)",
+        ):
+            try:
+                await self._execute(stmt)
+            except Exception as e:
+                logger.debug(f"dual alert index skipped: {type(e).__name__}: {str(e)[:120]}")
+        await self._commit()
+
+    async def claim_supervisor_task(
+        self, task_id: int, claimed_by: str, claimed_by_id: int = 0,
+    ) -> bool:
+        """الاستلام الذري — أول مشرف يضغط يستلم.
+
+        UPDATE شرطي (WHERE state='new') يعمل على SQLite وPostgreSQL حرفياً:
+        السباق يُحسم بمحرك القاعدة نفسه — الفائز الأول فقط يعيد True،
+        والباقي يرى state غير new (مستلمة سابقاً).
+        """
+        try:
+            tid = int(task_id or 0)
+        except Exception:
+            return False
+        if tid <= 0:
+            return False
+        import time as _t
+        now = float(_t.time())
+        try:
+            cur = await self._execute(
+                "UPDATE supervisor_tasks SET state = 'claimed', "
+                "claimed_by = ?, claimed_by_id = ?, claimed_at = ?, "
+                "updated_at = ? WHERE task_id = ? AND state = 'new'",
+                (str(claimed_by or "")[:80], int(claimed_by_id or 0),
+                 now, now, tid),
+            )
+            await self._commit()
+            rc = getattr(cur, "rowcount", 0)
+            try:
+                rc = int(rc or 0)
+            except Exception:
+                rc = 1 if rc else 0
+            return rc > 0
+        except Exception as e:
+            logger.debug(f"supervisor claim failed: {type(e).__name__}")
+            return False
+
+    async def get_sender_label(self, sender_id: int) -> Optional[Dict[str, Any]]:
+        """تصنيف المرسل الحالي (sender_id) — None بلا تصنيف/فشل."""
+        try:
+            sid = int(sender_id or 0)
+        except Exception:
+            return None
+        if sid <= 0:
+            return None
+        try:
+            return await self._fetchone(
+                "SELECT * FROM sender_labels WHERE sender_id = ?", (sid,))
+        except Exception:
+            return None
+
+    async def set_sender_label(
+        self, sender_id: int, label: str, labeled_by: str = "",
+        labeled_by_id: int = 0,
+    ) -> bool:
+        """حفظ/إزالة تصنيف المرسل — على sender_id حصراً (upsert idempotent).
+
+        label="" يزيل التصنيف (إزالة التصنيف). يعمل على المحركين عبر
+        ON CONFLICT DO UPDATE (SQLite 3.24+ وPostgreSQL).
+        """
+        try:
+            sid = int(sender_id or 0)
+        except Exception:
+            return False
+        if sid <= 0:
+            return False
+        import time as _t
+        now = float(_t.time())
+        lbl = str(label or "").strip()
+        try:
+            await self._execute(
+                "INSERT INTO sender_labels "
+                "(sender_id, label, labeled_by, labeled_by_id, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (sender_id) DO UPDATE SET label = excluded.label, "
+                "labeled_by = excluded.labeled_by, "
+                "labeled_by_id = excluded.labeled_by_id, "
+                "updated_at = excluded.updated_at",
+                (sid, lbl, str(labeled_by or "")[:80], int(labeled_by_id or 0),
+                 now, now),
+            )
+            await self._commit()
+            return True
+        except Exception as e:
+            logger.debug(f"sender label set failed: {type(e).__name__}")
+            return False
+
+    async def upsert_supervisor_card_copy(
+        self, task_id: int, admin_id: int, chat_id: int, message_id: int,
+        msg_hash: str = "", alert_id: int = 0,
+    ) -> bool:
+        """تسجيل نسخة بطاقة إدارية (alert_id, chat_id, message_id).
+
+        v18.4.1: نوعان — نسخة قناة المشرفين (chat_id سالب، admin_id=0
+        بلا مشرف فردي) أو نسخة DM مشرف (chat_id موجب = معرفه، admin_id
+        موجب). UNIQUE (task_id, chat_id): إعادة الإرسال لنفس الوجهة
+        تُحدّث message_id بدل تكرار الصف — لا تكرار عند إعادة المحاولة.
+        alert_id يُشتق من alerts.id عبر msg_hash عند غيابه (best-effort).
+        """
+        try:
+            tid = int(task_id or 0)
+            aid = int(admin_id or 0)
+            cid = int(chat_id or 0)
+            mid = int(message_id or 0)
+        except Exception:
+            return False
+        if tid <= 0 or cid == 0 or mid <= 0:
+            return False
+        if cid > 0 and aid <= 0:
+            return False  # نسخة DM بلا مشرف — بيانات ناقصة، رفض صادق
+        import time as _t
+        now = float(_t.time())
+        _alert_id = int(alert_id or 0)
+        try:
+            if _alert_id <= 0 and msg_hash:
+                row = await self._fetchone(
+                    "SELECT id FROM alerts WHERE message_hash = ?", (str(msg_hash),))
+                _alert_id = int((row or {}).get("id") or 0)
+        except Exception as e:
+            logger.debug(f"copy alert_id lookup skipped: {type(e).__name__}")
+        try:
+            await self._execute(
+                "INSERT INTO supervisor_card_copies "
+                "(task_id, alert_id, msg_hash, admin_id, chat_id, message_id, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (task_id, chat_id) DO UPDATE SET "
+                "message_id = excluded.message_id, alert_id = excluded.alert_id, "
+                "msg_hash = excluded.msg_hash, updated_at = excluded.updated_at",
+                (tid, _alert_id, str(msg_hash or "")[:80], aid, cid, mid, now, now),
+            )
+            await self._commit()
+            return True
+        except Exception as e:
+            logger.debug(f"card copy upsert failed: {type(e).__name__}")
+            return False
+
+    async def get_supervisor_card_copies(self, task_id: int) -> List[Dict[str, Any]]:
+        """كل النسخ الإدارية الحية لمهمة (لكل مشرف) — [] بلا نسخ/فشل."""
+        try:
+            tid = int(task_id or 0)
+        except Exception:
+            return []
+        if tid <= 0:
+            return []
+        try:
+            return await self._fetchall(
+                "SELECT * FROM supervisor_card_copies WHERE task_id = ? "
+                "ORDER BY id", (tid,)) or []
+        except Exception:
+            return []
+
+    async def get_member_card_position(self, msg_hash: str) -> Dict[str, Any]:
+        """موضع بطاقة الأعضاء لطلب (bot_message_id من جدول alerts القائم).
+
+        التعديل ممكن فقط لبطاقات مسلّمة عبر البوت (bot_message_id>0) —
+        بطاقات حسابات المستخدمين لا يملكها البوت (فشل صادق يُسجل).
+        """
+        out: Dict[str, Any] = {}
+        h = str(msg_hash or "").strip()
+        if not h:
+            return out
+        try:
+            row = await self._fetchone(
+                "SELECT bot_message_id FROM alerts WHERE message_hash = ?",
+                (h,))
+            if row:
+                out = {
+                    "bot_message_id": int(row.get("bot_message_id") or 0) or 0,
+                }
+        except Exception as e:
+            logger.debug(f"member card position failed: {type(e).__name__}")
+        return out
+
+    async def list_recent_sender_alerts(
+        self, sender_id: int, since_ts: float = 0.0, limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """تنبيهات المرسل الأخيرة (مزامنة التصنيف — آخر 24 ساعة حتى 20)."""
+        try:
+            sid = int(sender_id or 0)
+        except Exception:
+            return []
+        if sid <= 0:
+            return []
+        try:
+            lim = max(1, min(int(limit or 20), 50))
+            return await self._fetchall(
+                "SELECT message_hash, bot_message_id, created_at, "
+                "sender_display FROM alerts "
+                "WHERE sender_id = ? AND created_at >= ? "
+                "ORDER BY created_at DESC LIMIT ?",
+                (sid, float(since_ts or 0.0), lim)) or []
+        except Exception:
+            return []
+
+    async def get_supervisor_task_log(
+        self, task_id: int, limit: int = 12,
+    ) -> List[Dict[str, Any]]:
+        """سجل أحداث المهمة (زر 📋 السجل) — الأحدث أولاً، فشل-آمن []."""
+        try:
+            tid = int(task_id or 0)
+        except Exception:
+            return []
+        if tid <= 0:
+            return []
+        try:
+            lim = max(1, min(int(limit or 12), 30))
+            return await self._fetchall(
+                "SELECT action, actor, actor_id, detail, created_at "
+                "FROM supervisor_task_events WHERE task_id = ? "
+                "ORDER BY id DESC LIMIT ?", (tid, lim)) or []
+        except Exception:
+            return []
+
+    async def get_alert_diag(self, msg_hash: str) -> Dict[str, Any]:
+        """حقائق تشخيص التسليم لطلب (زر 🔍 تشخيص) — من الإيصالات القائمة."""
+        out: Dict[str, Any] = {"attempts": [], "delivery_state": "", "transport": ""}
+        h = str(msg_hash or "").strip()
+        if not h:
+            return out
+        try:
+            row = await self._fetchone(
+                "SELECT delivery_state, final_transport FROM alerts "
+                "WHERE message_hash = ?", (h,))
+            if row:
+                out["delivery_state"] = str(row.get("delivery_state") or "")
+                out["transport"] = str(row.get("final_transport") or "")
+        except Exception:
+            pass
+        try:
+            rows = await self._fetchall(
+                "SELECT attempt_no, transport, status, error_class, degraded "
+                "FROM alert_deliveries WHERE message_hash = ? "
+                "ORDER BY attempt_no DESC LIMIT 5", (h,))
+            out["attempts"] = rows or []
+        except Exception:
+            pass
+        return out
+
+    async def get_supervisor_card_context(self, task_id: int) -> Optional[Dict[str, Any]]:
+        """سياق بطاقة المشرفين الكامل — تجميع من الجداول القائمة حصراً.
+
+        السمعة من sender_stats.reputation_score بالمعادلة الموثقة:
+        افتراضي 50، صالح +2 حتى 100، غير صالح −1 حتى 0
+        (database.update_sender_reputation — لا حساب جديد هنا).
+        """
+        try:
+            tid = int(task_id or 0)
+        except Exception:
+            return None
+        if tid <= 0:
+            return None
+        task = await self.get_supervisor_task(tid)
+        if not task:
+            return None
+        import time as _t
+        now = float(_t.time())
+        ctx: Dict[str, Any] = {
+            "task_id": tid,
+            "state": str(task.get("state") or "new"),
+            "created_at": float(task.get("created_at") or 0) or None,
+            "age_s": (now - float(task.get("created_at") or now))
+            if task.get("created_at") else None,
+            "quality": str(task.get("quality") or ""),
+            "note": str(task.get("note") or ""),
+            "claimed_by": str(task.get("claimed_by") or ""),
+            "claimed_at_ts": float(task.get("claimed_at") or 0) or None,
+            "classification": str(task.get("classification") or ""),
+        }
+        sender_id = 0
+        msg_hash = str(task.get("msg_hash") or "")
+        try:
+            alert = await self._fetchone(
+                "SELECT id, sender_id, sender_username, sender_display, keyword, "
+                "confidence, account_name, chat_id, message_id, msg_link, "
+                "sender_contact_url, created_at, bot_message_id "
+                "FROM alerts WHERE message_hash = ?", (msg_hash,))
+        except Exception:
+            alert = None
+        if alert:
+            sender_id = int(alert.get("sender_id") or 0)
+            ctx.update({
+                "alert_id": int(alert.get("id") or 0) or None,
+                "msg_hash": msg_hash,
+                "sender_id": sender_id,
+                "username": str(alert.get("sender_username") or ""),
+                "display": str(alert.get("sender_display") or ""),
+                "keyword": str(alert.get("keyword") or ""),
+                "confidence": alert.get("confidence"),
+                "account_name": str(alert.get("account_name") or ""),
+                "source_chat_id": int(alert.get("chat_id") or 0) or None,
+                "msg_link": str(alert.get("msg_link") or ""),
+                "contact_url": str(alert.get("sender_contact_url") or ""),
+                "member_bot_message_id": int(alert.get("bot_message_id") or 0) or None,
+            })
+        else:
+            sender_id = int(task.get("sender_id") or 0)
+            ctx["sender_id"] = sender_id or None
+        # نص الرسالة الأصلية
+        try:
+            mrow = await self._fetchone(
+                "SELECT message_text FROM messages WHERE message_hash = ?",
+                (msg_hash,))
+            ctx["body_text"] = str((mrow or {}).get("message_text") or "")
+        except Exception:
+            ctx["body_text"] = ""
+        # تصنيف المرسل (sender_labels)
+        if sender_id > 0:
+            lbl = await self.get_sender_label(sender_id)
+            if lbl:
+                ctx["label"] = str(lbl.get("label") or "")
+                ctx["label_by"] = str(lbl.get("labeled_by") or "")
+                lts = float(lbl.get("updated_at") or 0) or 0
+                ctx["label_ago_s"] = (now - lts) if lts else None
+            # السمعة والعدادات (الجداول القائمة)
+            try:
+                st = await self._fetchone(
+                    "SELECT reputation_score, alerts_sent, valid_requests, "
+                    "first_seen FROM sender_stats WHERE sender_id = ?", (sender_id,))
+                if st:
+                    ctx["reputation"] = float(st.get("reputation_score") or 0)
+                    ctx["total_requests"] = int(st.get("alerts_sent") or 0)
+                    fs = float(st.get("first_seen") or 0) or 0
+                    ctx["first_seen_s"] = (now - fs) if fs else None
+            except Exception:
+                pass
+            try:
+                brow = await self._fetchone(
+                    "SELECT COUNT(*) AS n FROM blocked_senders WHERE sender_id = ?",
+                    (sender_id,))
+                ctx["blocked_count"] = int((brow or {}).get("n") or 0)
+            except Exception:
+                ctx["blocked_count"] = 0
+            try:
+                cnt = await self._fetchone(
+                    "SELECT COUNT(*) AS n FROM alerts WHERE sender_id = ?",
+                    (sender_id,))
+                n = int((cnt or {}).get("n") or 0)
+                if ctx.get("total_requests") is None:
+                    ctx["total_requests"] = n
+                ctx["repeated"] = n > 1
+            except Exception:
+                pass
+            try:
+                crow = await self._fetchone(
+                    "SELECT username, first_name, last_name FROM sender_contacts "
+                    "WHERE sender_id = ?", (sender_id,))
+                if crow and not ctx.get("username"):
+                    ctx["username"] = str(crow.get("username") or "")
+                if crow and not ctx.get("display"):
+                    fn = str(crow.get("first_name") or "").strip()
+                    ln = str(crow.get("last_name") or "").strip()
+                    if fn or ln:
+                        ctx["display"] = (fn + " " + ln).strip()
+            except Exception:
+                pass
+        # عنوان القروب المصدر (sources.title — الجدول القائم)
+        if ctx.get("source_chat_id"):
+            try:
+                srow = await self._fetchone(
+                    "SELECT title FROM sources WHERE chat_id = ?",
+                    (int(ctx["source_chat_id"]),))
+                ctx["source_title"] = str((srow or {}).get("title") or "")
+            except Exception:
+                ctx["source_title"] = ""
+        return ctx
+
+    async def get_app_setting(self, key: str) -> Optional[str]:
+        """قراءة إعداد عام (app_settings القائم) — None بلا قيمة/فشل."""
+        k = str(key or "").strip()
+        if not k:
+            return None
+        try:
+            row = await self._fetchone(
+                "SELECT value FROM app_settings WHERE key = ?", (k,))
+            return str((row or {}).get("value") or "") or None
+        except Exception:
+            return None
+
+    async def set_app_setting(self, key: str, value: str) -> bool:
+        """كتابة إعداد عام (app_settings القائم) — upsert idempotent."""
+        k = str(key or "").strip()
+        if not k:
+            return False
+        try:
+            await self._execute(
+                "INSERT INTO app_settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (k[:120], str(value or "")[:4000]),
+            )
+            await self._commit()
+            return True
+        except Exception as e:
+            logger.debug(f"app setting set failed: {type(e).__name__}")
+            return False
 
     # ─── Close ─────────────────────────────────────────────────────────────
     async def close(self) -> None:

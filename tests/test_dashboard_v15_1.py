@@ -414,7 +414,7 @@ class TestOverviewAndAccounts:
         assert d["accounts"]["total"] == 1
         assert d["accounts"]["connected"] == 1
         assert "chart_24h" in d and len(d["chart_24h"]) == 24
-        assert d["bot_version"] == "18.3.0"
+        assert d["bot_version"] == "18.4.1"
         assert "staleness" in d
 
     @pytest.mark.asyncio
@@ -751,14 +751,15 @@ class TestAlerts:
         # «جروب» بقي معترفاً به في مصنّف اللوغ حصراً لا في بناء القالب).
         assert any("عرض الرسالة" in lbl for lbl in labels)
         assert any("مراسلة" in lbl for lbl in labels)
-        # v17.4: نص build_alert_html = جسم التنبيه حصراً (بلا ترويسة) —
-        # اليوزرنيم لم يعد زراً مستقلاً منذ v17.2، وزر المراسلة v17.9
-        # رابطه tg://openmessage?user_id={المعرّف الحقيقي} حصراً.
+        # v18.4: نص build_alert_html = بطاقة الأعضاء سطران (سطر الاسم + الجسم)
+        # — اليوزرنيم لم يعد زراً مستقلاً منذ v17.2، وزر المراسلة يتبع سلّم
+        # contact_candidates (v18.4): t.me/{username} أولاً لمرسل بـusername
+        # نشط، وtg://openmessage?user_id={المعرّف الحقيقي} مرشّحاً تالياً.
         assert all("@sample_user" != lbl for lbl in labels)
         contact_btn = next(b for row in (d["buttons"] or []) for b in row
                            if "مراسلة" in b.get("text", ""))
         assert str(contact_btn.get("url", "")).startswith(
-            "tg://openmessage?user_id=987654321")
+            "https://t.me/sample_user")
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -929,10 +930,10 @@ class TestVersion:
     def test_bot_version_bumped(self):
         # v18.3.0: بطاقة المشرفين — الترقية تُحدّث توقع الإصدار (اتفاق المشروع نفسه)
         from config import BOT_VERSION, BOT_CODENAME
-        assert BOT_VERSION == "18.3.0"
+        assert BOT_VERSION == "18.4.1"
         assert isinstance(BOT_CODENAME, str) and len(BOT_CODENAME) >= 10
 
     def test_dashboard_version_marker(self):
         from dashboard import DASHBOARD_VERSION
         # v18.3.0: توحيد الإصدار — لوحة والبوت بنفس النسخة المكتملة
-        assert DASHBOARD_VERSION == "18.3.0"
+        assert DASHBOARD_VERSION == "18.4.1"

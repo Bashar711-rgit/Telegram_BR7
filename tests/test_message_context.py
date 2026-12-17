@@ -377,11 +377,12 @@ class TestMessageLink:
 # ═══════════════════ وسيلة التواصل (§4.3) ══════════════════════════════
     @pytest.mark.asyncio
     async def test_username_action(self):
-        """v17.9: الصيغة الحصرية — حتى مع وجود Username."""
+        """v18.4.0 (كان الصيغة الحصرية v17.9): يوزرنيم نشط صالح → أولوية
+        السلّم kind=username — openmessage ثاني مرشّح في السلّم."""
         ctx = await acollect(sender_username="Lara507")
         r = build_contact_action(ctx)
-        assert r == {"url": f"tg://openmessage?user_id={SID}",
-                     "kind": "openmessage", "reason_if_none": ""}
+        assert r == {"url": "https://t.me/Lara507",
+                     "kind": "username", "reason_if_none": ""}
 
     @pytest.mark.asyncio
     async def test_tg_user_action_no_username(self):
@@ -434,7 +435,7 @@ class TestAlertShapeViaContext:
         )
         assert ok is True and method == "username"
         kb = _buttons_of(bot.calls[0]["payload"])
-        assert [b["text"] for b in kb] == ["عرض الرسالة", "مراسلة"]  # v17.2
+        assert [b["text"] for b in kb] == ["مراسلة", "عرض الرسالة"]  # v18.4.0
 
     @pytest.mark.asyncio
     async def test_callback_and_group_when_memory_blocked(self):
@@ -449,7 +450,8 @@ class TestAlertShapeViaContext:
         )
         assert ok is True
         kb = _buttons_of(bot.calls[0]["payload"])
-        assert [b["text"] for b in kb] == ["عرض الرسالة", "مراسلة"]  # v17.2
+        # v18.4.0: ترتيب الصف [ مراسلة ][ عرض الرسالة ]
+        assert [b["text"] for b in kb] == ["مراسلة", "عرض الرسالة"]
         assert [b for b in kb if _strip_rtl(b["text"]) == "مراسلة"][0]["callback_data"] == f"contactinfo_{SID}"
         assert method == "text_only"
 
@@ -485,9 +487,10 @@ class TestAlertShapeViaContext:
 
     @pytest.mark.asyncio
     async def test_template_frozen_shape(self):
-        """القالب المرجعي — «الصيغة الدنيا v17.4» (تحديث رسمي بقرار
-        المالك): النص الأصلي حرفياً — بلا ترويسة ولا تسمية ولا سطر رابط —
-        والمعرفات والروابط في الخلفية حصراً."""
+        """القالب المرجعي — v18.4.0 (بطاقة الأعضاء سطران): سطر الاسم
+        («نورة الشمري» — القوسان فقط عند وجود تصنيف مشرفين) ثم النص
+        الأصلي حرفياً — بلا إيموجي ولا تسميات ولا سطر رابط، والمعرفات
+        والروابط في الخلفية حصراً."""
         bot = _FakeAlertBot([(200, {"ok": True})])
         ok, _, _ = await bot.send(
             _data(sender_username=None, chat_username="sultanu1999"),
@@ -496,9 +499,9 @@ class TestAlertShapeViaContext:
         )
         assert ok is True
         txt = bot.calls[0]["payload"]["text"]
-        # v17.4: النص الأصلي حرفياً — بلا أي إضافات
-        assert _strip_rtl(txt) == "ابغى بحث تخرج شاب فصل اول"
-        assert "👤" not in txt and "نورة" not in txt
+        # v18.4.0: سطر الاسم ثم النص الأصلي حرفياً — بلا أي إضافات إدارية
+        assert _strip_rtl(txt) == "نورة الشمري\nابغى بحث تخرج شاب فصل اول"
+        assert "👤" not in txt
         assert "المرسل : " not in txt
         assert "نص الرساله :" not in txt
         assert "رابط الرساله :" not in txt
@@ -508,17 +511,16 @@ class TestAlertShapeViaContext:
 
     @pytest.mark.asyncio
     async def test_no_name_shows_unspecified_sender(self):
-        """بلا أي اسم: النص الأصلي حرفياً — لا ترويسة أصلاً ولا قيم وهمية
-        (v17.4 — الهوية في الخلفية)."""
+        """بلا أي اسم: سطر الاسم v18.4.0 = «مرسل غير محدد» (وصف صادق بلا
+        قيم وهمية — مواصفة member_name_line) ثم النص الأصلي حرفياً."""
         built = ab.build_alert_html(_data(
             sender_id=SID, sender_first_name=None, sender_last_name=None,
             sender_username=None, chat_username="sultanu1999",
         ), msg_link="https://t.me/sultanu1999/531011")
         import re as _re
         visible = _re.sub(r"<[^>]+>", "", built["text"])
-        assert _strip_rtl(visible) == "ابغى بحث تخرج شاب فصل اول"
+        assert _strip_rtl(visible) == "مرسل غير محدد\nابغى بحث تخرج شاب فصل اول"
         assert "👤" not in visible
-        assert "مرسل غير محدد" not in visible
         assert "مستخدم (" not in visible
         assert "المرسل : " not in visible
 
@@ -537,9 +539,9 @@ class TestAlertShapeViaContext:
         ents = [{"type": "text_mention", "offset": utf16_len(SENDER_LABEL),
                  "length": 4, "user": {"id": SID}}]
         assert ab._name_entity_missing(ents) is False
-        # v17.4: النص الأصلي حرفياً — الاسم لا يُعرض في النص
-        assert _strip_rtl(built["text"]) == "ابغى بحث تخرج شاب فصل اول"
-        assert "نورة" not in built["text"]
+        # v18.4.0: الاسم في سطر الاسم (بطاقة الأعضاء سطران) — النص الأصلي بعده
+        assert _strip_rtl(built["text"]) == "نورة 🎉 الشمري\nابغى بحث تخرج شاب فصل اول"
+        assert built["text"].split("\n")[0].count("🎉") == 1  # الاسم كما ورد حرفياً
 
     @pytest.mark.asyncio
     async def test_context_failure_alert_still_sends(self):
@@ -558,7 +560,8 @@ class TestAlertShapeViaContext:
     @pytest.mark.asyncio
     async def test_context_fills_absent_data_only(self):
         """fill-if-absent: السياق يملأ الغائب فقط — الحاضر يتفوق.
-        v17.9: زر «مراسلة» بالصيغة الحصرية بالمعرّف الحقيقي مهما وجد يوزرنيم."""
+        v18.4.0: سلّم المراسلة — يوزرنيم data صالح يتصدر السلّم
+        (https://t.me/{username}) وopenmessage ثاني مرشّح بالمعرّف الحقيقي."""
         bot = _FakeAlertBot([(200, {"ok": True})])
         ctx = await collect_message_context(
             _data(sender_username="ctx_name", sender_first_name="سياق"))
@@ -572,9 +575,9 @@ class TestAlertShapeViaContext:
         )
         assert ok is True and method == "username"
         txt = bot.calls[0]["payload"]["text"]
-        # v17.4: قيمة data تتفوق في الخلفية — النص أصلي حرفي (بلا روابط ظاهرة)
-        assert "https://t.me/data_name" not in txt
-        assert _strip_rtl(txt) == "النص الأصلي"
+        # v18.4.0: اسم السياق يملأ الغائب في سطر الاسم — النص أصلي حرفي بعده
+        assert _strip_rtl(txt) == "سياق الشمري\nالنص الأصلي"
         contact = next(b for b in bot.calls[0]["payload"]["reply_markup"]["inline_keyboard"][0]
                        if _strip_rtl(b["text"]) == "مراسلة")
-        assert contact["url"] == f"tg://openmessage?user_id={SID}"
+        # أولوية السلّم: يوزرنيم data الحاضر يتفوق — لا مختلق من السياق
+        assert contact["url"] == "https://t.me/data_name"

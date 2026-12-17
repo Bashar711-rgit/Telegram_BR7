@@ -1,6 +1,6 @@
 """v17.8 — توحيد تصميم التنبيهات: اتجاه عربي RTL (مواصفة المالك — الجزء 2).
 
-العقد الإلزامي:
+العقد الإلزامي (محدث لمواصفة «بطاقة التنبيه» v18.4.0 — بطاقة الأعضاء سطران):
   * معالج مركزي واحد (contact_target.apply_alert_rtl_layout) تستهلكه كل
     مسارات بناء التنبيه (Bot API + MTProto entity pack) — لا محارف اتجاه
     عشوائية ولا منطق مكرر.
@@ -9,7 +9,10 @@
     إمكانات المنصة (حدود Bot API موثقة: لا محاذاة قسرية للفقاعة).
   * صفر تغيير في المحتوى الظاهر: الروابط/المعرفات/الأرقام/اليوزرنيم
     داخل السطر بقيمها الحرفية إطلاقاً؛ الأسطر الإنجليزية الصرفة كما هي.
-  * زرا «عرض الرسالة» و«مراسلة» بترتيبهما ونصهما الحاليين — لا أزرار جديدة.
+  * بطاقة الأعضاء v18.4 = سطر الاسم ثم سطر الجسم — كلاهما يمر بالمعالج
+    المركزي نفسه على كل المسارات (Bot API وMTProto/T5) حرفياً.
+  * الزران [ مراسلة ] [ عرض الرسالة ] بترتيب v18.4.0 — سلّم المراسلة
+    يبدأ بـ t.me/{username} عند يوزرنيم صالح نشط.
   * فشل-آمن: أي خطأ يعيد النص الأصلي + عداد rtl_format_errors.
 
 مصفوفة المواصفة §13 (عينات 1-10): عربي صرف / إنجليزي صرف / مختلط /
@@ -62,6 +65,10 @@ def _data(**over: Any) -> Dict[str, Any]:
     }
     data.update(over)
     return data
+
+
+# v18.4.0: بلا بيانات هوية في _data() → سطر الاسم الصادق على بطاقة الأعضاء.
+UNKNOWN_NAME_LINE = "مرسل غير محدد"
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -166,38 +173,49 @@ class TestCentralFormatter:
 
 class TestBotApiPath:
     def test_arabic_alert_text_rtl(self):
+        """v18.4: سطرا الاسم والجسم — كلاهما مثبت RTL بالمعالج المركزي."""
         built = build_alert_html(_data(text="عرض شقة حي النرجس"))
         assert built["text"].startswith(RTL_MARK)
-        assert _visible(built["text"]) == escape_alert_body("عرض شقة حي النرجس")
+        assert _visible(built["text"]) == (UNKNOWN_NAME_LINE + "\n"
+                                           + escape_alert_body("عرض شقة حي النرجس"))
 
     def test_arabic_multiline_rtl(self):
+        """v18.4: سطر الاسم أولاً ثم أسطر الجسم — عربي مثبت وإنجليزي بلا علامة.
+        العداد rtl_lines يغطي أسطر الجسم (سطر الاسم يُعالج بتمريرة مستقلة)."""
         src = "عرض عقار\nالرياض حي النرجس\ncontact https://t.me/ex/15"
         built = build_alert_html(_data(text=src))
         lines = built["text"].split("\n")
-        assert lines[0].startswith(RTL_MARK)
+        assert lines[0] == RTL_MARK + UNKNOWN_NAME_LINE   # سطر الاسم مثبت
         assert lines[1].startswith(RTL_MARK)
-        assert lines[2] == "contact https://t.me/ex/15"  # إنجليزي — بلا علامة
-        assert _visible(built["text"]) == escape_alert_body(src)
+        assert lines[2].startswith(RTL_MARK)
+        assert lines[3] == "contact https://t.me/ex/15"  # إنجليزي — بلا علامة
+        assert _visible(built["text"]) == (UNKNOWN_NAME_LINE + "\n"
+                                           + escape_alert_body(src))
         assert built["rtl_lines"] == 2
 
     def test_english_alert_unchanged_byte_exact(self):
+        """v18.4: الجسم الإنجليزي الصرف يبقى كما هو بايت-بحرف — سطر الاسم
+        العربي فوقه مثبت RTL (بطاقة الأعضاء سطران)."""
         built = build_alert_html(_data(text="Hello world"))
-        assert built["text"] == escape_alert_body("Hello world")
-        assert built["rtl_lines"] == 0
+        body_line = built["text"].split("\n", 1)[1]
+        assert body_line == escape_alert_body("Hello world")  # بايت-بحرف
+        assert built["text"].split("\n", 1)[0] == RTL_MARK + UNKNOWN_NAME_LINE
+        assert built["rtl_lines"] == 0  # الجسم بلا أسطر عربية
 
     def test_media_placeholder_rtl(self):
         built = build_alert_html(_data(text="", media_type="photo"))
-        # v17.4: الوصف الصادق متخصص بالنوع (📷 رسالة صورة بلا نص)
+        # v17.4: الوصف الصادق متخصص بالنوع (📷 رسالة صورة بلا نص) —
+        # v18.4: بعد سطر الاسم على بطاقة الأعضاء
         expected_body = escape_alert_body("📷 رسالة صورة بلا نص")
         assert built["text"].startswith(RTL_MARK)
-        assert _visible(built["text"]) == expected_body
+        assert _visible(built["text"]) == UNKNOWN_NAME_LINE + "\n" + expected_body
 
     def test_original_content_preserved_exact(self):
         src = ("خصم 20% على الأجهزة 🎉\n"
                "رابط العرض: https://t.me/deals_group/456\n"
                "للتواصل @sales_bot أو واتساب")
         built = build_alert_html(_data(text=src))
-        assert _visible(built["text"]) == escape_alert_body(src)
+        assert _visible(built["text"]) == UNKNOWN_NAME_LINE + "\n" + escape_alert_body(src)
         assert "https://t.me/deals_group/456" in built["text"]
         assert "@sales_bot" in built["text"]
 
@@ -210,16 +228,19 @@ class TestBotApiPath:
         assert "contact=" in line and "group_link=" in line
         assert "tier=" in line and "buttons=" in line
 
-    def test_buttons_order_and_texts_unchanged(self):
+    def test_buttons_order_and_texts_spec_v18_4(self):
+        """v18.4.0: الترتيب المعتمد [ مراسلة ] [ عرض الرسالة ] — سلّم
+        المراسلة يبدأ بـ t.me/{username} عند يوزرنيم صالح نشط، وزر عرض
+        الرسالة برابط الرسالة الأصلية (آلية v17.1/v17.2 كما هي)."""
         built = build_alert_html(_data(
             text="عرض شقة", sender_id=265235427, sender_username="Jvvu1",
             sender_type="assumed_user",
             chat_username="mygroup", message_id=55))
         rows = [[b["text"] for b in row] for row in built["buttons"]]
-        assert rows == [["عرض الرسالة", "مراسلة"]]
+        assert rows == [["مراسلة", "عرض الرسالة"]]
         urls = {b["text"]: (b.get("url") or "") for row in built["buttons"] for b in row}
-        # زر مراسلة: الصيغة الحصرية بمعرّف تيليجرام الحقيقي حرفياً
-        assert urls["مراسلة"] == "tg://openmessage?user_id=265235427"  # v17.9: الصيغة الحصرية حتى مع يوزرنيم موثّق
+        # زر مراسلة: أول السلّم t.me/{username} باليوزرنيم الموثق
+        assert urls["مراسلة"] == "https://t.me/Jvvu1"  # v18.4.0: الدرجة الأولى
         # زر عرض الرسالة: رابط الرسالة الأصلية (آلية v17.1/v17.2 كما هي)
         assert urls["عرض الرسالة"] == "https://t.me/mygroup/55"
 
@@ -247,11 +268,17 @@ class TestEntityPackPath:
         assert pack["plain_text"] == escape_alert_body("Hello world")
 
     def test_both_paths_unified_same_visible(self):
+        """v18.4: نفس المعالج المركزي = نفس المحتوى الظاهر ونفس نمط العلامات
+        حرفياً — مسار MTProto/T5 يستلم سطر الاسم (name_line) من نفس قالب
+        build_alert_html فتبقى بطاقة الأعضاء سطرين على المسارين."""
         src = "عرض عقار حي النرجس\nالرياض"
         built = build_alert_html(_data(text=src))
-        pack = build_alert_entity_pack("اسم", src, None)
-        # نفس المعالج المركزي = نفس المحتوى الظاهر ونفس نمط العلامات حرفياً
+        pack = build_alert_entity_pack("اسم", src, None,
+                                       name_line=built["name_line"])
         assert pack["plain_text"] == built["text"]
+        # توافق خلفي: بلا name_line → جسم حصراً (مستدعو v17.4 كما هم)
+        pack_legacy = build_alert_entity_pack("اسم", src, None)
+        assert pack_legacy["plain_text"] == built["text"].split("\n", 1)[1]
 
 
 # ═══════════════════════════════════════════════════════════════════════

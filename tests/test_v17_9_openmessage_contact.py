@@ -1,18 +1,26 @@
-"""v17.9 — الصيغة الحصرية لزر «مراسلة» (مواصفة المالك).
+"""سلّم زر «مراسلة» — من v17.9 (الصيغة الحصرية) إلى v18.4.0 (بطاقة التنبيه).
 
-المواصفة الحرفية (طلب المالك):
+المواصفة الحرفية v17.9 (طلب المالك):
   اعتمد الصيغة التالية حصريًا لإنشاء رابط زر «مراسلة»:
       tg://openmessage?user_id={USER_ID}
   مثال: tg://openmessage?user_id=265235427
 
-  1. معرّف تيليجرام الحقيقي الموثّق لكل مستخدم — يُستبدل تلقائياً.
-  2. لا اشتراط وجود Username.
-  3. لا يوزرنيم وهمي ولا معرّف BR7 الداخلي بدل معرّف تيليجرام.
-  4. تُطبَّق على جميع التنبيهات والحسابات المراقبة.
-  5. لا يُستخدم tg://user?id= بدلاً منها إطلاقاً.
-  6. زر «عرض الرسالة» كما هو دون أي تعديل.
-  7. لا تغيير في تصميم التنبيه أو نصوصه أو بقية وظائف النظام.
-  8. اختبار مرسل لديه Username وآخر بلا Username — مع تسجيل النتائج.
+تحديث v18.4.0 (مواصفة بطاقة التنبيه 2026-12-17) — يلغي الحصرية:
+  سلّم المراسلة في contact_candidates:
+      1) https://t.me/{username} — عند يوزرنيم نشط صالح
+         (is_active_username؛ أسماء هوية ممنوعة مرفوضة)
+      2) tg://openmessage?user_id={USER_ID} — معرّف تيليجرام الحقيقي
+      3) بلا أي رابط → زر callback الاحتياطي «مراسلة» — لا يُختلق رابط أبداً.
+  blocked_routes يحذف المسار المرفوض فقط — المسار الآخر يبقى.
+
+المبادئ الباقية ثابتة:
+  1. معرّف تيليجرام الحقيقي الموثّق — يُستبدل تلقائياً في الصيغة.
+  2. لا يوزرنيم وهمي ولا معرّف BR7 الداخلي بدل معرّف تيليجرام.
+  3. تُطبَّق على جميع التنبيهات والحسابات المراقبة.
+  4. لا يُستخدم tg://user?id= في زر «مراسلة» إطلاقاً.
+  5. زر «عرض الرسالة» كما هو دون أي تعديل (يُخفى فقط عند تعذّر بناء رابط).
+  6. ترتيب الصف بعد v18.4.0: [ مراسلة ][ عرض الرسالة ].
+  7. بطاقة الأعضاء سطران: سطر الاسم ثم النص الأصلي حرفياً (v18.4.0).
 
 نتائج الاختبار الموثّقة (حالة مرور/فشل لكل بند) في نهاية هذا الملف —
 كل التفاعلات شبكية مُزيفة — لا اتصال بالشبكة إطلاقاً.
@@ -88,19 +96,23 @@ def _view_btn(built: Dict[str, Any]) -> Dict[str, Any]:
     return {}
 
 
-# ═══════════ 1) الصيغة الحصرية — المستخدمان الإلزاميان ═══════════
+# ═══════════ 1) سلّم المراسلة — المستخدمان الإلزاميان ═══════════
 
 class TestExclusiveFormatBothUserTypes:
     def test_user_with_username(self):
-        """بند 1+2+5: مرسل لديه Username → tg://openmessage?user_id=265235427
-        — لا اشتراط يوزرنيم، ولا t.me، ولا tg://user?id=."""
+        """v18.4.0 (كان حصري openmessage في v17.9): مرسل لديه Username
+        نشط صالح → أولوية السلّم https://t.me/Jvvu1 ثم openmessage بالمعرّف
+        الحقيقي ثاني مرشّح — لا tg://user?id= إطلاقاً."""
         c = contact_candidates(SID_WITH_USERNAME, [USERNAME], False)
-        assert c == ["tg://openmessage?user_id=265235427"]
+        assert c == ["https://t.me/Jvvu1",
+                     "tg://openmessage?user_id=265235427"]
         built = build_alert_html(_data(sender_username=USERNAME))
-        assert _contact_btn(built)["url"] == "tg://openmessage?user_id=265235427"
-        # لا صيغة أخرى في زر المراسلة إطلاقاً (بند 5)
-        assert not _contact_btn(built)["url"].startswith("https://t.me/")
+        # أولوية السلّم: زر المراسلة = رابط اليوزرنيم
+        assert _contact_btn(built)["url"] == "https://t.me/Jvvu1"
+        # لا tg://user?id= في زر المراسلة إطلاقاً (بند 4 الثابت)
         assert not _contact_btn(built)["url"].startswith("tg://user?id=")
+        # السلّم الكامل في button_kwargs (إعادة الإرسال عند الرفض)
+        assert built["button_kwargs"]["contact_candidates"] == c
 
     def test_user_without_username(self):
         """بند 1+2: مرسل بلا Username → نفس الصيغة بالمعرّف الحقيقي."""
@@ -124,12 +136,13 @@ class TestExclusiveFormatBothUserTypes:
             assert "@" not in url and " " not in url
 
     def test_identity_consistent_across_monitoring_accounts(self):
-        """بند 4: نفس المرسل عبر حسابات مراقبة مختلفة → نفس الصيغة ونفس
-        المعرّف الحقيقي (الهوية من sender_id حصراً — لا تتغير بالحساب)."""
+        """بند 3 الثابت: نفس المرسل عبر حسابات مراقبة مختلفة → نفس السلّم
+        ونفس المعرّف الحقيقي (الهوية من sender_id حصراً — لا تتغير بالحساب)."""
         for account in ("ACCOUNT_1", "ACCOUNT_2", "ACCOUNT_3"):
             c = contact_candidates(SID_WITH_USERNAME, [USERNAME], False,
                                    sender_type="user")
-            assert c == ["tg://openmessage?user_id=265235427"], account
+            assert c == ["https://t.me/Jvvu1",
+                         "tg://openmessage?user_id=265235427"], account
 
     def test_shadow_planner_exclusive_too(self):
         """بند 4: مسار المخطّط الظلّي (alert_plan) بالصيغة الحصرية نفسها —
@@ -193,27 +206,30 @@ class TestViewButtonUntouched:
         assert _view_btn(built2)["url"] == f"https://t.me/c/{INNER}/{MSG_ID}"
 
     def test_view_button_root_fallback_without_msg_id(self):
-        """سلوك v17.1 المحفوظ: بلا msg_id → جذر القروب بدل الحذف."""
+        """سلوك v17.1 المحفوظ: بلا msg_id → جذر القروب بدل الحذف.
+        v18.4.0: ترتيب الصف [ مراسلة ][ عرض الرسالة ]."""
         kb = build_alert_buttons(sender_id=SID_NO_USERNAME, msg_link=None,
                                  group_link="https://t.me/g_only")
-        assert kb == [[{"text": "عرض الرسالة", "url": "https://t.me/g_only"},
-                       {"text": "مراسلة",
-                        "url": f"tg://openmessage?user_id={SID_NO_USERNAME}"}]]
+        assert kb == [[{"text": "مراسلة",
+                        "url": f"tg://openmessage?user_id={SID_NO_USERNAME}"},
+                       {"text": "عرض الرسالة", "url": "https://t.me/g_only"}]]
 
     def test_button_order_stable(self):
-        """الترتيب المعتمد: [ عرض الرسالة ] [ مراسلة ] — لكلتا الحالتين."""
+        """الترتيب المعتمد v18.4.0: [ مراسلة ] [ عرض الرسالة ] — لكلتا الحالتين."""
         for sid, uname in ((SID_WITH_USERNAME, USERNAME),
                            (SID_NO_USERNAME, None)):
             built = build_alert_html(_data(sender_id=sid, sender_username=uname))
-            assert [b["text"] for b in _row(built)] == [BTN_VIEW, BTN_CONTACT]
+            assert [b["text"] for b in _row(built)] == [BTN_CONTACT, BTN_VIEW]
 
     def test_alert_text_untouched(self):
-        """بند 7: نص التنبيه = النص الأصلي حرفياً — بلا روابط ظاهرة ولا
-        ترويسات — والصيغة الحصرية لا تغيّر النص إطلاقاً."""
+        """بند 7 الثابت + v18.4.0: نص التنبيه = سطر الاسم ثم النص الأصلي
+        حرفياً — بلا روابط ظاهرة ولا ترويسات إدارية. سلّم المراسلة لا
+        يغيّر جسم الرسالة إطلاقاً."""
         for sid, uname in ((SID_WITH_USERNAME, USERNAME),
                            (SID_NO_USERNAME, None)):
             built = build_alert_html(_data(sender_id=sid, sender_username=uname))
-            assert _strip_rtl(built["text"]) == escape_alert_body("نص الرسالة")
+            assert _strip_rtl(built["text"]) == \
+                f"هناء العنزي\n{escape_alert_body('نص الرسالة')}"
             assert "<a " not in built["text"]
 
 
@@ -242,8 +258,10 @@ class TestTelegramRejectionHandling:
     @pytest.mark.asyncio
     async def test_rejection_logged_and_alert_delivered(self):
         """«تسجيل أي حالة يمنع فيها Telegram فتح المحادثة»: رفض زر
-        «مراسلة» → زر callback الاحتياطي + عرض الرسالة باقية — التنبيه
-        يُسلَّم ولا يتوقف (للمرسلَين معاً)."""
+        «مراسلة» → سلّم إعادة الإرسال v18.4: المرشّح التالي من السلّم
+        (للمرسل ذي اليوزرنيم: t.me مرفوض → openmessage)، وبنُفاد المرشّحات
+        (بلا يوزرنيم) → زر callback الاحتياطي — عرض الرسالة باقية والتنبيه
+        يُسلَّم ولا يتوقف."""
         for sid, uname in ((SID_WITH_USERNAME, USERNAME),
                            (SID_NO_USERNAME, None)):
             reset_tg_user_blocked()
@@ -263,20 +281,29 @@ class TestTelegramRejectionHandling:
 
             def _cb(kb):
                 return next(b for b in kb if b.get("text") == BTN_CONTACT)
-            # المحاولة الأولى: الصيغة الحصرية بالمعرّف الحقيقي
-            assert _cb(kb0)["url"] == f"tg://openmessage?user_id={sid}"
-            # بعد الرفض: callback الاحتياطي + عرض الرسالة كما هو
-            assert _cb(kb1) == {"text": BTN_CONTACT,
-                                "callback_data": f"contactinfo_{sid}"}
+            # المحاولة الأولى: أولوية السلّم (t.me عند يوزرنيم وإلا openmessage)
+            assert _cb(kb0)["url"] == (
+                "https://t.me/Jvvu1" if uname
+                else f"tg://openmessage?user_id={sid}"
+            ), (sid, uname)
+            # بعد الرفض: المرشّح التالي من السلّم — openmessage عند توفره،
+            # وإلا callback الاحتياطي (نُفدت مرشّحات URL)
+            assert _cb(kb1) == (
+                {"text": BTN_CONTACT, "url": f"tg://openmessage?user_id={sid}"}
+                if uname
+                else {"text": BTN_CONTACT,
+                      "callback_data": f"contactinfo_{sid}"}
+            ), (sid, uname)
             assert {"text": BTN_VIEW, "url": "https://t.me/mygroup/9"} in kb1
 
     @pytest.mark.asyncio
-    async def test_blocked_route_falls_back_to_callback(self):
-        """رفض موثّق لمسار openmessage (sender_route_health) → لا زر URL
-        مهدور — callback الاحتياطي يحلّ محلّه."""
+    async def test_blocked_route_removes_only_rejected_route(self):
+        """v18.4.0 (كان «blocked_route_falls_back_to_callback» في v17.9):
+        رفض موثّق لمسار openmessage (sender_route_health) يحذف المسار
+        المرفوض من السلّم فقط — رابط اليوزرنيم يبقى مرشّحاً صالحاً."""
         c = contact_candidates(SID_WITH_USERNAME, [USERNAME], False,
                                blocked_routes=["openmessage"])
-        assert c == []
+        assert c == ["https://t.me/Jvvu1"]
 
 
 # ═══════════ 5) ContactTarget — انعكاس الزر الفعلي ═══════════
@@ -301,20 +328,25 @@ class TestContactTargetReflectsButton:
 # ┌────────────────────────────────────┬─────────────────────────────────┐
 # │ الحالة                              │ النتيجة الموثّقة                 │
 # ├────────────────────────────────────┼─────────────────────────────────┤
-# │ مرسل لديه Username (265235427 +     │ زر «مراسلة» =                  │
-# │ @Jvvu1)                             │ tg://openmessage?user_id=265235427│
+# │ مرسل لديه Username (265235427 +     │ السلّم v18.4: [t.me/Jvvu1،      │
+# │ @Jvvu1)                             │ openmessage?user_id=265235427]  │
 # │                                     │ → PASS (test_user_with_username)│
-# │ مرسل بلا Username (6079171409)      │ نفس الصيغة بالمعرّف الحقيقي     │
+# │ مرسل بلا Username (6079171409)      │ openmessage بالمعرّف الحقيقي    │
 # │                                     │ → PASS (test_user_without_username)│
 # │ tg://user?id= في أي زر مراسلة       │ مستبعد كلياً → PASS              │
 # │ يوزرنيم وهمي/معرّف BR7 داخلي        │ مستبعد كلياً → PASS              │
 # │ رفض Telegram لزر «مراسلة»           │ يُسجَّل (sender_route_health +  │
-# │                                     │ اللوغ) + callback احتياطي → PASS│
+# │                                     │ اللوغ) + سلّم إعادة الإرسال     │
+# │                                     │ (المرشّح التالي ثم callback)    │
+# │                                     │ → PASS                          │
+# │ blocked_routes (رفض موثّق)          │ يحذف المسار المرفوض فقط —       │
+# │                                     │ المسار الآخر يبقى → PASS        │
 # │ زر «عرض الرسالة»                    │ كما هو دون أي تعديل → PASS      │
-# │ نص التنبيه وتصميمه                  │ بلا أي تغيير → PASS             │
+# │ نص التنبيه وتصميمه                  │ سطر الاسم + النص الأصلي حرفياً  │
+# │                                     │ (v18.4.0) → PASS                │
 # │ فتح المحادثة فعلياً على جهاز حقيقي   │ خارج نطاق بيئة الاختبار (بلا   │
 # │                                     │ شبكة/عملاء تيليجرام) — يُوثَّق  │
-# │                                     │ يدوياً؛ المُنصَّص هنا: صيغة الزر │
+# │                                     │ يدوياً؛ المُنصَّص هنا: سلّم الزر │
 # │                                     │ ورفض Telegram على السلك (Bot   │
-# │                                     │ API) ومعالجتها — مغطاة آلياً.   │
+# │                                     │ API) ومعالجته — مغطاة آلياً.   │
 # └────────────────────────────────────┴─────────────────────────────────┘

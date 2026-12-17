@@ -1,22 +1,23 @@
-"""Alert Bot — اختبارات القبول والوحدات (النمط الموحد — الصيغة المرجعية v14.9.3).
+"""Alert Bot — اختبارات القبول والوحدات (النمط الموحد — بطاقة التنبيه v18.4.0).
 
-المواصفة v14.9.3 — الصيغة المرجعية الموحدة (parse_mode=HTML):
-      سطر 1: 👤 {@username | الاسم}   — الاسم نفسه رابط (username ← tg://user)
-      سطر 2: المرسل : ID {id}        — بلا معرف → «المرسل : غير معروف»
-      سطر 3: نص الرساله :
-      {النص الأصلي كاملاً — لا truncate(400)}
-      رابط الرساله : {رابط حقيقي فقط — بلا رابط يُحذف السطر كلياً}
-  * أزرار Inline في صف واحد (التخطيط المرجعي v14.9.2/v14.9.3):
-      [ @username | الاسم | مراسلة ] [ جروب | عرض الرسالة ]
+المواصفة v18.4.0 — «بطاقة التنبيه (2026-12-17)» (parse_mode=HTML):
+      بطاقة الأعضاء = سطران وزران:
+      سطر 1: اسم المرسل («أحمد الزهراني (كذاب)» — القوسان فقط عند وجود
+             تصنيف مشرفين؛ بلا اسم → «مرسل غير محدد» الصادق)
+      سطر 2: النص الأصلي كما ورد حرفياً (مُهرَّب HTML فقط — لا truncate(400)،
+             الحاجز الوحيد حد تيليجرام 4096 مع «…»)
+      الزران بترتيب v18.4.0: [ مراسلة ] [ عرض الرسالة ]
     تُبنى حصراً عبر الدالة المركزية build_alert_buttons — الزر الذي
     تنعدم بياناته يُحذف (لا روابط وهمية أبداً).
+  * سلّم زر «مراسلة» (v18.4.0 — يلغي حصرية v17.9):
+      (a) https://t.me/{username} عند يوزرنيم صالح نشط،
+      (b) وإلا tg://openmessage?user_id={USER_ID} بالمعرّف الحقيقي،
+      (c) وإلا زر callback الاحتياطي «مراسلة» — لا يُختلق رابط أبداً.
   * الإرسال عبر Bot API sendMessage بـ aiohttp + link_preview_options
-    disabled؛ 429 → retry_after (≤3)؛ BUTTON_USER_INVALID /
-    BUTTON_USER_PRIVACY_RESTRICTED → إعادة بدون زر المرسل فقط؛ أي
-    فشل/غياب ALERT_BOT_TOKEN → fallback لحسابات المستخدمين بنفس القالب
-    بدون أزرار.
+    disabled؛ 429 → retry_after (≤3)؛ BUTTON_USER_* → التقدّم في سلّم
+    contact_candidates ثم زر callback الاحتياطي؛ أي فشل/غياب
+    ALERT_BOT_TOKEN → fallback لحسابات المستخدمين بنفس القالب.
   * contact_method = username | mention_button | text_only.
-  * v14.9.3: لا forward supplement ولا reply_fix — كل تنبيه رسالة واحدة.
 
 كل تفاعلات الشبكة مُزيفة — لا نداءات حقيقية إطلاقاً.
 """
@@ -48,6 +49,20 @@ CHAT_ID = -100111222333
 INNER = "111222333"
 MSG_ID = 4242
 TARGET = int(CFG.TARGET_GROUP_ID)
+
+# v18.4.0: نص الرسالة الأصلي المرجعي (حرفي كما ورد) + سطر اسم المرسل
+# الافتراضي على بطاقة الأعضاء (من الاسم الأول والأخير في _data()).
+BODY = "عندي    مشروع حلو وعمل ممتاز من يبي يدخل خاص"
+DEFAULT_NAME_LINE = "هناء العنزي"
+
+
+def _expected_card(name_line: str = DEFAULT_NAME_LINE, body: str = BODY) -> str:
+    """v18.4: نص بطاقة الأعضاء = سطر الاسم + سطر النص الأصلي (سطران).
+
+    السطران مُهرَّبان HTML كما يفعل build_alert_html، وتُعاد بدون محارف
+    تثبيت الاتجاه (بعد strip لوسوم RTL v17.8).
+    """
+    return f"{escape_alert_body(name_line)}\n{escape_alert_body(body)}"
 
 
 @pytest.fixture(autouse=True)
@@ -94,39 +109,39 @@ def _row_of(built):
 
 class TestBuildAlertHtml:
     def test_acceptance_1_username_sender(self):
-        """v17.9: مرسل بـ username — النص الأصلي حرفياً + زر «مراسلة» بالصيغة
-        الحصرية openmessage (اليوزرنيم ليس شرطاً ولا مصدراً للزر)."""
+        """v18.4.0: مرسل بـ username — بطاقة الأعضاء سطران + سلّم «مراسلة»
+        يبدأ بـ https://t.me/{username} (الدرجة الأولى من المواصفة)."""
         built = build_alert_html(
             _data(sender_username="Lara507", chat_username="sultanu1999"),
             msg_link="https://t.me/sultanu1999/531011",
             group_link="https://t.me/sultanu1999",
         )
         assert built["contact_method"] == "username"
-        # v17.4 (القالب الأدنى): النص = النص الأصلي حرفياً
-        assert _strip_rtl(built["text"]) == escape_alert_body("عندي    مشروع حلو وعمل ممتاز من يبي يدخل خاص")
+        # v18.4 (بطاقة الأعضاء): سطر الاسم ثم النص الأصلي حرفياً
+        assert _strip_rtl(built["text"]) == _expected_card()
         assert "👤" not in built["text"]
         assert "نص الرساله :" not in built["text"]
         assert "💬" not in built["text"]
         assert "<blockquote>" not in built["text"]
         assert "https://t.me/sultanu1999/531011" not in built["text"]  # الرابط في الزر حصراً
-        # v17.2: التخطيط المعتمد [ عرض الرسالة ] [ مراسلة ]
+        # v18.4.0: التخطيط المعتمد [ مراسلة ] [ عرض الرسالة ]
         assert built["buttons"] == [[
+            {"text": "مراسلة", "url": "https://t.me/Lara507"},
             {"text": "عرض الرسالة", "url": "https://t.me/sultanu1999/531011"},
-            {"text": "مراسلة", "url": f"tg://openmessage?user_id={SENDER_ID}"},
         ]]
     def test_acceptance_2_no_username_name_button(self):
-        """v17.9: مرسل بلا username — النص الأصلي حرفياً + زر «مراسلة»
-        بالصيغة الحصرية openmessage بالمعرّف الحقيقي."""
+        """v18.4.0: مرسل بلا username — بطاقة الأعضاء سطران + زر «مراسلة»
+        بالدرجة الثانية من السلّم openmessage بالمعرّف الحقيقي."""
         built = build_alert_html(_data(), msg_link=None, group_link=None)
         assert built["contact_method"] == "mention_button"
-        # v17.4: النص الأصلي حرفياً — بلا مرساة ولا لاحقة @
-        assert _strip_rtl(built["text"]) == escape_alert_body("عندي    مشروع حلو وعمل ممتاز من يبي يدخل خاص")
+        # v18.4: سطر الاسم ثم النص الأصلي حرفياً — بلا لاحقة @
+        assert _strip_rtl(built["text"]) == _expected_card()
         assert "— @" not in built["text"]
         # _data() لديه chat_id=-100111222333 وmessage_id=4242 → روابط خاصة صالحة
         assert built["buttons"] == [[
-            # v17.2 + v17.9: [ عرض الرسالة ] [ مراسلة بالصيغة الحصرية ]
-            {"text": "عرض الرسالة", "url": f"https://t.me/c/{INNER}/{MSG_ID}"},
+            # v18.4.0: [ مراسلة بالدرجة الثانية من السلّم ] [ عرض الرسالة ]
             {"text": "مراسلة", "url": f"tg://openmessage?user_id={SENDER_ID}"},
+            {"text": "عرض الرسالة", "url": f"https://t.me/c/{INNER}/{MSG_ID}"},
         ]]
     def test_acceptance_3_private_group_message_link(self):
         """قروب خاص (id يبدأ -100): زر «جروب» يقود t.me/c/{inner}/{id} —
@@ -141,17 +156,18 @@ class TestBuildAlertHtml:
         
     def test_acceptance_4_no_link_unavailable_no_group_button(self):
         """قروب بلا رابط: يختفي زرا «عرض» و«القروب» بصدق (لا روابط وهمية)
-        والنص الأصلي حرفياً (v17.4)."""
+        وبطاقة الأعضاء سطران (v18.4)."""
         built = build_alert_html(_data(chat_id=-987654321))  # مجموعة عادية
         row = _row_of(built)
-        # v17.9: زر «مراسلة» بتسمية ثابتة — الصيغة الحصرية بالمعرّف الحقيقي
+        # v18.4.0: زر «مراسلة» بتسمية ثابتة — openmessage بالمعرّف الحقيقي
+        # (بلا يوزرنيم → الدرجة الثانية من السلّم)
         assert {"text": "مراسلة",
                 "url": f"tg://openmessage?user_id={SENDER_ID}"} in row
         assert all(b["text"] != "عرض الرسالة" for b in row)
         assert built["msg_link"] is None
         assert "رابط الرساله :" not in built["text"]
         assert "\nنص الرساله :\n" not in built["text"]
-        assert _strip_rtl(built["text"]) == escape_alert_body("عندي    مشروع حلو وعمل ممتاز من يبي يدخل خاص")
+        assert _strip_rtl(built["text"]) == _expected_card()
         assert "<blockquote>" not in built["text"]
     def test_view_button_falls_back_to_group_root(self):
         """v17.1 (تحديث المالك): غياب msg_id → زر «جروب» يرجع لجذر القروب
@@ -173,10 +189,11 @@ class TestBuildAlertHtml:
         assert all(b["text"] != "جروب" for b in row)
 
     def test_full_text_no_400_truncate(self):
-        """v17.4: النص الأصلي كاملاً = التنبيه — لا truncate(400)."""
+        """v18.4: النص الأصلي كاملاً في سطر البطاقة الثاني — لا truncate(400).
+        سطر الاسم الأول يظل فوقه (بطاقة الأعضاء سطران)."""
         long_text = "ع" * 600
         built = build_alert_html(_data(text=long_text))
-        assert _strip_rtl(built["text"]) == long_text
+        assert _strip_rtl(built["text"]) == _expected_card(body=long_text)
         esc = build_alert_html(_data(text="<b>خط & إهمال</b>"))
         assert "&lt;b&gt;خط &amp; إهمال&lt;/b&gt;" in esc["text"]
         # وسوم المستخدم تظهر نصاً عادياً — لا تُفسد بنية التنبيه
@@ -190,46 +207,49 @@ class TestBuildAlertHtml:
         assert built["text"].endswith("…")
 
     def test_html_escaping_in_display_name(self):
-        """v17.4: الاسم لا يُعرض في النص إطلاقاً — الحماية من وسوم الاسم
-        أصبحت غير لازمة، والنص الأصلي حرفياً."""
+        """v18.4: سطر الاسم يُعرض مُهرَّباً HTML — وسوم الاسم تظهر نصاً
+        عادياً ولا تُفسد بنية التنبيه، والنص الأصلي حرفياً بعده."""
         built = build_alert_html(_data(sender_first_name="<سك>rip", sender_last_name=None))
-        assert _strip_rtl(built["text"]) == escape_alert_body("عندي    مشروع حلو وعمل ممتاز من يبي يدخل خاص")
-        assert "<سك>rip" not in built["text"]
+        assert _strip_rtl(built["text"]) == _expected_card(name_line="<سك>rip")
+        assert "<سك>rip" not in built["text"]  # مهرب — لا وسوم خام في السلك
         # v17.2: تسمية الزر «مراسلة» ثابتة — لا تعتمد على اسم المرسل الظاهر
         assert {"text": "مراسلة",
                 "url": f"tg://openmessage?user_id={SENDER_ID}"} in _row_of(built)
     def test_sender_usernames_fallback(self):
-        """v17.9: بلا username أساسي → usernames تُحفظ بيانات سجل فقط؛
-        زر «مراسلة» بالصيغة الحصرية بالمعرّف الحقيقي (لا اشتراط يوزرنيم)."""
+        """v18.4.0: بلا username أساسي → أول يوزرنيم صالح نشط من usernames
+        يبني الدرجة الأولى من السلّم https://t.me/{username}."""
         ru = SimpleNamespace(username="fallback_u", active=True)
         built = build_alert_html(_data(sender_usernames=[ru]))
         assert built["contact_method"] == "username"
         assert {"text": "مراسلة",
-                "url": f"tg://openmessage?user_id={SENDER_ID}"} in _row_of(built)
+                "url": "https://t.me/fallback_u"} in _row_of(built)
     def test_multiple_active_usernames(self):
-        """v17.9: يوزرنيمات متعددة لا تضيف مرشّح زر — الصيغة الحصرية فقط."""
+        """v18.4.0: يوزرنيمات متعددة → الأساسي أولاً في السلّم (الدرجة
+        الأولى t.me باليوزرنيم الأساسي — البقية لا تضاعف الأزرار)."""
         ru1 = SimpleNamespace(username="main_u", active=True)
         ru2 = SimpleNamespace(username="second_u", active=True)
         built = build_alert_html(_data(sender_username="main_u", sender_usernames=[ru1, ru2]))
         assert {"text": "مراسلة",
-                "url": f"tg://openmessage?user_id={SENDER_ID}"} in _row_of(built)
+                "url": "https://t.me/main_u"} in _row_of(built)
     def test_rule_tag_feature_preserved(self):
         """v17.4: سطر «🏷 قاعدة:» حُذف من النص الظاهر (أي تسمية ممنوعة) —
-        rule_tag يبقى في الخلفية (entity pack/اللوق)."""
+        rule_tag يبقى في الخلفية (entity pack/اللوق). بطاقة الأعضاء v18.4
+        سطران: الاسم ثم النص الأصلي."""
         built = build_alert_html(_data(), {"rule_tag": "قاعدة تجريبية"})
         assert "🏷" not in built["text"]
         assert "قاعدة تجريبية" not in built["text"]
-        assert _strip_rtl(built["text"]) == escape_alert_body("عندي    مشروع حلو وعمل ممتاز من يبي يدخل خاص")
+        assert _strip_rtl(built["text"]) == _expected_card()
 
     def test_no_rule_tag_by_default(self):
         built = build_alert_html(_data(), {"rule_tag": None})
         assert "🏷" not in built["text"]
 
     def test_never_raises_on_garbage(self):
-        """v17.4: بيانات ناقصة → النص = وصف الوسائط الصادق (بلا تنبيه فارغ
-        مرفوض من تيليجرام) وبلا تسميات."""
+        """v17.4: بيانات ناقصة → سطر الاسم «مرسل غير محدد» الصادق + وصف
+        الوسائط الصادق (بلا تنبيه فارغ مرفوض من تيليجرام) وبلا تسميات."""
         built = build_alert_html({"sender_id": "x", "chat_id": None, "message_id": None, "text": None})
-        assert _strip_rtl(built["text"]) == MEDIA_ONLY_PLACEHOLDER
+        assert _strip_rtl(built["text"]) == _expected_card(name_line="مرسل غير محدد",
+                                                           body=MEDIA_ONLY_PLACEHOLDER)
         assert "رابط الرساله :" not in built["text"]
         assert "👤" not in built["text"]
         # لا مرسل ولا روابط → كل الأزرار تُحذف بصدق (لا أزرار معطلة)
@@ -240,16 +260,16 @@ class TestBuildAlertHtml:
 
 class TestBuildAlertButtons:
     def test_full_row_order_v13(self):
-        """التخطيط المرجعي: [ عرض الرسالة ] [ مراسلة ] — v17.9: مراسلة
-        بالصيغة الحصرية بالمعرّف الحقيقي (اليوزرنيم ليس شرطاً)."""
+        """التخطيط المعتمد v18.4.0: [ مراسلة ] [ عرض الرسالة ] — سلّم
+        المراسلة يبدأ بـ t.me/{username} عند يوزرنيم صالح نشط."""
         from alert_bot import build_alert_buttons
         kb = build_alert_buttons(
             sender_id=777, sender_username="user_77",
             msg_link="https://t.me/g/9", group_link="https://t.me/g",
         )
         assert kb == [[
+            {"text": "مراسلة", "url": "https://t.me/user_77"},
             {"text": "عرض الرسالة", "url": "https://t.me/g/9"},
-            {"text": "مراسلة", "url": "tg://openmessage?user_id=777"},
         ]]
     def test_contact_only_without_username(self):
         """v11.1: بلا username وبدون رابط → زر مراسلة فقط (النسخ بالضغط على
@@ -315,7 +335,8 @@ class TestAlertBotSend:
     @pytest.mark.asyncio
     async def test_send_message_payload_shape(self):
         """حمولة sendMessage: chat_id/text/parse_mode=HTML/link_preview_options
-        disabled + صف زرين واحد — v17.9: مراسلة بالصيغة الحصرية."""
+        disabled + صف زرين واحد بترتيب v18.4.0 — سلّم المراسلة يبدأ
+        بـ t.me/{username}."""
         bot = _FakeAlertBot([(200, {"ok": True})])
         ok, method, reason = await bot.send(
             _data(sender_username="Lara507", chat_username="sultanu1999"),
@@ -330,9 +351,9 @@ class TestAlertBotSend:
         assert p["link_preview_options"] == {"is_disabled": True}
         kb = _buttons_of(p)
         assert kb == [
+            {"text": "مراسلة", "url": "https://t.me/Lara507"},
             {"text": "عرض الرسالة", "url": "https://t.me/sultanu1999/531011"},
-            {"text": "مراسلة", "url": f"tg://openmessage?user_id={SENDER_ID}"},
-        ]  # v17.2 + v17.9: [ عرض الرسالة ] [ مراسلة بالصيغة الحصرية ]
+        ]  # v18.4.0: [ مراسلة بالدرجة الأولى من السلّم ] [ عرض الرسالة ]
         assert bot.calls[0]["method"] == "sendMessage"
     async def test_429_retry_then_success(self, monkeypatch):
         sleeps: List[float] = []
@@ -362,19 +383,25 @@ class TestAlertBotSend:
         assert len(bot.calls) == 3
 
     @pytest.mark.asyncio
-    async def test_username_sender_rejection_falls_to_callback(self):
-        """v17.9: رفض BUTTON_USER_* → إعادة فورية بزر callback الاحتياطي
-        (الصيغة الحصرية لا مرشّح URL آخر) — التنبيه يُسلَّم ولا يضيع."""
+    async def test_username_sender_rejection_falls_through_ladder_to_callback(self):
+        """v18.4.0: رفض BUTTON_USER_* → التقدّم في سلّم contact_candidates
+        (t.me ثم openmessage) ثم عند نُفاد المرشّحات زر callback الاحتياطي
+        «مراسلة» — التنبيه يُسلَّم ولا يضيع ولا يُختلق رابط."""
         bot = _FakeAlertBot([
+            (400, {"ok": False, "description": "Bad Request: BUTTON_USER_INVALID"}),
             (400, {"ok": False, "description": "Bad Request: BUTTON_USER_INVALID"}),
             (200, {"ok": True}),
         ])
         ok, method, reason = await bot.send(_data(sender_username="user1", chat_id=-987654321))
-        assert ok is True and method == "text_only"
+        assert ok is True and method == "text_only"  # نُفدت مرشّحات URL — صادق
         kb1 = bot.calls[1]["payload"]["reply_markup"]["inline_keyboard"][0]
-        # v17.2: التسمية الصادقة «مراسلة» — لا تعتمد على اسم المرسل الظاهر
+        # الدرجة الثانية من السلّم: tg://openmessage بالمعرّف الحقيقي
         assert {"text": "مراسلة",
-                "callback_data": f"contactinfo_{SENDER_ID}"} in kb1
+                "url": f"tg://openmessage?user_id={SENDER_ID}"} in kb1
+        kb2 = bot.calls[2]["payload"]["reply_markup"]["inline_keyboard"][0]
+        # نُفدت المرشّحات → زر callback الاحتياطي «مراسلة» (بلا رابط مُختلَق)
+        assert {"text": "مراسلة",
+                "callback_data": f"contactinfo_{SENDER_ID}"} in kb2
     async def test_other_failure_returns_reason_for_fallback(self):
         bot = _FakeAlertBot([
             (403, {"ok": False, "description": "Bad Request: bot was blocked"}),
@@ -579,9 +606,11 @@ class TestMonitorIntegration:
         # v11.6: اللوحة تُحاول فعلاً في المسار الاحتياطي — الزران الهدفان
         assert call.get("buttons"), "لوحة الأزرار يجب أن تُحاول في المسار الاحتياطي"
         kb0 = (call.get("buttons") or [[]])[0]
-        assert [b.get("text") for b in kb0] == ["عرض الرسالة", "مراسلة"]  # v17.2
-        # القالب الموحد v17.4 (نفس نص مسار Bot API — النص الأصلي حرفياً)
-        assert _strip_rtl(call["text"]) == escape_alert_body(_data()["text"])
+        # v18.4.0: التخطيط المعتمد [ مراسلة ] [ عرض الرسالة ] — بلا يوزرنيم
+        # هنا → مراسلة openmessage، وروابط الرسالة تُشتق من ids البيانات
+        assert [b.get("text") for b in kb0] == ["مراسلة", "عرض الرسالة"]
+        # القالب الموحد v18.4 (بطاقة الأعضاء): سطر الاسم ثم النص الأصلي حرفياً
+        assert _strip_rtl(call["text"]) == _expected_card()
         assert "💬" not in call["text"]
         await db._flush()  # add_alert دفعي — الصف يظهر بعد flush
         row = await db._fetchone(

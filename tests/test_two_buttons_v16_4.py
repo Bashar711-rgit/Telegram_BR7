@@ -117,9 +117,11 @@ def _metric(name: str) -> int:
 
 class TestMTProtoFirstBothButtons:
     @pytest.mark.asyncio
-    async def test_username_sender_mtproto_first_exclusive(self):
-        """v17.9: مرسل بـ username → زر «مراسلة» بالصيغة الحصرية (tg://)
-        → MTProto-first يسلّم أولاً (T6) — لا يوزرنيم في الزر ولا رفض مهدور."""
+    async def test_username_sender_bot_api_tme_button(self):
+        """v18.4.0 (كان «mtproto_first_exclusive» في v17.9): مرسل بـ username
+        → زر «مراسلة» = https://t.me/{username} (أولوية السلّم) — بلا زر
+        tg:// في اللوحة فلا حاجة لمسار MTProto-first: Bot API يسلم مباشرة
+        (T1) بالزرين معاً."""
         bot = _FakeAlertBot()
         client = _FakeLiveClient(ok=True)
         bot.set_client(client)
@@ -127,8 +129,28 @@ class TestMTProtoFirstBothButtons:
             _data(sender_username="user1", chat_username="g1group"),
             msg_link="https://t.me/g1group/9", group_link="https://t.me/g1group",
         )
-        assert ok is True and method == "username"  # contact_method بيانات متجاوبة (v17.9: الزر openmessage) and reason == ""
-        assert bot.calls == []
+        assert ok is True and method == "username" and reason == ""
+        assert len(bot.calls) == 1  # Bot API مباشرة — لا مسار T6
+        assert client.sent == []
+        assert bot.last_tier == "T1"
+        kb = _buttons_of(bot.calls[0]["payload"])
+        assert kb == [{"text": "مراسلة", "url": "https://t.me/user1"},
+                      {"text": "عرض الرسالة", "url": "https://t.me/g1group/9"}]
+
+    @pytest.mark.asyncio
+    async def test_no_username_sender_mtproto_first_t6(self):
+        """ضمان v16.4.0 باقٍ بعد v18.4.0: مرسل بلا username → زر «مراسلة»
+        tg://openmessage → MTProto-first يسلم أولاً (T6) بالزرين معاً —
+        بلا رفض Bot API مهدور."""
+        bot = _FakeAlertBot()
+        client = _FakeLiveClient(ok=True)
+        bot.set_client(client)
+        ok, method, reason = await bot.send(
+            _data(chat_username="g1group"),
+            msg_link="https://t.me/g1group/9", group_link="https://t.me/g1group",
+        )
+        assert ok is True and method == "mention_button" and reason == ""
+        assert bot.calls == []  # لا إرسال Bot API مهدور
         assert len(client.sent) == 1
         assert bot.last_tier == "T6"
     async def test_channel_sender_no_tg_button_bot_api_path(self):

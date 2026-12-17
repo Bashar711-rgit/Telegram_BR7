@@ -124,6 +124,10 @@ _BASE: Dict[str, int] = {
     "supervisor_classified": 0,
     "supervisor_rated": 0,
     "supervisor_blocked": 0,
+    # ══ v18.4.0/18.4.1 بطاقة التنبيه (التوزيع المزدوج الكامل) ══
+    # فشل 403 لوجهة الإدارة: قناة المشرفين (v18.4.1) أو خاص مشرف
+    "admin_dm_403": 0,
+    "admin_channel_403": 0,
 }
 
 

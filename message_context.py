@@ -995,34 +995,29 @@ def contact_candidates(
     blocked_routes: Any = None,
     facts_usernames: Any = None,
 ) -> List[str]:
-    """قائمة مرشّحي زر «مراسلة» — الصيغة الحصرية من المالك (v17.9).
+    """قائمة مرشّحي زر «مراسلة» — سلّم المواصفة الجديدة (v18.4.0).
 
-    المواصفة الحصرية (طلب المالك):
-        tg://openmessage?user_id={USER_ID}
-    مثال: tg://openmessage?user_id=265235427
+    سلّم المواصفة (بطاقة التنبيه 2026-12-17 — يلغي حصرية v17.9):
+        1) https://t.me/{username}   — عند يوزرنيم صالح نشط
+        2) tg://openmessage?user_id={USER_ID} — معرّف تيليجرام الحقيقي
+        3) (في alert_bot) زر callback الاحتياطي — نافذة «لا تتوفر وسيلة
+           مراسلة لهذا المرسل» — لا يُختلق رابط أبداً.
 
-    * {USER_ID} = معرّف تيليجرام الحقيقي الموثّق للمرسل — تُستبدل تلقائياً
-      في الصيغة. لا معرّف BR7 الداخلي ولا قيمة افتراضية ولا يوزرنيم وهمي.
-    * لا يُشترط وجود Username — نفس الصيغة للمرسل الذي لديه يوزرنيم ولمن
-      لا يملك واحداً (اليوزرنيم بيانات عرض/سجل فقط، ليس شرطاً للزر).
-    * حصرياً هذه الصيغة: لا https://t.me/{username} ولا tg://user?id=
-      في زر «مراسلة» إطلاقاً (لا يُستخدم tg://user?id= بدلاً منها).
+    * {USER_ID} = معرّف تيليجرام الحقيقي الموثّق للمرسل. لا معرّف BR7
+      الداخلي ولا قيمة افتراضية ولا يوزرنيم وهمي.
     * محذوف/مخفي (هوية قناة/أدمن مجهول) أو sid <= 0 → قائمة فارغة — لا
       رابط وهمي والسبب يُسجَّل في اللوغ (زر callback الاحتياطي يتكفّل
       بخيار التواصل في alert_bot عند وجود معرّف مستخدم).
-    * blocked_routes تحتوي "openmessage" (رفض موثّق من الإنتاج عبر
-      sender_route_health) → قائمة فارغة — يتحول الزر callback احتياطياً
-      بدل إرسال زر عُرف برفضه.
+    * blocked_routes: المسار المرفوض من الإنتاج (sender_route_health)
+      يُحذف من السلّم فقط — المسار الآخر يبقى (بعد v18.4.0).
 
-    المعاملات usernames/route_order/facts_usernames أُبقيت في التوقيع
-    للتوافق الخلفي مع مستدعي v17.6 — لا تؤثر على الناتج (لا مسار آخر
-    مسموح؛ وجود يوزرنيم لا يغيّر الصيغة ولا يضيف مرشّحاً).
+    المعامل route_order أُبقي في التوقيع للتوافق الخلفي مع مستدعي v17.6
+    — لا يؤثر على الناتج.
 
     القائمة أيضاً سلّم إعادة الإرسال عند رفض الزر: BUTTON_USER_* ثم
     نُفدت المرشّحات → زر callback الاحتياطي «مراسلة» (التنبيه لا يتوقف).
     """
-    # المعاملات محفوظة للتوافق الخلفي فقط — لا مسار username/user_id هنا
-    del usernames, route_order, facts_usernames
+    del route_order
     st = str(sender_type or "").strip().lower()
     try:
         sid = int(sender_id or 0)
@@ -1042,32 +1037,59 @@ def contact_candidates(
         # بيانات ناقصة — لا رابط وهمي ولا معرف افتراضي + تسجيل السبب
         try:
             logger.info(
-                "[CONTACT] no openmessage link | reason=no_valid_sender_id "
+                "[CONTACT] no contact link | reason=no_valid_sender_id "
                 f"sender_id={sender_id!r} sender_type={st or 'unknown'}"
             )
         except Exception:
             pass
         return []
-    if "openmessage" in _blocked:
+
+    cands: List[str] = []
+
+    # ══ 1) يوزرنيم صالح نشط → https://t.me/{username} (أولوية المواصفة) ══
+    _un_ok = ""
+    try:
+        for _u in (usernames or []):
+            if isinstance(_u, dict):
+                _u = _u.get("username")
+            un = str(_u or "").strip().lstrip("@")
+            if un and is_active_username(un) \
+                    and not is_forbidden_identity_name(un):
+                _un_ok = un
+                break
+    except Exception:
+        _un_ok = ""
+    if _un_ok and "username" not in _blocked:
+        cands.append(f"https://t.me/{_un_ok}")
         try:
             logger.info(
-                "[CONTACT] no openmessage link | "
-                f"reason=openmessage_route_blocked sender_id={sid}"
+                "[CONTACT] username link created (v18.4.0 priority) | "
+                f"sender_id={sid} route=username"
             )
         except Exception:
             pass
-        return []
 
-    # الصيغة الحصرية — معرّف تيليجرام الحقيقي يُستبدل تلقائياً
-    url = f"tg://openmessage?user_id={sid}"
-    try:
-        logger.info(
-            "[CONTACT] openmessage link created (exclusive v17.9) | "
-            f"sender_id={sid} route=openmessage"
-        )
-    except Exception:
-        pass
-    return [url]
+    # ══ 2) tg://openmessage?user_id={USER_ID} — معرّف تيليجرام الحقيقي ══
+    if "openmessage" not in _blocked:
+        cands.append(f"tg://openmessage?user_id={sid}")
+        try:
+            logger.info(
+                "[CONTACT] openmessage link created (v18.4.0 ladder) | "
+                f"sender_id={sid} route=openmessage"
+            )
+        except Exception:
+            pass
+
+    if not cands:
+        try:
+            _why = ("openmessage_route_blocked" if "openmessage" in _blocked
+                    else "no_valid_route")
+            logger.info(
+                f"[CONTACT] no contact link | reason={_why} sender_id={sid}"
+            )
+        except Exception:
+            pass
+    return cands
 
 
 def parse_tme_message_link(link: Any) -> Optional[Dict[str, Any]]:

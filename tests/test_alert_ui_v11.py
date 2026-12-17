@@ -7,9 +7,12 @@
     (KeyboardButtonUrl / KeyboardButtonCopy / Callback).
   * سلّم الإرسال في alert_bot.AlertBot.send:
       Bot API ← عميل البوت الحي (بالأزرار) ← حسابات المستخدمين (نص فقط).
-  * سلم أخطاء الأزرار: BUTTON_USER_* (مع زر tg://user) → إعادة بدون زر
-    «مراسلة» فقط؛ أخطاء الأزرار العامة (BUTTON_URL_INVALID وغيرها) →
-    إعادة **بدون أزرار** — التنبيه لا يضيع أبداً بسبب زر.
+  * سلّم مرشّحي زر «مراسلة» (v18.4 — contact_candidates): t.me/{username}
+    أولاً (يوزرنيم نشط) ثم tg://openmessage?user_id={المعرّف الحقيقي} ثم
+    زر callback الاحتياطي. رفض BUTTON_USER_* → إعادة فورية بالمرشّح
+    التالي من السلّم؛ نُفدت المرشّحات → زر callback الاحتياطي فقط؛
+    أخطاء الأزرار العامة (REPLY_MARKUP_INVALID وغيرها) → العميل الحي
+    يسلّم بالأزرار ثم حسابات المستخدمين — التنبيه لا يضيع أبداً بسبب زر.
   * روابط المنتديات (topics): t.me/{u}/{topic}/{id} و t.me/c/{inner}/{topic}/{id}.
 
 كل التفاعلات الشبكية مزيّفة — لا اتصالات حقيقية إطلاقاً.
@@ -291,8 +294,12 @@ class _FakeLiveClient:
 class TestSendLadder:
     @pytest.mark.asyncio
     async def test_persistent_button_error_uses_live_client(self):
-        """tg:// button in the row -> the live client (MTProto-first) sends
-        the same text and buttons before any Bot API failure."""
+        """رفض لوحة الأزرار المستمر من Bot API (REPLY_MARKUP_INVALID) →
+        العميل الحي (MTProto) يسلّم التنبيه نفسه بنفس النص والأزرار.
+        v18.4: مرسل بـusername → زر «مراسلة» t.me (سلّم contact_candidates —
+        لا زر tg:// في الصف) فلا mtproto-first؛ الرفض العام يُسقط لوحة
+        Bot API (buttons_dropped) ويُسلّم عبر العميل الحي بطريقة text_only
+        (عقد T5: فشل Bot API = الاسم يُبلّغ نصاً حتى لو حمل MTProto الأزرار)."""
         bot = _FakeAlertBot([
             (400, {"ok": False, "description": "Bad Request: REPLY_MARKUP_INVALID"}),
             (400, {"ok": False, "description": "Bad Request: REPLY_MARKUP_INVALID"}),
@@ -300,10 +307,11 @@ class TestSendLadder:
         fake = _FakeLiveClient(ok=True)
         bot.set_client(fake)
         ok, method, reason = await bot.send(_data(sender_username="user1"))
-        assert ok is True and method == "username"
+        assert ok is True and method == "text_only" and reason == ""
         assert len(fake.sent) == 1
         row = fake.sent[0][1][0]
-        assert [b["text"] for b in row] == ["عرض الرسالة", "مراسلة"]
+        # v18.4: ترتيب الصف [ مراسلة ][ عرض الرسالة ] — الأزرار تُسلّم عبر MTProto
+        assert [b["text"] for b in row] == ["مراسلة", "عرض الرسالة"]
     async def test_bot_api_failure_client_fallback_success(self):
         """فشل Bot API (غير أزرار) → العميل الحي يسلّم بالأزرار."""
         bot = _FakeAlertBot([(500, {"ok": False, "description": "Bad Gateway"})])
@@ -329,8 +337,11 @@ class TestSendLadder:
 
     @pytest.mark.asyncio
     async def test_button_user_error_with_tme_button_never_text_retries(self):
-        """v17.9: BUTTON_USER_* rejection -> fallback callback button
-        (exclusive format has no other URL candidate) - alert delivered."""
+        """رفض زر «مراسلة» (BUTTON_USER_*) → إعادة فورية بالمرشّح التالي من
+        سلّم contact_candidates ولا إعادة نصية أبداً — التنبيه يُسلّم.
+        v18.4: المرشّح الأول t.me/{username} يُرفض → الثاني
+        tg://openmessage?user_id={المعرّف الحقيقي} يُسلّم (زر callback
+        الاحتياطي لا يُستخدم إلا بعد نُفاد مرشّحات URL كلها)."""
         bot = _FakeAlertBot([
             (400, {"ok": False, "description": "Bad Request: BUTTON_USER_INVALID"}),
             (200, {"ok": True}),
@@ -339,8 +350,9 @@ class TestSendLadder:
         assert ok is True and reason == ""
         assert len(bot.calls) == 2
         kb1 = (bot.calls[1]["payload"].get("reply_markup") or {}).get("inline_keyboard", [[]])[0]
+        # v18.4: المرشّح التالي من السلّم (tg://openmessage بالمعرّف الحقيقي)
         assert {"text": "مراسلة",
-                "callback_data": f"contactinfo_{SID}"} in kb1
+                "url": f"tg://openmessage?user_id={SID}"} in kb1
         assert all(b.get("url") != f"tg://user?id={SID}" for b in kb1)
 class TestNameEntityHeal:
     """السبب الجذري للشكوى «الاسم غير قابل للنقر»: الخادم يُسقط كيان

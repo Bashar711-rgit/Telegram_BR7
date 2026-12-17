@@ -416,8 +416,9 @@ class TestSenderAccessDB:
 
 @pytest.mark.asyncio
 async def test_acceptance_1_username_opens_tme_link(db):
-    """1) مستخدم بـusername → التنبيه يخرج HTML بالنص الأصلي الحرفي (v17.4)
-    وزر «مراسلة» من بوت التنبيهات يحمل رابط t.me — بلا mention ولا forward."""
+    """1) مستخدم بـusername → التنبيه يخرج HTML ببطاقة الأعضاء سطرين (v18.4:
+    سطر 1 اسم المرسل، سطر 2 النص الأصلي حرفياً) وزر «مراسلة» من بوت
+    التنبيهات يحمل رابط t.me — بلا mention ولا forward."""
     client = FakeClient("Account 1")
     m = _monitor(db, "Account 1", client)
     _wire(db, m, (m, client))
@@ -426,7 +427,8 @@ async def test_acceptance_1_username_opens_tme_link(db):
     sends = [c for c in client.calls if c["kind"] == "message"]
     assert len(sends) == 1
     assert sends[0].get("parse_mode") == "html"
-    assert _strip_rtl(sends[0]["text"]) == "محتاج حل واجب رياضيات"  # v17.4: النص الأصلي حرفياً
+    # v18.4 (بطاقة التنبيه): سطر الاسم ثم النص الأصلي حرفياً
+    assert _strip_rtl(sends[0]["text"]) == "أحمد\nمحتاج حل واجب رياضيات"
     assert not _mention_call(client)  # لا mention — بلا مرساة في القالب الأدنى
     assert client.forward_calls == []
 
@@ -434,8 +436,9 @@ async def test_acceptance_1_username_opens_tme_link(db):
 @pytest.mark.asyncio
 async def test_acceptance_2_no_username_mention_opens_profile(db):
     """2) مستخدم بلا username → v17.4: القالب بلا مرساة اسم → طبقة mention
-    تُتخطى بأمان والإرسال HTML مباشر بالنص الأصلي (الوصول للمرسل عبر زر
-    «مراسلة» من بوت التنبيهات) — بلا forward."""
+    تُتخطى بأمان والإرسال HTML مباشر (الوصول للمرسل عبر زر «مراسلة» من
+    بوت التنبيهات) — بلا forward. v18.4: البطاقة سطران — سطر اسم المرسل
+    ثم النص الأصلي حرفياً."""
     client = FakeClient("Account 1")
     m = _monitor(db, "Account 1", client)
     _wire(db, m, (m, client))
@@ -444,7 +447,7 @@ async def test_acceptance_2_no_username_mention_opens_profile(db):
     assert not _mention_call(client)  # بلا مرساة → لا mention
     sends = [c for c in client.calls if c["kind"] == "message"]
     assert sends and sends[0].get("parse_mode") == "html"
-    assert _strip_rtl(sends[0]["text"]) == "محتاج حل واجب رياضيات"
+    assert _strip_rtl(sends[0]["text"]) == "أحمد\nمحتاج حل واجب رياضيات"
     assert client.forward_calls == []
 
 
@@ -467,13 +470,15 @@ async def test_acceptance_3_account2_only_sends_the_mention(db):
     assert not _mention_call(client1)
     assert not _mention_call(client2)
     sends = [c for c in client1.calls if c["kind"] == "message"]
-    assert sends and _strip_rtl(sends[0]["text"]) == "محتاج حل واجب رياضيات"
+    # v18.4: بطاقة الأعضاء سطران — سطر اسم المرسل ثم النص الأصلي
+    assert sends and _strip_rtl(sends[0]["text"]) == "أحمد\nمحتاج حل واجب رياضيات"
 
 
 @pytest.mark.asyncio
 async def test_acceptance_4_owner_outside_target_moves_to_next_account(db):
     """4) حساب المالك خارج الهدف (فشل إرسال كامل) → ينتقل تلقائياً
-    لحساب آخر ويصل التنبيه (v17.4: النص الأصلي الحرفي)."""
+    لحساب آخر ويصل التنبيه (v17.4: النص الأصلي حرفياً — v18.4: بعد سطر
+    اسم المرسل في بطاقة الأعضاء سطرين)."""
     dead = FakeClient("Account 1", fail_all_sends=True)   # خارج الهدف
     alive = FakeClient("Account 2")
     m1 = _monitor(db, "Account 1", dead)
@@ -486,7 +491,7 @@ async def test_acceptance_4_owner_outside_target_moves_to_next_account(db):
     assert dead.calls == []  # الحساب الخارج فشل ولم يُرسل
     sends = [c for c in alive.calls if c["kind"] == "message"]
     assert sends, "التنبيه وصل من الحساب البديل"
-    assert _strip_rtl(sends[0]["text"]) == "محتاج حل واجب رياضيات"
+    assert _strip_rtl(sends[0]["text"]) == "أحمد\nمحتاج حل واجب رياضيات"
 
 
 @pytest.mark.asyncio
@@ -509,7 +514,8 @@ async def test_acceptance_5_channel_sender_uses_link_only_no_forward(db):
 async def test_acceptance_6_restart_queue_survives_via_sender_access(db):
     """6) إعادة تشغيل البوت ورسائل عالقة بالطابور → الإرسال لا يفشل:
     الذاكرة تضيع عند الإقلاع لكن sender_access في DB يبقى (upsert لكل
-    رسالة) — v17.4: الإرسال HTML مباشر بالنص الأصلي الحرفي."""
+    رسالة) — v17.4: الإرسال HTML مباشر؛ v18.4: بطاقة الأعضاء سطران
+    (سطر اسم المرسل ثم النص الأصلي حرفياً)."""
     client = FakeClient("Account 1")
     m = _monitor(db, "Account 1", client)
     _wire(db, m, (m, client))
@@ -519,7 +525,7 @@ async def test_acceptance_6_restart_queue_survives_via_sender_access(db):
     data = _alert_data(sender_access_hash=None)  # حدث مُسترجَع من الطابور
     await m._send_alert(data, "واجب", data["text"], "acc6-hash", {"rule_tag": None})
     sends = [c for c in client.calls if c["kind"] == "message"]
-    assert sends and _strip_rtl(sends[0]["text"]) == "محتاج حل واجب رياضيات"
+    assert sends and _strip_rtl(sends[0]["text"]) == "أحمد\nمحتاج حل واجب رياضيات"
     # سجل sender_access لا يزال محفوظاً بعد «إعادة التشغيل»
     row = await db._fetchone(
         "SELECT access_hash FROM sender_access WHERE sender_id = ? AND account_name = 'Account 1'",

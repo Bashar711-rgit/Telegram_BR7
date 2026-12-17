@@ -1,22 +1,29 @@
 """الميزة الإلزامية v17.2 — رابط تواصل ديناميكي مع مرسل كل تنبيه.
 
-المواصفة (طلب المالك):
+المواصفة (طلب المالك) — محدثة لمواصفة «بطاقة التنبيه (2026-12-17)» v18.4.0:
   1. الدالة المركزية الموحدة build_sender_contact_url(sender_id, username=None):
        username صالح → https://t.me/USERNAME (بلا @، الشكل يُتحقق)
        بلا username  → tg://user?id=USER_ID
        بيانات ناقصة  → لا رابط وهمي، لا معرف افتراضي، السبب يُسجَّل.
      موحدة لكل مسارات إرسال التنبيهات — لا تكرار منطق الروابط.
-  2. الأزرار: [ عرض الرسالة ] [ مراسلة ] — زر «مراسلة» لا يعتمد على اسم
-     المرسل الظاهر (حرف واحد/مختصر/غير متوفر).
-  3. حفظ وعرض: الاسم المعروض، Username إن وجد، User ID، رابط التواصل،
+  2. سلّم زر «مراسلة» (v18.4.0 — يلغي حصرية v17.9) عبر contact_candidates:
+       (a) https://t.me/{username} عند يوزرنيم صالح نشط،
+       (b) وإلا tg://openmessage?user_id={USER_ID} بالمعرّف الحقيقي،
+       (c) وإلا زر callback الاحتياطي «مراسلة» (نافذة «لا تتوفر وسيلة
+           مراسلة لهذا المرسل») — لا يُختلق رابط أبداً.
+  3. ترتيب الأزرار المعتمد v18.4.0: [ مراسلة ] [ عرض الرسالة ] —
+     زر «مراسلة» لا يعتمد على اسم المرسل الظاهر (حرف واحد/مختصر/غير متوفر).
+  4. بطاقة الأعضاء v18.4.0 = سطران وزران: سطر الاسم («أحمد الزهراني
+     (كذاب)» — القوسان فقط عند تصنيف مشرفين) + النص الأصلي حرفياً.
+     بلا إيموجي ولا وقت ولا حالة ولا رقم طلب ولا حقول إدارية ولا سطر ID.
+  5. حفظ وعرض: الاسم المعروض، Username إن وجد، User ID، رابط التواصل،
      رابط الرسالة الأصلية، معرف المجموعة/القناة — بلا قيم وهمية @None/@Unknown.
-  4. اسم المرسل قابل للنقر عند توفر رابط صالح مع عرض ID.
-  5. S_boot وB_Bot ممنوعان من نص التنبيه/الترويسة/بيانات المرسل المعروضة
+  6. S_boot وB_Bot ممنوعان من نص التنبيه/الترويسة/بيانات المرسل المعروضة
      (أسماء جهات إرسال/استقبال — ليست بيانات الرسالة الأصلية).
-  6. توافق تيليجرام: روابط رسمية فقط — tg://openmessage ليست صيغة مضمونة
-     (احتياط أخير في السلّم لا نتيجة الدالة المركزية أبداً)؛ لا خلط معرف
-     المجموعة بمعرف المستخدم؛ الخصوصية حد خارجي (سلّم BUTTON_USER_*).
-  7. الاختبارات الإلزامية: مصفوفة الحالات 1-10 هنا (آلياً بالكامل)؛
+  7. توافق تيليجرام: روابط رسمية فقط (https://t.me وtg://openmessage في
+     سلّم «مراسلة» v18.4.0)؛ لا خلط معرف المجموعة بمعرف المستخدم؛
+     الخصوصية حد خارجي (سلّم BUTTON_USER_*).
+  8. الاختبارات الإلزامية: مصفوفة الحالات 1-10 هنا (آلياً بالكامل)؛
      الحالتان 11 (Android) و12 (Desktop) تتطلبان عميل تيليجرام حقيقياً —
      تُوثَّق يدوياً (لا يمكن أتمتتها في بيئة الاختبار دون شبكة/أجهزة).
 
@@ -50,6 +57,10 @@ from message_context import (
     is_forbidden_identity_name,
 )
 
+# v18.4.0 (بطاقة التنبيه): سطر اسم بطاقة الأعضاء — من الوحدة المنطقية
+# الخالصة supervisor_card (نفس المصدر الذي يستخدمه build_alert_html).
+from supervisor_card import member_name_line as _member_name_line
+
 # أمثلة المواصفة الحرفية
 SPEC_USERNAME = "NADA_SALEH_AL_ATEEQ2"
 SPEC_USERNAME_ID = 5852068780
@@ -59,6 +70,15 @@ SPEC_MSG_ID = 160721
 SPEC_CHAT_ID = -1001234567890
 # v17.4: نص الرسالة الأصلي المرجعي — التنبيه = نصه الحرفي (مُهرَّب)
 SPEC_TEXT = "عندي عرض مشروع ناجح ومضمون"
+
+
+def _expected_card_text(display: str, body: str = SPEC_TEXT) -> str:
+    """v18.4: نص بطاقة الأعضاء = سطر الاسم + سطر النص الأصلي (سطران).
+
+    تُعاد بدون محارف تثبيت الاتجاه (strip لوسوم RTL v17.8) — المحتوى
+    الظاهر فقط. بلا تصنيف مشرفين في هذه المصفوفة → القوسان لا يظهران.
+    """
+    return f"{_member_name_line(display, '', 'full')}\n{escape_alert_body(body)}"
 
 
 def _row_of(built: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -162,10 +182,15 @@ class TestBuildSenderContactUrl:
 # ════════════════════════════════════════════════════════════════════════
 
 class TestSingleSourceLadder:
-    def test_ladder_openmessage_exclusive(self):
-        """v17.9: الصيغة الحصرية — بمعرّف حقيقي ومهما وجد يوزرنيم."""
+    def test_ladder_username_first_then_openmessage(self):
+        """v18.4.0: سلّم المراسلة — t.me/{username} أولاً عند يوزرنيم صالح
+        نشط، ثم tg://openmessage?user_id بالمعرّف الحقيقي (يلغي حصرية
+        v17.9 — المساران معاً في القائمة بترتيب المواصفة)."""
         cands = contact_candidates(SPEC_USERNAME_ID, [SPEC_USERNAME], False)
-        assert cands == [f"tg://openmessage?user_id={SPEC_USERNAME_ID}"]
+        assert cands == [
+            f"https://t.me/{SPEC_USERNAME}",
+            f"tg://openmessage?user_id={SPEC_USERNAME_ID}",
+        ]
     def test_ladder_id_only(self):
         cands = contact_candidates(SPEC_ID_ONLY, [], False)
         assert cands == [f"tg://openmessage?user_id={SPEC_ID_ONLY}"]
@@ -183,8 +208,9 @@ class TestSingleSourceLadder:
         assert contact_candidates(0, ["bad user!"], False) == []
 
     def test_ladder_username_only_without_id(self):
-        """v17.9: بلا معرّف تيليجرام حقيقي → لا رابط إطلاقاً (لا يوزرنيم
-        وهمي ولا بديل — الصيغة الحصرية تحتاج المعرّف الحقيقي)."""
+        """v18.4.0: بلا معرّف تيليجرام حقيقي → لا رابط إطلاقاً حتى مع
+        يوزرنيم صالح — no_valid_sender_id يسبق السلّم (لا يوزرنيم وهمي
+        ولا بديل؛ زر callback الاحتياطي يتكفل بالتواصل عند الضغط)."""
         assert contact_candidates(0, [SPEC_USERNAME], False) == []
     def test_contact_target_uses_central_function(self):
         """resolve_contact_target: selected_url يعكس الزر الفعلي (v17.9:
@@ -199,10 +225,11 @@ class TestSingleSourceLadder:
         assert t2.selected_url == f"tg://openmessage?user_id={SPEC_USERNAME_ID}"
 class TestMandatoryButtons:
     def test_labels_and_order(self):
-        """الترتيب المعتمد: [ عرض الرسالة ] [ مراسلة ]."""
+        """الترتيب المعتمد v18.4.0 (مواصفة بطاقة التنبيه):
+        [ مراسلة ] [ عرض الرسالة ] — المراسلة أولاً على بطاقة الأعضاء."""
         built = build_alert_html(_data())
         row = _row_of(built)
-        assert [b["text"] for b in row] == [BTN_VIEW, BTN_CONTACT]
+        assert [b["text"] for b in row] == [BTN_CONTACT, BTN_VIEW]
         assert BTN_VIEW == "عرض الرسالة"
         assert BTN_CONTACT == "مراسلة"
 
@@ -214,10 +241,10 @@ class TestMandatoryButtons:
             assert btn.get("text") == BTN_CONTACT
 
     def test_case1_contact_url_with_username(self):
-        """v17.9: مثال الصيغة الحصرية — tg://openmessage?user_id=5852068780
-        (اليوزرنيم ليس شرطاً للزر)."""
+        """v18.4.0: أول السلّم — https://t.me/{username} عند يوزرنيم صالح
+        نشط (الدرجة الثانية tg://openmessage تُغطى في test_ladder_*)."""
         built = build_alert_html(_data())
-        assert _contact_btn(built)["url"] == f"tg://openmessage?user_id={SPEC_USERNAME_ID}"
+        assert _contact_btn(built)["url"] == f"https://t.me/{SPEC_USERNAME}"
     def test_case2_contact_url_with_id_only(self):
         """v17.9: مثال الصيغة — tg://openmessage?user_id=2046424818."""
         built = build_alert_html(_data(sender_id=SPEC_ID_ONLY,
@@ -260,8 +287,8 @@ class TestMandatoryButtons:
 
     def test_official_schemes_only(self):
         """توافق تيليجرام: روابط InlineKeyboardButton الرسمية فقط
-        (v17.9: tg://openmessage?user_id= صيغة «مراسلة» الحصرية +
-        https://t.me لروابط العرض/الرسالة)."""
+        (v18.4.0: سلّم «مراسلة» = https://t.me ثم tg://openmessage?user_id
+        + https://t.me لروابط العرض/الرسالة)."""
         for built in (
             build_alert_html(_data()),
             build_alert_html(_data(sender_id=SPEC_ID_ONLY, sender_username=None)),
@@ -275,45 +302,49 @@ class TestMandatoryButtons:
                         f"non-official scheme: {u}"
 class TestMandatorySenderMatrix:
     def test_case1_sender_with_username_and_id(self):
-        """v17.4: الهوية كلها في الخلفية (button_kwargs + الزر) — النص أصلي حرفي.
-        v17.9: زر «مراسلة» بالصيغة الحصرية مهما وجد يوزرنيم."""
+        """v18.4.0: بطاقة الأعضاء = سطر الاسم + النص الأصلي (سطران) —
+        الهوية كلها في الخلفية (button_kwargs + الأزرار). السلّم:
+        t.me/{username} أولاً عند يوزرنيم صالح نشط."""
         built = build_alert_html(_data())
-        assert _strip_rtl(built["text"]) == escape_alert_body(SPEC_TEXT)
-        assert f"https://t.me/{SPEC_USERNAME}" not in built["text"]
+        assert _strip_rtl(built["text"]) == _expected_card_text("ام تهاني")
         assert f"ID {SPEC_USERNAME_ID}" not in built["text"]
         assert built["button_kwargs"]["sender_id"] == SPEC_USERNAME_ID
-        assert _contact_btn(built)["url"] == f"tg://openmessage?user_id={SPEC_USERNAME_ID}"
+        assert _contact_btn(built)["url"] == f"https://t.me/{SPEC_USERNAME}"
     def test_case2_sender_without_username_with_id(self):
+        """v18.4.0: بلا يوزرنيم → الدرجة الثانية من السلّم
+        tg://openmessage?user_id بالمعرّف الحقيقي."""
         built = build_alert_html(_data(sender_id=SPEC_ID_ONLY,
                                        sender_username=None))
-        assert _strip_rtl(built["text"]) == escape_alert_body(SPEC_TEXT)
+        assert _strip_rtl(built["text"]) == _expected_card_text("ام تهاني")
         assert _contact_btn(built)["url"] == f"tg://openmessage?user_id={SPEC_ID_ONLY}"
     def test_case3_single_char_name(self):
-        """اسم حرف واحد — بلا قيم وهمية (v17.4: الاسم لا يُعرض أصلاً)."""
+        """اسم حرف واحد — بلا قيم وهمية؛ سطر الاسم يظهر كما هو (v18.4)."""
         built = build_alert_html(_data(sender_display="F", sender_username=None))
-        assert _strip_rtl(built["text"]) == escape_alert_body(SPEC_TEXT)
+        assert _strip_rtl(built["text"]) == _expected_card_text("F")
         assert "ID " not in _visible(built["text"])
         assert "@None" not in built["text"] and "@Unknown" not in built["text"]
         assert _contact_btn(built)["url"] == f"tg://openmessage?user_id={SPEC_USERNAME_ID}"
     def test_case4_arabic_name(self):
         built = build_alert_html(_data(sender_display="ام تهاني",
                                        sender_username=None))
-        assert _strip_rtl(built["text"]) == escape_alert_body(SPEC_TEXT)
+        assert _strip_rtl(built["text"]) == _expected_card_text("ام تهاني")
         assert _contact_btn(built)["url"] == f"tg://openmessage?user_id={SPEC_USERNAME_ID}"
     def test_case5_english_name(self):
         built = build_alert_html(_data(sender_display="Um Tahani",
                                        sender_username=None))
-        assert _strip_rtl(built["text"]) == escape_alert_body(SPEC_TEXT)
+        assert _strip_rtl(built["text"]) == _expected_card_text("Um Tahani")
         assert _contact_btn(built)["url"] == f"tg://openmessage?user_id={SPEC_USERNAME_ID}"
     def test_case6_username_letters_digits_underscore(self):
-        """v17.9: اليوزرنيم بيانات عرض/سجل — لا يغيّر الصيغة الحصرية."""
+        """v18.4.0: يوزرنيم صالح نشط → رابط t.me/{username} أول السلّم
+        (اليوزرنيم أصبح شرط الدرجة الأولى في المواصفة الجديدة)."""
         for u in ("NADA_SALEH_AL_ATEEQ2", "qiiwuii", "user_99X"):
             built = build_alert_html(_data(sender_username=u))
-            assert _contact_btn(built)["url"] == f"tg://openmessage?user_id={SPEC_USERNAME_ID}"
+            assert _contact_btn(built)["url"] == f"https://t.me/{u}"
     def test_case7_missing_or_invalid_username(self):
-        """يوزرنيم مفقود/غير صالح → نفس الصيغة الحصرية — بلا @None/@Unknown."""
+        """يوزرنيم مفقود/غير صالح → لا درجة t.me — tg://openmessage بالمعرّف
+        الحقيقي (بلا @None/@Unknown ولا يوزرنيم مُختلَق)."""
         built = build_alert_html(_data(sender_username=None))
-        assert _strip_rtl(built["text"]) == escape_alert_body(SPEC_TEXT)
+        assert _strip_rtl(built["text"]) == _expected_card_text("ام تهاني")
         assert "@None" not in built["text"]
         built2 = build_alert_html(_data(sender_username="bad user!"))
         assert "@bad user!" not in built2["text"]
@@ -325,31 +356,33 @@ class TestMandatorySenderMatrix:
         assert _contact_btn(built) == {}
 
     def test_case9_two_senders_two_links(self):
-        """تنبيهان من شخصين مختلفين → معرّفان حقيقيان مختلفان في الصيغة."""
+        """تنبيهان من شخصين مختلفين → رابطان مختلفان من السلّم حسب هوية
+        كل مرسل (t.me باليوزرنيم أو openmessage بالمعرّف الحقيقي)."""
         b1 = build_alert_html(_data())
         b2 = build_alert_html(_data(sender_id=999887766,
                                     sender_username=None))
-        assert _contact_btn(b1)["url"] == f"tg://openmessage?user_id={SPEC_USERNAME_ID}"
+        assert _contact_btn(b1)["url"] == f"https://t.me/{SPEC_USERNAME}"
         assert _contact_btn(b2)["url"] == "tg://openmessage?user_id=999887766"
         assert _contact_btn(b1)["url"] != _contact_btn(b2)["url"]
     def test_case10_same_sender_twice_same_binding(self):
         """تنبيهان من الشخص نفسه → نفس بيانات المرسل الصحيحة في كل تنبيه
-        (الربط عبر الخلفية/الأزرار — لا عبر عرض المعرف)."""
+        (نفس أول درجة من السلّم — الربط عبر الخلفية/الأزرار)."""
         b1 = build_alert_html(_data(message_id=1))
         b2 = build_alert_html(_data(message_id=2))
         assert _contact_btn(b1)["url"] == _contact_btn(b2)["url"]
-        assert _contact_btn(b1)["url"] == f"tg://openmessage?user_id={SPEC_USERNAME_ID}"
+        assert _contact_btn(b1)["url"] == f"https://t.me/{SPEC_USERNAME}"
         assert b1["button_kwargs"]["sender_id"] == SPEC_USERNAME_ID
         assert b2["button_kwargs"]["sender_id"] == SPEC_USERNAME_ID
 class TestSenderIdentityPreserved:
     def test_card_shows_name_username_id_link_chat(self):
         """حفظ داخلي كامل: الاسم + Username + المعرفات + رابط الرسالة —
-        v17.4: كلها في الخلفية (button_kwargs/الأزرار/قاعدة البيانات) ولا
-        شيء منها يُعرض في نص التنبيه."""
+        v18.4.0: بطاقة الأعضاء تعرض سطر الاسم حصراً (بلا يوزرنيم ولا ID
+        ولا معرف المحادثة) + النص الأصلي حرفياً؛ باقي الهوية في الخلفية
+        (button_kwargs/الأزرار/قاعدة البيانات)."""
         built = build_alert_html(_data())
         t = built["text"]
-        assert _strip_rtl(t) == escape_alert_body(SPEC_TEXT)   # النص الأصلي حرفياً
-        assert "ام تهاني" not in t                 # بلا اسم ظاهر
+        # v18.4: سطر الاسم ثم النص الأصلي حرفياً (سطران حصراً)
+        assert _strip_rtl(t) == _expected_card_text("ام تهاني")
         assert "@NADA_SALEH_AL_ATEEQ2" not in t    # بلا يوزرنيم ظاهر
         assert f"ID {SPEC_USERNAME_ID}" not in t   # بلا عرض ID
         assert "المحادثة : " not in t              # بلا عرض معرف المحادثة
@@ -358,10 +391,11 @@ class TestSenderIdentityPreserved:
         assert built["msg_link"] == f"https://t.me/{SPEC_CHAT}/{SPEC_MSG_ID}"
 
     def test_card_without_username_shows_name_and_id_naturally(self):
-        """بلا username → بلا @None/@Unknown في النص ولا في القيم المشتقة."""
+        """بلا username → سطر الاسم الظاهر بلا @None/@Unknown في النص ولا
+        في القيم المشتقة."""
         built = build_alert_html(_data(sender_username=None))
         t = built["text"]
-        assert _strip_rtl(t) == escape_alert_body(SPEC_TEXT)
+        assert _strip_rtl(t) == _expected_card_text("ام تهاني")
         assert "@None" not in t and "@Unknown" not in t
         assert "UNAVAILABLE" not in t and "NOT_APPLICABLE" not in t
         assert built["button_kwargs"]["sender_id"] == SPEC_USERNAME_ID
@@ -370,12 +404,13 @@ class TestSenderIdentityPreserved:
         built = build_alert_html(_data(chat_id=None))
         assert "المحادثة :" not in built["text"]
 
-    def test_name_clickable_with_valid_link(self):
-        """v17.4: بلا مرساة اسم في النص — الوصول للمرسل عبر زر «مراسلة»
-        بالصيغة الحصرية لكل تنبيه (tg://openmessage?user_id بالمعرّف الحقيقي)."""
+    def test_name_not_anchored_contact_via_button_ladder(self):
+        """v18.4: بلا مرساة اسم في النص (سطر الاسم نص عادي) — الوصول للمرسل
+        عبر زر «مراسلة» بسلّم المواصفة: t.me باليوزرنيم ثم openmessage
+        بالمعرّف الحقيقي."""
         built = build_alert_html(_data())
         assert "<a " not in built["text"]
-        assert _contact_btn(built)["url"] == f"tg://openmessage?user_id={SPEC_USERNAME_ID}"
+        assert _contact_btn(built)["url"] == f"https://t.me/{SPEC_USERNAME}"
         built2 = build_alert_html(_data(sender_id=SPEC_ID_ONLY,
                                         sender_username=None))
         assert "<a " not in built2["text"]
@@ -413,11 +448,12 @@ class TestForbiddenIdentityNames:
         assert not is_forbidden_identity_name(None)
 
     def test_s_boot_never_displayed_as_sender(self):
-        """اسم قناة الاستقبال لا يظهر في نص التنبيه إطلاقاً (v17.4)."""
+        """اسم قناة الاستقبال لا يظهر في نص التنبيه إطلاقاً (v17.4) —
+        v18.4: سطر الاسم يصبح «مرسل غير محدد» الصادق بدل الاسم المحذوف."""
         built = build_alert_html(_data(sender_display="S_boot",
                                        sender_username=None))
         assert "S_boot" not in built["text"]
-        assert _strip_rtl(built["text"]) == escape_alert_body(SPEC_TEXT)
+        assert _strip_rtl(built["text"]) == _expected_card_text("مرسل غير محدد")
     def test_b_bot_never_displayed_as_sender(self):
         built = build_alert_html(_data(sender_display="B_Bot",
                                        sender_username=None))

@@ -252,30 +252,30 @@ class TestCardBothAnchorsLinked:
         )
 
     def test_username_header_is_linked(self):
-        """v17.4 (القالب الأدنى): بلا ترويسة اسم في النص إطلاقاً — الهوية
-        في الخلفية (contact_method/زر «مراسلة») والنص أصلي حرفي.
-        v17.9: زر «مراسلة» بالصيغة الحصرية بالمعرّف الحقيقي."""
+        """v18.4.0 (بطاقة الأعضاء سطران): سطر الاسم («N+») ثم النص الأصلي
+        حرفياً — بلا مرساة <a> في النص، والهوية على زر «مراسلة» عبر سلّم
+        v18.4: يوزرنيم نشط صالح يتصدر (https://t.me/{username})."""
         built = self._build()
-        assert _strip_rtl(built["text"]) == "ابي اذاكار اللي يجبي مقالي وشو it232"
+        assert _strip_rtl(built["text"]) == "N+\nابي اذاكار اللي يجبي مقالي وشو it232"
         assert "<a " not in built["text"]
         assert built["contact_method"] == "username"
         contact = next(b for b in built["buttons"][0] if _strip_rtl(b["text"]) == "مراسلة")
-        assert contact["url"] == "tg://openmessage?user_id=555000111"
-    def test_plain_text_layout_v14_9_3(self):
-        # البنية الحرفية v17.4: النص الأصلي حرفياً — بلا أي سطور أخرى
+        assert contact["url"] == "https://t.me/l8i18l"
+    def test_plain_text_layout_v18_4(self):
+        # البنية الحرفية v18.4.0: سطر الاسم ثم النص الأصلي — بلا أي سطور إدارية
         built = self._build()
         import re
         plain = re.sub(r"<[^>]+>", "", built["text"])
-        assert _strip_rtl(plain) == "ابي اذاكار اللي يجبي مقالي وشو it232"
+        assert _strip_rtl(plain) == "N+\nابي اذاكار اللي يجبي مقالي وشو it232"
         assert "👤" not in plain
         assert "نص الرساله :" not in plain
         assert "رابط الرساله :" not in plain
 
     def test_no_username_keeps_plain_suffix(self):
-        """v17.9: بلا username → النص الأصلي حرفياً + زر «مراسلة» بالصيغة
-        الحصرية بالمعرّف الحقيقي."""
+        """v18.4.0: بلا username → سطر الاسم ثم النص الأصلي حرفياً + زر
+        «مراسلة» openmessage بالمعرّف الحقيقي (ثاني مرشّح في السلّم)."""
         built = self._build(sender_username=None)
-        assert _strip_rtl(built["text"]) == "ابي اذاكار اللي يجبي مقالي وشو it232"
+        assert _strip_rtl(built["text"]) == "N+\nابي اذاكار اللي يجبي مقالي وشو it232"
         assert "— @" not in built["text"]
         contact = next(b for b in built["buttons"][0] if _strip_rtl(b["text"]) == "مراسلة")
         assert contact["url"] == "tg://openmessage?user_id=555000111"

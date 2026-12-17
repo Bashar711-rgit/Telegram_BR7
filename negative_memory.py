@@ -268,3 +268,158 @@ def reset_for_tests() -> None:
     _db_ref = None
     _flush_task = None
     _last_flush_ts = 0.0
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# v18.4.0 (بطاقة التنبيه): مخزن «admin_intel» — ذاكرة أزرار المشرفين
+# ─────────────────────────────────────────────────────────────────────────
+# يغذّيه زرا بطاقة المشرفين من مواصفة بطاقة التنبيه:
+#   ❌ إيجابي خاطئ → mark_false_positive(msg_hash)
+#   🔇 كتم كلمة   → mute_word(word)
+# المخزن مسجّل في negative_memory (register_store) فيستفيد من التفريغ
+# المؤجل إلى app_settings ونفس مفاتيح negmem:<name> — لا جدول جديد.
+# ملاحظة صادقة: هذه ذاكرة قرارات المشرفين المصرّف عليها؛ ربطها بمحرك
+# الفلترة القراري نفسه خارج نطاق هذه المرحلة (لا تغيير للفلترة القائمة).
+# ═══════════════════════════════════════════════════════════════════════════
+
+_ADMIN_INTEL_STORE = "admin_intel"
+_FP_TTL_S = 30 * 24 * 3600          # إيجابي خاطئ — 30 يوماً
+_MUTE_TTL_S = 90 * 24 * 3600        # كتم كلمة — 90 يوماً
+_MAX_MUTED_WORDS = 200
+_MAX_FP_MARKS = 500
+
+_fp_marks: Dict[str, float] = {}     # msg_hash → وقت الوسم
+_muted_words: Dict[str, float] = {}  # كلمة (normalized) → وقت الكتم
+
+try:
+    register_store(
+        _ADMIN_INTEL_STORE,
+        _admin_intel_snapshot := (lambda: {
+            "fp": {str(k): float(v) for k, v in _fp_marks.items()},
+            "muted": {str(k): float(v) for k, v in _muted_words.items()},
+        }),
+        _admin_intel_hydrate := (lambda data: (
+            _fp_marks.update({
+                str(k): float(v) for k, v in (data or {}).get("fp", {}).items()
+                if float(v) > time.time() - _FP_TTL_S
+            }),
+            _muted_words.update({
+                str(k): float(v) for k, v in (data or {}).get("muted", {}).items()
+                if float(v) > time.time() - _MUTE_TTL_S
+            }),
+        )),
+    )
+except Exception:  # pragma: no cover — فشل التسجيل لا يصلع الاستيراد
+    pass
+
+
+def mark_false_positive(msg_hash: Any) -> bool:
+    """وسم طلب كإيجابي خاطئ (يغذي negative_memory — mark_dirty مؤجل)."""
+    try:
+        h = str(msg_hash or "").strip()
+        if not h:
+            return False
+        if len(_fp_marks) >= _MAX_FP_MARKS:
+            _prune_fp()
+            if len(_fp_marks) >= _MAX_FP_MARKS:
+                return False
+        _fp_marks[h] = time.time()
+        mark_dirty(_ADMIN_INTEL_STORE)
+        return True
+    except Exception:
+        return False
+
+
+def is_false_positive(msg_hash: Any) -> bool:
+    """هل وُسم هذا الطلب إيجابياً خاطئاً (داخل TTL)؟"""
+    try:
+        h = str(msg_hash or "").strip()
+        ts = _fp_marks.get(h, 0.0)
+        if ts <= 0:
+            return False
+        if time.time() - ts > _FP_TTL_S:
+            _fp_marks.pop(h, None)
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _norm_word(word: Any) -> str:
+    """تطبيع خفيف للكلمة المكتومة — مقارنة ثابتة بلا اختراع."""
+    return str(word or "").strip().lower()[:64]
+
+
+def mute_word(word: Any) -> bool:
+    """كتم كلمة (حد 200 كلمة، TTL 90 يوماً) — يغذي negative_memory."""
+    try:
+        w = _norm_word(word)
+        if not w:
+            return False
+        if w not in _muted_words and len(_muted_words) >= _MAX_MUTED_WORDS:
+            _prune_muted()
+            if len(_muted_words) >= _MAX_MUTED_WORDS:
+                return False
+        _muted_words[w] = time.time()
+        mark_dirty(_ADMIN_INTEL_STORE)
+        return True
+    except Exception:
+        return False
+
+
+def is_word_muted(word: Any) -> bool:
+    """هل الكلمة مكتومة (داخل TTL)؟"""
+    try:
+        w = _norm_word(word)
+        ts = _muted_words.get(w, 0.0)
+        if ts <= 0:
+            return False
+        if time.time() - ts > _MUTE_TTL_S:
+            _muted_words.pop(w, None)
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def get_muted_words() -> list:
+    """قائمة الكلمات المكتومة الحية (للعرض/التشخيص)."""
+    try:
+        now = time.time()
+        live = [w for w, ts in _muted_words.items()
+                if ts > 0 and now - ts <= _MUTE_TTL_S]
+        return sorted(live)
+    except Exception:
+        return []
+
+
+def _prune_fp() -> None:
+    """إسقاط الأقدم عند امتلاء سقف الإيجابيات الخاطئة."""
+    try:
+        cutoff = time.time() - _FP_TTL_S
+        for k in [k for k, v in _fp_marks.items() if v <= cutoff]:
+            _fp_marks.pop(k, None)
+        while len(_fp_marks) > _MAX_FP_MARKS:
+            oldest = min(_fp_marks, key=lambda k: _fp_marks[k])
+            _fp_marks.pop(oldest, None)
+    except Exception:
+        pass
+
+
+def _prune_muted() -> None:
+    """إسقاط الأقدم عند امتلاء سقف الكلمات المكتومة."""
+    try:
+        cutoff = time.time() - _MUTE_TTL_S
+        for k in [k for k, v in _muted_words.items() if v <= cutoff]:
+            _muted_words.pop(k, None)
+        while len(_muted_words) > _MAX_MUTED_WORDS:
+            oldest = min(_muted_words, key=lambda k: _muted_words[k])
+            _muted_words.pop(oldest, None)
+    except Exception:
+        pass
+
+
+def reset_admin_intel() -> None:
+    """للاختبارات — تصفير مخزن admin_intel المحلي فقط."""
+    _fp_marks.clear()
+    _muted_words.clear()

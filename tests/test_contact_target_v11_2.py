@@ -201,10 +201,12 @@ class TestContactTargetCore:
 
 class TestClickableName:
     def test_html_name_clickable_no_raw_url_visible(self):
-        """v17.4 (القالب الأدنى): المستخدم يرى النص الأصلي حرفياً فقط —
-        بلا ترويسة ولا مرساة اسم ولا رابط ظاهر؛ النقر كله في الزرين."""
+        """v18.4 (بطاقة الأعضاء سطران): المستخدم يرى سطر الاسم ثم النص
+        الأصلي حرفياً — بلا ترويسة إيموجي ولا مرساة اسم ولا رابط ظاهر؛
+        النقر كله في الزرين."""
         built = build_alert_html(_data())
-        assert _strip_rtl(built["text"]) == escape_alert_body("نص الرسالة الأصلي")
+        assert _strip_rtl(built["text"]) == ("نواف محمد\n"
+                                             + escape_alert_body("نص الرسالة الأصلي"))
         # لا مرساة ولا رابط خام إطلاقاً في النص
         assert "<a " not in built["text"] and "tg://" not in built["text"]
         assert "https://t.me" not in built["text"]
@@ -283,11 +285,12 @@ class TestContactButton:
         assert {"text": "مراسلة",
                 "url": f"tg://openmessage?user_id={SENDER_ID}"} in row
     def test_button_with_username(self):
-        """v17.9: حتى مع وجود Username — الزر openmessage حصراً."""
+        """v18.4.0: مع Username صالح نشط — أول السلّم https://t.me/{u}
+        (يلغي حصرية openmessage في v17.9)."""
         built = build_alert_html(_data(sender_username="@iesk1"))
         row = built["buttons"][0]
         assert {"text": "مراسلة",
-                "url": f"tg://openmessage?user_id={SENDER_ID}"} in row
+                "url": "https://t.me/iesk1"} in row
     def test_channel_gets_no_contact_button(self):
         """spec #18: قناة بلا username → لا زر مراسلة (لا روابط وهمية)."""
         built = build_alert_html(_data(sender_id=555, sender_type="channel"))
@@ -355,8 +358,9 @@ class TestAlertBotSend:
         assert ok is True and method == "username" and reason == ""
         sent = bot.calls[0]["payload"]
         assert sent["parse_mode"] == "HTML"
-        # v17.4: النص = النص الأصلي الحرفي — بلا ترويسة ولا مرساة اسم
-        assert _strip_rtl(sent["text"]) == escape_alert_body("نص الرسالة الأصلي")
+        # v18.4: بطاقة الأعضاء سطرا الاسم والجسم — بلا ترويسة ولا مرساة اسم
+        assert _strip_rtl(sent["text"]) == ("نواف محمد\n"
+                                            + escape_alert_body("نص الرسالة الأصلي"))
 
     @pytest.mark.asyncio
     async def test_privacy_rejection_falls_to_callback(self):
@@ -373,8 +377,9 @@ class TestAlertBotSend:
         assert {"text": "مراسلة",
                 "callback_data": f"contactinfo_{SENDER_ID}"} in row
     async def test_client_fallback_carries_entity_pack(self):
-        """الطبقة الاحتياطية (MTProto) ترسل نفس النص الأدنى (v17.4) —
-        بلا كيانات formatting والنقر كله في الأزرار المرفقة."""
+        """الطبقة الاحتياطية (MTProto/T5) ترسل بطاقة الأعضاء نفسها (v18.4) —
+        سطرا الاسم والجسم من نفس قالب build_alert_html (name_line يُمرر
+        لحزمة الكيانات)، بلا كيانات formatting والنقر كله في الأزرار."""
         sent: List[Any] = []
 
         class _Live:
@@ -387,9 +392,10 @@ class TestAlertBotSend:
         ok, method, _ = await bot.send(_data())
         assert ok is True and method == "mention_button"
         call = sent[0]
-        # v17.4: بلا كيانات — النص الأدنى نفسه
+        # v18.4: بلا كيانات — بطاقة الأعضاء سطرا الاسم والجسم حرفياً
         assert call["kwargs"].get("formatting_entities") is None
-        assert _strip_rtl(call["text"]) == escape_alert_body("نص الرسالة الأصلي")
+        assert _strip_rtl(call["text"]) == ("نواف محمد\n"
+                                            + escape_alert_body("نص الرسالة الأصلي"))
         # والأزرار محمولة كما هي
         assert call["buttons"]
 
@@ -404,7 +410,8 @@ class TestAlertBotSend:
     async def test_alert_never_lost_on_avatar_failure(self):
         """spec #21: الصورة optional — فشلها لا يمنع النص ولا الزر."""
         built = build_alert_html(_data(sender_photo_available=False))
-        assert _strip_rtl(built["text"]) == escape_alert_body("نص الرسالة الأصلي")
+        assert _strip_rtl(built["text"]) == ("نواف محمد\n"
+                                             + escape_alert_body("نص الرسالة الأصلي"))
         assert "مراسلة" in [b["text"] for b in built["buttons"][0]]  # v17.2
 
 
@@ -557,12 +564,13 @@ class TestMultiAccountMerge:
 
 class TestSpecTenCases:
     def test_case1_username_plus_uid(self):
-        """Test 1: username=@iesk1 + user_id → نص أصلي حرفي + زر موجود
-        بالصيغة الحصرية (v17.9 — اليوزرنيم ليس شرطاً ولا مصدراً للزر)."""
+        """Test 1: username=@iesk1 + user_id → بطاقة الأعضاء سطران + زر
+        «مراسلة» بأول درجة من السلّم https://t.me/{u} (v18.4.0)."""
         built = build_alert_html(_data(sender_id=123456789, sender_username="@iesk1"))
-        assert _strip_rtl(built["text"]) == escape_alert_body("نص الرسالة الأصلي")
+        assert _strip_rtl(built["text"]) == ("نواف محمد\n"
+                                             + escape_alert_body("نص الرسالة الأصلي"))
         assert {"text": "مراسلة",
-                "url": "tg://openmessage?user_id=123456789"} in built["buttons"][0]
+                "url": "https://t.me/iesk1"} in built["buttons"][0]
     def test_case2_no_username_uid_5601276336(self):
         """Test 2: username=None + user_id=5601276336 → زر openmessage.
         v17.4: المعرف في الخلفية والأزرار — لا مرساة في النص."""
@@ -730,21 +738,24 @@ class TestMetrics:
 
 class TestFinalTemplate:
     def test_exact_shape(self):
-        """الشكل النهائي الفعّال — الصيغة الدنيا v17.4 (طلب المالك):
-        النص الأصلي حرفياً + [ عرض الرسالة ][ مراسلة ]. كل الترويسات
-        والتسميات والمعرفات والروابط الظاهرة محذوفة نهائياً."""
+        """الشكل النهائي الفعّال — مواصفة بطاقة التنبيه v18.4.0 (بطاقة
+        الأعضاء سطران وزران): سطر الاسم ثم النص الأصلي حرفياً +
+        [ مراسلة ][ عرض الرسالة ]. كل الترويسات والتسميات والمعرفات
+        والروابط الظاهرة محذوفة نهائياً."""
         built = build_alert_html(_data())
-        assert _strip_rtl(built["text"]) == escape_alert_body("نص الرسالة الأصلي")
+        assert _strip_rtl(built["text"]) == ("نواف محمد\n"
+                                             + escape_alert_body("نص الرسالة الأصلي"))
         for banned in ("👤", "نص الرساله :", "رابط الرساله :", "المرسل : ",
                        "المحادثة : ", "B_Bot", "S_boot", "🏷"):
             assert banned not in built["text"], f"ممنوع ظهوره: {banned}"
         assert [[b["text"] for b in row] for row in built["buttons"]] == [
-            ["عرض الرسالة", "مراسلة"]  # v17.2: التخطيط المعتمد
+            ["مراسلة", "عرض الرسالة"]  # v18.4.0: التخطيط المعتمد
         ]
 
     def test_monitor_build_alert_uses_same_target(self):
-        """مسار الحسابات (monitors._build_alert) يبني نفس النص بلا أزرار.
-        v17.9: نفس اللوحة لكل المسارات — مراسلة بالصيغة الحصرية."""
+        """مسار الحسابات (monitors._build_alert) يبني نفس بطاقة الأعضاء.
+        v18.4.0: نفس اللوحة لكل المسارات — السلّم يبدأ بـ t.me عند
+        يوزرنيم صالح نشط وإلا openmessage بالمعرّف الحقيقي."""
         from monitors import EnhancedAccountMonitor
         account = {"id": 1, "prefix": "ACCOUNT_1", "name": "A1", "session": "s",
                    "api_id": 1, "api_hash": "h", "phone": "+966500000000", "priority": 1}
@@ -757,10 +768,11 @@ class TestFinalTemplate:
                                         last_name="محمد")
         text, buttons = m._build_alert(sender, chat, "واجب", "النص", {},
                                        contact_target=target)
-        # v17.4: النص الأدنى الحرفي — القالب واحد عبر كل المسارات
-        assert _strip_rtl(text) == escape_alert_body("النص")
-        # v17.2 + v17.9: [ عرض الرسالة ] [ مراسلة ] — الصيغة الحصرية
+        # v18.4: بطاقة الأعضاء سطرا الاسم والجسم — القالب واحد عبر كل المسارات
+        assert _strip_rtl(text) == "نواف محمد\n" + escape_alert_body("النص")
+        # v18.4.0: [ مراسلة openmessage بالمعرّف الحقيقي ] [ عرض الرسالة ]
+        # (بلا يوزرنيم هنا → الدرجة الثانية من السلّم)
         assert buttons == [[
-            {"text": "عرض الرسالة", "url": "https://t.me/c/111222333/4242"},
             {"text": "مراسلة", "url": f"tg://openmessage?user_id={SENDER_ID}"},
+            {"text": "عرض الرسالة", "url": "https://t.me/c/111222333/4242"},
         ]]

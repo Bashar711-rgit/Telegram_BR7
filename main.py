@@ -539,14 +539,18 @@ class EnhancedTelegramBot:
         )
         # ══ v18.2.0 (المرحلة أ — التوزيع المزدوج، مواصفة المالك §4) ══
         # بوت التنبيهات لوجهة الإدارة: نسخة AlertBot مستقلة مرتبطة بوجهة
-        # الإدارة (ADMIN_ALERT_CHAT_ID أو المشتق من ADMIN_CHAT_ID) — نفس
-        # التوكن والقالب والأزرار، لكن بفحص عضوية مستقل للقناة الإدارية
-        # وسلّم إعادة محاولات مستقل (ADMIN_SEND_MAX_RETRIES). None إن كان
-        # التوزيع المزدوج معطلاً أو الوجهة غائبة — مسار الأعضاء لا يتأثر
-        # إطلاقاً بحالة هذه النسخة (فشل-آمن حرفياً: None ⇒ لا استدعاء).
+        # بطاقة المشرفين — v18.4.1 (قرار المالك): قناة المشرفين
+        # (SUPERVISORS_CHANNEL_ID) أولاً؛ غيابها يعيد ADMIN_ALERT_CHAT_ID
+        # أو المشتق من ADMIN_CHAT_ID (توافق خلفي) — نفس التوكن والقالب
+        # والأزرار، لكن بفحص عضوية مستقل لقناة المشرفين وسلّم إعادة
+        # محاولات مستقل (ADMIN_SEND_MAX_RETRIES). None إن كان التوزيع
+        # المزدوج معطلاً أو الوجهة غائبة — مسار الأعضاء لا يتأثر إطلاقاً
+        # بحالة هذه النسخة (فشل-آمن حرفياً: None ⇒ لا استدعاء).
         self.admin_alert_bot: Optional[AlertBot] = None
         if getattr(CFG, "DUAL_ALERTS_ENABLED", False) and getattr(CFG, "ADMIN_CARD_ENABLED", False):
-            _admin_dest = int(getattr(CFG, "ADMIN_ALERT_CHAT_ID", 0) or 0)
+            _sv_ch = int(getattr(CFG, "SUPERVISORS_CHANNEL_ID", 0) or 0)
+            _admin_dest = _sv_ch if _sv_ch < 0 else int(
+                getattr(CFG, "ADMIN_ALERT_CHAT_ID", 0) or 0)
             if _admin_dest:
                 self.admin_alert_bot = AlertBot(
                     token=(getattr(CFG, "ALERT_BOT_TOKEN", None) or os.getenv("BOT_TOKEN")),
@@ -3173,6 +3177,12 @@ class EnhancedTelegramBot:
                 if await _ui.start():
                     self.alert_ui_client = _ui
                     self.alert_bot.set_client(_ui)
+                    # v18.4.0 (بطاقة التنبيه): مرجع بوت الإدارة لأزرار
+                    # التصعيد/الردود الجاهزة — غيابه يعطّلها بصدق.
+                    try:
+                        _ui.admin_bot_ref = getattr(self, "admin_alert_bot", None)
+                    except Exception:
+                        pass
                 else:
                     self.alert_ui_client = None
             except Exception as _ui_err:

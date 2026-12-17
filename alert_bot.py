@@ -187,6 +187,7 @@ notification_error/button_message_url/button_user_url).
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -251,6 +252,12 @@ from message_context import (  # noqa: E402
     is_active_username as _mc_is_active_username,
     is_forbidden_identity_name as _mc_is_forbidden_identity_name,
     parse_tme_message_link as _mc_parse_tme_link,
+)
+
+# v18.4.0 (بطاقة التنبيه): سطر اسم بطاقة الأعضاء + القوسان (التصنيف)
+# — الوحدة المنطقية الخالصة، بلا شبكة ولا DB.
+from supervisor_card import (  # noqa: E402
+    member_name_line as _sc_member_name_line,
 )
 
 BOT_API_BASE = "https://api.telegram.org"
@@ -503,8 +510,10 @@ def build_alert_buttons(
         if _root_url and is_safe_button_url(_root_url):
             view_btn = {"text": BTN_VIEW, "url": _root_url}
 
-    # ══ الترتيب المعتمد (الميزة الإلزامية v17.2): [عرض الرسالة] [مراسلة] ══
-    for _b in (view_btn, contact_btn):
+    # ══ الترتيب المعتمد (v18.4.0 — مواصفة بطاقة التنبيه): [ مراسلة ][ عرض الرسالة ] ══
+    # (كان [عرض الرسالة][مراسلة] في v17.2 — المواصفة الجديدة تُظهر
+    # المراسلة أولاً على بطاقة الأعضاء.)
+    for _b in (contact_btn, view_btn):
         if _b:
             row.append(_b)
 
@@ -1006,11 +1015,20 @@ def build_alert_html(
     # (الروابط/الأرقام/المعرفات بقيمها الحرفية)، والأسطر الإنجليزية كما هي.
     # يُطبّق على النص الخام قبل التهراب (كشف أول-قوي على المحارف الأصلية)
     # وقبل القص (تحسب المحارف المضافة في حد 4096 تلقائياً).
+    # ══ v18.4.0 (مواصفة بطاقة التنبيه): بطاقة الأعضاء = سطران وزران —
+    # سطر 1: اسم المرسل + القوسان عند وجود تصنيف مشرفين («أحمد الزهراني
+    # (كذاب)») — بلا إيموجي ولا وقت ولا حالة ولا رقم طلب ولا حقول إدارية.
+    # MEMBERS_LABEL_DISPLAY: full/soft/off (من data عبر monitors من CFG).
+    # سطر 2: النص الأصلي حرفياً كما كان (لا تغيير في جمع الرسائل).
+    _label_key = str(data.get("_sender_label") or "")
+    _label_mode = str(data.get("_members_label_display") or "full")
+    _name_line_raw = _sc_member_name_line(display, _label_key, _label_mode)
     raw_body = resolve_alert_body_text(data.get("text"), data.get("media_type"))
     _rtl_stats: Dict[str, int] = {}
     raw_body = _apply_alert_rtl(raw_body, stats_out=_rtl_stats)
+    _name_line_rtl = _apply_alert_rtl(_name_line_raw)
 
-    overhead = 16  # v17.4: لا ترويسة ولا تسميات — احتياط الطول فقط
+    overhead = 16 + min(len(_name_line_rtl) + 1, 160)  # سطر الاسم + فاصل
     budget = max(TELEGRAM_MAX_TEXT_LEN - overhead, 256)
     safe_text = escape_alert_body(raw_body)
     if len(safe_text) > budget:
@@ -1021,7 +1039,7 @@ def build_alert_html(
             f"⚠️ alert text truncated to Telegram 4096 limit "
             f"(escaped_len={len(safe_text)} budget={budget})"
         )
-    text = safe_text
+    text = escape_alert_body(_name_line_rtl) + "\n" + safe_text
 
     # ── v17.1: مرشّحو زر «مراسلة» من المصدر الوحيد (الخطوة 2) ──
     # usernames الكاملة (الأساسي أولاً) — لا username وحده؛ ثم tg://user?id
@@ -1084,6 +1102,10 @@ def build_alert_html(
         "contact_method": contact_method,
         "msg_link": link or None,
         "display": display,
+        # v18.4.0 (بطاقة التنبيه): سطر اسم بطاقة الأعضاء الخام (قبل معالجة
+        # RTL والتهراب) — يُمرر لمسار MTProto/T5 (build_alert_entity_pack)
+        # كي تبقى بطاقة الأعضاء سطرين على كل المسارات حرفياً.
+        "name_line": _name_line_raw,
         # v17.8: عدد أسطر التنبيه التي ثُبّت اتجاهها RTL (لللوج الموحد) —
         # 0 = معالج بلا أسطر عربية (إنجليزي صرف).
         "rtl_lines": int(_rtl_stats.get("lines", 0)),
@@ -1554,6 +1576,8 @@ class AlertBot:
         no_buttons: bool = False,
         force_contact_callback: bool = False,
         extra_rows: Optional[List[List[Dict[str, Any]]]] = None,
+        chat_id: Optional[int] = None,
+        card_text: Optional[str] = None,
     ) -> Dict[str, Any]:
         """حمولة sendMessage — الدالة المركزية build_alert_buttons تبني
         صف الأزرار الموحد [ @username|مراسلة ][ جروب ] (v14.9.2).
@@ -1623,8 +1647,14 @@ class AlertBot:
             except Exception as _sv_err:
                 logger.debug(f"extra_rows attach skipped: {type(_sv_err).__name__}")
         payload: Dict[str, Any] = {
-            "chat_id": self.chat_id,
-            "text": built["text"],
+            # v18.4.0/18.4.1: chat_id اختياري — نسخة قناة المشرفين (سالب)
+            # أو خاص مشرف (موجب) على البوت نفسه، None ⇒ الوجهة الافتراضية
+            # (TARGET_GROUP_ID للأعضاء أو ADMIN_ALERT_CHAT_ID للتوافق
+            # الخلفي).
+            "chat_id": int(chat_id) if chat_id else self.chat_id,
+            # v18.4.0: card_text — قالب بطاقة المشرفين الكامل يغطي القالب
+            # الموحد للأعضاء (build_alert_html بني الأزرار نفسها).
+            "text": str(card_text) if card_text else built["text"],
             "parse_mode": "HTML",
             "link_preview_options": {"is_disabled": True},
         }
@@ -1644,11 +1674,23 @@ class AlertBot:
         contact_target: Optional[ContactTarget] = None,
         context: Optional[Dict[str, Any]] = None,
         extra_rows: Optional[List[List[Dict[str, Any]]]] = None,
+        chat_id: Optional[int] = None,
+        card_html: Optional[str] = None,
     ) -> Tuple[bool, str, str]:
         """يرسل تنبيهاً واحداً عبر Bot API بالقالب الموحد.
 
         v11.7.1: context اختياري (كائن collect_message_context) —
         fill-if-absent في build_alert_html؛ المستدعون القدامى كما هم.
+
+        v18.4.0/18.4.1 (بطاقة التنبيه):
+        * chat_id: وجهة بديلة — قناة المشرفين (سالب، v18.4.1 قرار المالك:
+          نسخة واحدة في «الإدارة والمشرفين») أو خاص مشرف (موجب، وضع
+          التوافق). القناة تمر بفحص العضوية الاستباقي (_dest < 0) — البوت
+          مشرف فيها؛ فشل 403 (البوت ليس مشرفاً/لم يضغط مشرف Start في وضع
+          الخاص) يعود فشلاً صادقاً للمستدعي الذي يسجل ويتابع — لا توقف.
+        * card_html: قالب بطاقة المشرفين الكامل يغطي نص القالب الموحد
+          (الأزرار تُبنى من build_alert_html نفسها). مع card_html تُعطّل
+          مسارا MTProto-first/T5 (حزم الكيانات تبني نصاً مختلفاً).
 
         يعيد (ok, contact_method, reason):
           ok=True  → contact_method = username | mention_button | text_only
@@ -1660,6 +1702,11 @@ class AlertBot:
         """
         if not self.enabled:
             return False, "", "no_alert_bot_token"
+        # v18.4.0: الوجهة الفعلية — نسخة لكل مشرف أو الوجهة الافتراضية.
+        try:
+            _dest = int(chat_id) if chat_id else int(self.chat_id or 0)
+        except Exception:
+            _dest = int(self.chat_id or 0)
         # v11.8 (F-08): invalidate the SHARED last_alert_message_id at the
         # start of EVERY call — the T5 fallback path (Telethon client) never
         # sets it, so a stale id from a PREVIOUS alert made reply_fix (F)
@@ -1677,7 +1724,11 @@ class AlertBot:
         # (طلب المالك: الأزرار فعّالة لكل تنبيه) — يكتشف فقدان العضوية
         # قبل أول تنبيه فاشل، ويطلق الإصلاح الفوري حالاً. TTL-driven:
         # بلا طلبات زائدة، وفشل-آمن تماماً (لا يؤخر ولا يمنع الإرسال).
-        await self._pre_send_membership_check()
+        # v18.4.0/18.4.1: قناة المشرفين (سالب) تمر بفحص عضوية القناة
+        # الاستباقي — البوت يجب أن يكون مشرفاً فيها. DM موجب (نسخة مشرف
+        # في وضع التوافق) يتجاوز الفحص — لا قناة.
+        if _dest < 0:
+            await self._pre_send_membership_check()
         try:
             built = build_alert_html(
                 data, analysis,
@@ -1687,6 +1738,9 @@ class AlertBot:
             )
         except Exception as e:
             return False, "", f"build_error:{type(e).__name__}"
+        # v18.4.0: قالب بطاقة المشرفين الكامل يغطي نص بطاقة الأعضاء.
+        if card_html:
+            built["text"] = str(card_html)
 
         # ══ v12.0 unified_alerts: عقد سلامة البطاقة (مسار Bot API) ══
         # قبل أي payload: نص فارغ → فشل صادق (المستدعي يسجل ويسقط)؛
@@ -1735,11 +1789,12 @@ class AlertBot:
             _mt_first = _has_tg_scheme_button(built)
         except Exception:
             _mt_first = False
-        # ══ v18.3.0: البطاقة الإدارية (extra_rows) تتخطى mtproto-first —
-        # مسار T5 يبني لوحته من built.buttons ويفتقد صفوف المشرفين؛ بدل
-        # بطاقتين مختلفتين لوحيتين، نذهب مباشرة لسلّم Bot API الذي يلحق
-        # الصفوف الإضافية على كل إعادة بناء (فشل-آمن وموحد).
-        if extra_rows:
+        # ══ v18.3.0/v18.4.0: البطاقة الإدارية (extra_rows أو card_html)
+        # تتخطى mtproto-first — مسار T5 يبني لوحته ونصه من built ويفتقد
+        # صفوف/قالب المشرفين؛ بدل بطاقتين مختلفتين لوحيتين، نذهب مباشرة
+        # لسلّم Bot API الذي يلحق الصفوف والقالب على كل إعادة بناء
+        # (فشل-آمن وموحد).
+        if extra_rows or card_html:
             _mt_first = False
         if _mt_first and self._client is not None:
             try:
@@ -1754,6 +1809,9 @@ class AlertBot:
                     msg_link=built.get("msg_link"),
                     chat_id=(data or {}).get("chat_id"),
                     media_type=(data or {}).get("media_type"),
+                    # v18.4.0: سطر اسم بطاقة الأعضاء — القالب موحد بين
+                    # Bot API وT5 حرفياً (بطاقة سطرين على كل المسارات).
+                    name_line=built.get("name_line"),
                 )
                 # v17.4: بلا مرساة اسم في القالب الأدنى → لا كيان يُسقطه
                 # الخادم ولا حزمة heal — الإرسال نصاً نظيفاً والأزرار كما هي.
@@ -1772,6 +1830,7 @@ class AlertBot:
                             msg_link=built.get("msg_link"),
                             chat_id=(data or {}).get("chat_id"),
                             media_type=(data or {}).get("media_type"),
+                            name_line=built.get("name_line"),
                         )
                         _heal_pack = (_hpack["plain_text"], _hpack.get("formatting_entities"))
                 if await self._client.send_buttons(
@@ -1832,14 +1891,18 @@ class AlertBot:
                 contact_candidate_index=len(
                     list(((built.get("button_kwargs") or {}).get("contact_candidates")) or [])),
                 force_contact_callback=True,
-                extra_rows=extra_rows)
+                extra_rows=extra_rows,
+                chat_id=_dest,
+                card_text=str(card_html) if card_html else None)
             logger.info(
                 "[SENDER] tg_user_blocked=PREHEAL start=source_link "
                 "contact_button=callback (memory ttl=6h)"
             )
         else:
             payload = self._build_payload(built, include_user_button=True,
-                                          extra_rows=extra_rows)
+                                          extra_rows=extra_rows,
+                                          chat_id=_dest,
+                                          card_text=str(card_html) if card_html else None)
         _sync_built_buttons(built, payload)
 
         for attempt in range(1, self.max_retries + 1):
@@ -1956,6 +2019,8 @@ class AlertBot:
                         built, include_user_button=True,
                         contact_candidate_index=_contact_idx,
                         extra_rows=extra_rows,
+                        chat_id=_dest,
+                        card_text=str(card_html) if card_html else None,
                     )
                     _sync_built_buttons(built, payload)
                     logger.warning(
@@ -1986,6 +2051,8 @@ class AlertBot:
                     contact_candidate_index=len(_cands),  # بعد آخر مرشّح
                     force_contact_callback=True,
                     extra_rows=extra_rows,
+                    chat_id=_dest,
+                    card_text=str(card_html) if card_html else None,
                 )
                 _sync_built_buttons(built, payload)
                 logger.warning(
@@ -2012,6 +2079,8 @@ class AlertBot:
                         contact_candidate_index=_contact_idx,
                         use_group_fallback=True,
                         extra_rows=extra_rows,
+                        chat_id=_dest,
+                        card_text=str(card_html) if card_html else None,
                     )
                     _sync_built_buttons(built, payload)
                     logger.warning(
@@ -2023,7 +2092,9 @@ class AlertBot:
                 # الـ fallback رُفض أيضاً → الأزرار المعطوبة تُحذف والتنبيه يصل
                 buttons_dropped = True
                 payload = self._build_payload(built, no_buttons=True,
-                                              extra_rows=extra_rows)
+                                              extra_rows=extra_rows,
+                                              chat_id=_dest,
+                                              card_text=str(card_html) if card_html else None)
                 _sync_built_buttons(built, payload)
                 logger.warning(
                     f"⚠️ AlertBot BUTTON_URL_INVALID بعد الـ fallback "
@@ -2047,7 +2118,9 @@ class AlertBot:
                 if _has_tg and not sender_dropped:
                     sender_dropped = True  # إسقاط أزرار tg:// فقط — يبقى t.me
                     payload = self._build_payload(built, sanitize_tg=True,
-                                                  extra_rows=extra_rows)
+                                                  extra_rows=extra_rows,
+                                                  chat_id=_dest,
+                                                  card_text=str(card_html) if card_html else None)
                     _sync_built_buttons(built, payload)
                     logger.warning(
                         f"⚠️ AlertBot button rejected ({desc[:80]}) — إعادة الإرسال "
@@ -2067,7 +2140,9 @@ class AlertBot:
                 self._notify_membership_lost()
             # ── v11.0: طبقة الإرسال الاحتياطية بالأزرار — عميل البوت الحي
             # (Telethon) بنفس النص والأزرار قبل الاستسلام لحسابات المستخدمين.
-            if self._client is not None:
+            # v18.4.0: card_html (بطاقة المشرفين) تتخطى T5 — حزمة الكيانات
+            # تبني نصاً مختلفاً؛ فشل Bot API للبطاقة الإدارية = فشل صادق.
+            if self._client is not None and not card_html:
                 try:
                     # v11.2 (سبب جذري): تمرير الكيانات جاهزة عبر
                     # formatting_entities يتجاوز مسار HTML parse الذي يحذف
@@ -2076,8 +2151,9 @@ class AlertBot:
                     # الطبقة الاحتياطية أيضاً (spec #14).
                     _tgt = built.get("contact_target")
                     _rule = (analysis or {}).get("rule_tag") if isinstance(analysis, dict) else None
-                    # v17.4: البطاقة الأدنى — النص الأصلي فقط، بلا ترويسة/
-                    # تسميات/روابط ظاهرة؛ المعرفات والروابط في الخلفية والأزرار.
+                    # v17.4/v18.4.0: البطاقة بلا ترويسة إيموجي/تسميات/روابط
+                    # ظاهرة — سطر الاسم (من build_alert_html) + النص الأصلي؛
+                    # المعرفات والروابط في الخلفية والأزرار.
                     _pack = build_alert_entity_pack(
                         built.get("header_name") or built.get("display") or "",
                         str(data.get("text") or ""),
@@ -2087,6 +2163,9 @@ class AlertBot:
                         msg_link=built.get("msg_link"),
                         chat_id=(data or {}).get("chat_id"),
                         media_type=(data or {}).get("media_type"),
+                        # v18.4.0: سطر اسم بطاقة الأعضاء — القالب موحد بين
+                        # Bot API وT5 حرفياً (بطاقة سطرين على كل المسارات).
+                        name_line=built.get("name_line"),
                     )
                     # v17.4: بلا مرساة اسم → لا heal_pack (لا كيان يُسقط).
                     _heal_pack = None
@@ -2103,6 +2182,7 @@ class AlertBot:
                                 msg_link=built.get("msg_link"),
                                 chat_id=(data or {}).get("chat_id"),
                                 media_type=(data or {}).get("media_type"),
+                                name_line=built.get("name_line"),
                             )
                             _heal_pack = (_hpack["plain_text"], _hpack.get("formatting_entities"))
                     if await self._client.send_buttons(

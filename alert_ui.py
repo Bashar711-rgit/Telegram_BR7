@@ -196,6 +196,14 @@ class AlertBotClient:
         self.bot_username: Optional[str] = None
         self.bot_id: Optional[int] = None
         self._started = False
+        # ══ v18.4.0 (بطاقة التنبيه) ══
+        # مرجع بوت الإدارة (نسخة AlertBot الإدارية) — يضبطه main.initialize
+        # لأزرار التصعيد/الردود الجاهزة/التصدير؛ غيابه يعطّلها بصدق.
+        self.admin_bot_ref: Any = None
+        # تدفق ملاحظة المشرف: sender_id → {"task_id", "at"} (TTL 10 دقائق)
+        self._sv_note_pending: Dict[int, Dict[str, Any]] = {}
+        # تأكيد الرد الجاهز: admin_chat_id → {"task_id", "idx", "at"}
+        self._canned_pending: Dict[int, Dict[str, Any]] = {}
 
     # ── الحالة ──
     @property
@@ -264,6 +272,19 @@ class AlertBotClient:
         @client.on(events.CallbackQuery(pattern=rb"^sv_"))
         async def _supervisor_cb(event: Any) -> None:  # pragma: no cover - wiring only
             await self._handle_supervisor_callback(event)
+
+        # ══ v18.4.0 (بطاقة التنبيه): /start في خاص البوت ══
+        # على كل مشرف أن يضغط Start أولاً (مواصفة حرفية) — الرد يوثّق
+        # التفعيل ويخبر المشرف بحالته من ADMIN_USER_IDS.
+        @client.on(events.NewMessage(pattern=r"^/start$", incoming=True))
+        async def _bot_start(ev: Any) -> None:  # pragma: no cover - wiring only
+            await self._handle_bot_start(ev)
+
+        # ══ v18.4.0: تدفق نص الملاحظة — زر 📝 ملاحظة يطلب النص ويتتبع
+        # رد المشرف التالي في الخاص (TTL 10 دقائق) ثم يُحفظ في البطاقة.
+        @client.on(events.NewMessage(incoming=True))
+        async def _bot_note_text(ev: Any) -> None:  # pragma: no cover - wiring only
+            await self._handle_note_text(ev)
 
     @staticmethod
     def _same_chat(a: Any, b: Any) -> bool:
@@ -471,21 +492,99 @@ class AlertBotClient:
     #   4) كل انتقال حالة يُسجل في supervisor_task_events (تدقيق كامل).
     # فشل-آمن: أي خطأ هنا لا يمس مسار الأعضاء ولا الإرسال إطلاقاً.
     async def _sv_admin_dest(self) -> int:
-        """وجهة الإدارة الفعلية من CFG (ADMIN_ALERT_CHAT_ID المشترقة) — 0 بلا قيمة."""
+        """وجهة بطاقة المشرفين من CFG — 0 بلا قيمة.
+
+        v18.4.1 (قرار المالك): قناة المشرفين SUPERVISORS_CHANNEL_ID
+        أولاً (سالب)؛ غيابها يعيد ADMIN_ALERT_CHAT_ID المشترقة (توافق
+        خلفي موثق).
+        """
         try:
             from config import CFG
+            ch = int(getattr(CFG, "SUPERVISORS_CHANNEL_ID", 0) or 0)
+            if ch < 0:
+                return ch
             return int(getattr(CFG, "ADMIN_ALERT_CHAT_ID", 0) or 0)
         except Exception:
             return 0
 
+    def _sv_admin_ids(self) -> Tuple[int, ...]:
+        """قائمة المشرفين المصرح لهم من CFG — () عند غياب الإعداد.
+
+        المالك 8131176720 مضاف دائماً في config (مواصفة بطاقة التنبيه).
+        """
+        try:
+            from config import CFG
+            ids = tuple(int(a) for a in (getattr(CFG, "ADMIN_USER_IDS", ()) or ()))
+            return tuple(a for a in ids if a > 0)
+        except Exception:
+            return ()
+
+    def _sv_member_links_from_ctx(self, ctx: Any) -> Dict[str, Any]:
+        """روابط صف [ مراسلة ][ عرض الرسالة ] من السياق الحقيقي حصراً.
+
+        يوزرنيم صالح → t.me؛ وإلا contact_url الموثق؛ وإلا callback
+        الاحتياطي (نافذة المتاح)؛ بلا رابط عرض صالح → لا زر (لا اختراع).
+        """
+        links: Dict[str, Any] = {}
+        if not isinstance(ctx, dict):
+            return links
+        try:
+            sid = int(ctx.get("sender_id") or 0)
+            username = str(ctx.get("username") or "").strip().lstrip("@")
+            contact: Optional[Dict[str, Any]] = None
+            if username:
+                try:
+                    from message_context import is_active_username
+                    if is_active_username(username):
+                        contact = {"text": "💬 مراسلة",
+                                   "url": f"https://t.me/{username}"}
+                except Exception:
+                    contact = None
+            if contact is None:
+                curl = str(ctx.get("contact_url") or "").strip()
+                if curl and is_safe_button_url(curl):
+                    contact = {"text": "💬 مراسلة", "url": curl}
+            if contact is None and sid > 0:
+                contact = {"text": "💬 مراسلة",
+                           "callback_data": f"contactinfo_{sid}"}
+            if contact:
+                links["contact"] = contact
+            ml = str(ctx.get("msg_link") or "").strip()
+            if ml and ml != "#" and is_safe_button_url(ml):
+                links["view"] = {"text": "👁 عرض الرسالة", "url": ml}
+        except Exception:
+            pass
+        return links
+
+    def _admin_card_html_from_ctx(self, ctx: Any) -> Optional[str]:
+        """قالب بطاقة المشرفين الكامل من سياق DB (منطق monitors نفسه)."""
+        try:
+            if not isinstance(ctx, dict) or not ctx:
+                return None
+            from supervisor_card import admin_card_html, request_code
+            c = dict(ctx)
+            c["code"] = str(c.get("code") or request_code(c.get("task_id")))
+            return admin_card_html(c)
+        except Exception:
+            return None
+
     async def _sv_check_access(
         self, event: Any, dest: int,
     ) -> Tuple[bool, str]:
-        """حارسا المحادثة والصلاحية معاً — (مسموح، سبب)."""
+        """حارسا المحادثة والصلاحية معاً — (مسموح، سبب).
+
+        v18.4.0 (مواصفة حرفية): ADMIN_USER_IDS مضبوطة ⇒ الضاغط يجب أن
+        يكون ضمن القائمة حصراً — التحقق من from_user.id داخل معالج
+        الأزرار. القائمة فارغة ⇒ السلوك القديم (DM صاحبها / قناة مشرفها).
+        """
         chat_id = getattr(event, "chat_id", None)
         if not self._same_chat(chat_id, dest):
             return False, "wrong_chat"
         sender_id = getattr(event, "sender_id", None)
+        ids = self._sv_admin_ids()
+        if ids:
+            return supervisor_card.is_privileged_press(
+                dest, sender_id, None, admin_ids=ids)
         if dest > 0:
             # محادثة خاصة مع البوت — صاحبها فقط (لا نظام صلاحيات هنا)
             return supervisor_card.is_privileged_press(dest, sender_id, None)
@@ -527,6 +626,212 @@ class AlertBotClient:
             name = f"ID {sender_id}"
         return (name or "مجهول")[:48], sender_id
 
+    # ══ v18.4.0 — مزامنة النسخ وبطاقة الأعضاء ═══════════════════════════
+
+    async def _sync_admin_copies(
+        self, event: Any, db: Any, task: Dict[str, Any],
+        exclude_chat: int = 0,
+    ) -> None:
+        """تحديث كل النسخ الإدارية (القناة/كل مشرف) نصاً وأزراراً مع أي تغيير.
+
+        (alert_id, chat_id, message_id) من supervisor_card_copies — التعديل
+        عبر عميل البوت الحي (MTProto) للرسالة التي أرسلها البوت نفسه.
+        v18.4.1: chat_id سالب = نسخة قناة المشرفين — تُحدّث كما هي
+        (الشرط cid == 0 حصراً وليس cid <= 0).
+        فشل أي نسخة لوج فقط — لا يوقف بقية النسخ.
+        """
+        try:
+            tid = int(task.get("task_id") or 0)
+        except Exception:
+            return
+        if tid <= 0 or db is None:
+            return
+        try:
+            ctx = await db.get_supervisor_card_context(tid) or {}
+            html = self._admin_card_html_from_ctx(ctx)
+            fresh = await db.get_supervisor_task(tid) or task
+            rows = supervisor_card.supervisor_rows(
+                fresh, links=self._sv_member_links_from_ctx(ctx))
+            copies = await db.get_supervisor_card_copies(tid) or []
+            for copy in copies:
+                try:
+                    cid = int(copy.get("chat_id") or 0)
+                    mid = int(copy.get("message_id") or 0)
+                except Exception:
+                    continue
+                if cid == 0 or mid <= 0 or cid == exclude_chat:
+                    continue
+                try:
+                    await event.client.edit_message(
+                        cid, mid, html or "", parse_mode="html",
+                        buttons=self._convert_markup(rows))
+                except Exception as e:
+                    name = type(e).__name__
+                    if "NotModified" not in name:
+                        logger.debug(
+                            f"sv copy edit failed ({cid}): {name}")
+        except Exception as e:
+            logger.debug(f"sv copies sync skipped: {type(e).__name__}")
+
+    async def _sync_member_card_now(
+        self, event: Any, db: Any, task: Dict[str, Any],
+        label_val: str, display: str,
+    ) -> bool:
+        """تعديل بطاقة الأعضاء لنفس الطلب خلال ثانيتين (سطر الاسم فقط).
+
+        بطاقة مسلّمة عبر البوت فقط (bot_message_id من alerts) — بطاقات
+        حسابات المستخدمين لا يملكها البوت (فشل صادق يُسجل).
+        """
+        try:
+            from config import CFG
+            msg_hash = str(task.get("msg_hash") or "")
+            pos = await db.get_member_card_position(msg_hash) or {}
+            mid = int(pos.get("bot_message_id") or 0)
+            if mid <= 0:
+                return False
+            tgt = int(getattr(CFG, "TARGET_GROUP_ID", 0) or 0)
+            if tgt <= 0:
+                return False
+            msg = await event.client.get_messages(tgt, ids=mid)
+            old_text = str(getattr(msg, "message", "") or "") if msg is not None else ""
+            if not old_text:
+                return False
+            mode = str(getattr(CFG, "MEMBERS_LABEL_DISPLAY", "full") or "full")
+            # تعديل عبر MTProto نص خام — بلا تهريب HTML هنا
+            name_line = supervisor_card.member_name_line(display, label_val, mode)
+            new_text = supervisor_card.member_card_edit_text(old_text, name_line)
+            if new_text != old_text:
+                await event.client.edit_message(tgt, mid, new_text, parse_mode=None)
+            return True
+        except Exception as e:
+            logger.debug(f"member card sync skipped: {type(e).__name__}")
+            return False
+
+    def _spawn_member_sync_24h(
+        self, event: Any, db: Any, sender_id: int, label_val: str,
+    ) -> None:
+        """مزامنة بطاقات المرسل في آخر 24 ساعة (حتى 20) — مهمة خلفية."""
+        async def _job() -> None:
+            try:
+                import time as _t
+                from config import CFG
+                rows = await db.list_recent_sender_alerts(
+                    int(sender_id or 0), since_ts=_t.time() - 86400, limit=20)
+                tgt = int(getattr(CFG, "TARGET_GROUP_ID", 0) or 0)
+                if tgt <= 0:
+                    return
+                mode = str(getattr(CFG, "MEMBERS_LABEL_DISPLAY", "full") or "full")
+                for r in rows or []:
+                    try:
+                        mid = int(r.get("bot_message_id") or 0)
+                        if mid <= 0:
+                            continue
+                        msg = await event.client.get_messages(tgt, ids=mid)
+                        old_text = str(getattr(msg, "message", "") or "") \
+                            if msg is not None else ""
+                        if not old_text:
+                            continue
+                        display = str(r.get("sender_display") or "") or "مرسل غير محدد"
+                        name_line = supervisor_card.member_name_line(
+                            display, label_val, mode)
+                        new_text = supervisor_card.member_card_edit_text(
+                            old_text, name_line)
+                        if new_text != old_text:
+                            await event.client.edit_message(
+                                tgt, mid, new_text, parse_mode=None)
+                    except Exception as e:
+                        logger.debug(
+                            f"member 24h sync row skipped: {type(e).__name__}")
+            except Exception as e:
+                logger.debug(f"member 24h sync skipped: {type(e).__name__}")
+        try:
+            from task_util import spawn_bg
+            spawn_bg(_job(), name="sv-member-sync-24h")
+        except Exception:
+            pass
+
+    # ══ v18.4.0 — /start وتدفق الملاحظة ═════════════════════════════════
+
+    async def _handle_bot_start(self, event: Any) -> None:
+        """رد /start في خاص البوت — توثيق تفعيل المشرف (فشل-آمن)."""
+        try:
+            if not getattr(event, "is_private", False):
+                return
+            ids = self._sv_admin_ids()
+            sid = int(getattr(event, "sender_id", 0) or 0)
+            if ids:
+                if supervisor_card.is_admin_member(sid, ids):
+                    await event.respond(
+                        "🛡 أهلاً بك في بطاقة المشرفين.\n"
+                        "بطاقات الطلبات ستصلك هنا — اضغط Start كان مفعلّاً. "
+                        "الأزرار تعمل للمشرفين المصرّح لهم فقط.")
+                else:
+                    await event.respond(
+                        "أهلاً بك. هذا البوت لتنبيهات المشرفين — "
+                        "أنت غير مدرج في قائمة المشرفين.")
+            else:
+                await event.respond(
+                    "🛡 أهلاً بك في بطاقة المشرفين — بطاقات الطلبات "
+                    "ستصل هنا.")
+        except Exception as e:
+            logger.debug(f"bot start reply skipped: {type(e).__name__}")
+
+    async def _handle_note_text(self, event: Any) -> None:
+        """التقاط نص الملاحظة بعد زر 📝 — رد المشرف التالي في الخاص."""
+        try:
+            raw = getattr(event, "raw_text", "") or ""
+            if not raw or str(raw).strip().startswith("/"):
+                return
+            if not getattr(event, "is_private", False):
+                return
+            sid = int(getattr(event, "sender_id", 0) or 0)
+            pend = self._sv_note_pending.pop(sid, None)
+            if not pend:
+                return
+            import time as _t
+            if _t.time() - float(pend.get("at") or 0) > 600:
+                try:
+                    await event.respond("⏳ انتهت مدة إدخال الملاحظة — اضغط الزر مجدداً.")
+                except Exception:
+                    pass
+                return
+            db = self.db
+            tid = int(pend.get("task_id") or 0)
+            task = await db.get_supervisor_task(tid) if db is not None else None
+            if db is None or not task:
+                try:
+                    await event.respond("المهمة غير موجودة — تم إلغاء الملاحظة.")
+                except Exception:
+                    pass
+                return
+            note = str(raw).strip()[:500]
+            actor, actor_id = await self._sv_actor_name(event)
+            ok_set = await db.set_supervisor_task(tid, note=note)
+            if ok_set:
+                await db.record_supervisor_event(
+                    tid, "note", actor=actor, actor_id=actor_id,
+                    detail=note[:120])
+            try:
+                await event.respond(
+                    "✅ تم حفظ الملاحظة في البطاقة." if ok_set
+                    else "تعذر حفظ الملاحظة — حاول مجدداً.")
+            except Exception:
+                pass
+            if ok_set:
+                await self._sync_admin_copies(event, db, task)
+        except Exception as e:
+            logger.debug(f"note text handler skipped: {type(e).__name__}")
+
+    # ══ v18.3.0/v18.4.0 — معالج أزرار بطاقة المشرفين ════════════════════
+    # العقد الأمني (لا استثناء):
+    #   1) بادئة sv_ حصراً + تفكيك صارم (parse_callback) — غير المعروف رفض.
+    #   2) حارس المحادثة: البطاقة تعيش في قناة المشرفين (v18.4.1 — قرار
+    #      المالك) أو خاص كل مشرف في وضع التوافق (F-26 نفسه).
+    #   3) حارس الصلاحية: ADMIN_USER_IDS ⇒ from_user.id ضمن القائمة حصراً
+    #      (مواصفة بطاقة التنبيه)؛ القائمة فارغة ⇒ السلوك القديم.
+    #   4) صلاحية الأزرار: 7 أيام من إنشاء البطاقة ثم كل الأزرار ميتة.
+    #   5) كل انتقال حالة يُسجل في supervisor_task_events (تدقيق كامل).
+    # فشل-آمن: أي خطأ هنا لا يمس مسار الأعضاء ولا الإرسال إطلاقاً.
     async def _handle_supervisor_callback(self, event: Any) -> None:
         """المنفذ الفعلي لأزرار بطاقة المشرفين — كل مسار يجيب الضغطة."""
         from unified_alerts.stats import get_unified_stats as _gus
@@ -536,7 +841,12 @@ class AlertBotClient:
                 _gus().inc("supervisor_cb_denied")
                 await event.answer("زر غير صالح", alert=True)
                 return
+            ids = self._sv_admin_ids()
             dest = await self._sv_admin_dest()
+            if ids:
+                # نسخة البطاقة تعيش في قناة المشرفين (أو خاص كل مشرف في
+                # وضع التوافق) — وجهة الضغطة هي المحادثة نفسها
+                dest = int(getattr(event, "chat_id", 0) or 0)
             if not dest:
                 _gus().inc("supervisor_cb_denied")
                 await event.answer("بطاقة المشرفين غير مفعلة", alert=True)
@@ -564,87 +874,213 @@ class AlertBotClient:
             key = parsed["key"]
             actor, actor_id = await self._sv_actor_name(event)
 
+            # ══ صلاحية الأزرار — 7 أيام من إنشاء البطاقة (مواصفة حرفية) ══
+            if supervisor_card.is_expired(task):
+                _gus().inc("supervisor_cb_expired")
+                await event.answer(
+                    "⏳ انتهت صلاحية أزرار هذه البطاقة (7 أيام)", alert=True)
+                return
+
+            ctx = await db.get_supervisor_card_context(tid) or {}
+            links = self._sv_member_links_from_ctx(ctx)
+
+            def _rows(t: Dict[str, Any], menu: str = ""):
+                return supervisor_card.supervisor_rows(t, menu=menu, links=links)
+
             # ── زر الحالة: منبثق صادق بلا تغيير ──
             if action == supervisor_card.ACT_STATE:
                 _gus().inc("supervisor_cb_ok")
                 await event.answer(supervisor_card.state_summary(task), alert=True)
                 return
 
-            # ── الاستلام ──
+            # ── الاستلام الذري — أول مشرف يضغط يستلم (UPDATE شرطي في DB) ──
             if action == supervisor_card.ACT_CLAIM:
                 if str(task.get("state") or "new") != supervisor_card.STATE_NEW:
                     _gus().inc("supervisor_cb_ok")
                     prev = str(task.get("claimed_by") or "مشرف آخر")
                     await event.answer(f"مستلمة سابقاً بواسطة {prev}", alert=True)
                     return
-                ok_set = await db.set_supervisor_task(
-                    tid, state=supervisor_card.STATE_CLAIMED,
-                    claimed_by=actor, claimed_by_id=actor_id)
+                ok_set = await db.claim_supervisor_task(tid, actor, actor_id)
                 if not ok_set:
-                    _gus().inc("supervisor_cb_errors")
-                    await event.answer("تعذر حفظ الاستلام", alert=True)
+                    # سباق حقيقي: مشرف آخر استلم بين القراءة والتحديث
+                    _gus().inc("supervisor_cb_ok")
+                    fresh = await db.get_supervisor_task(tid) or task
+                    prev = str(fresh.get("claimed_by") or "مشرف آخر")
+                    await event.answer(f"مستلمة سابقاً بواسطة {prev}", alert=True)
                     return
                 await db.record_supervisor_event(
                     tid, "claim", actor=actor, actor_id=actor_id)
                 _gus().inc("supervisor_cb_ok")
                 _gus().inc("supervisor_claimed")
-                await self._sv_edit_rows(event, supervisor_card.supervisor_rows(
-                    {**task, "state": supervisor_card.STATE_CLAIMED,
-                     "claimed_by": actor}))
-                await event.answer("✅ استلمت الطلب", alert=True)
+                fresh = await db.get_supervisor_task(tid) or {
+                    **task, "state": supervisor_card.STATE_CLAIMED,
+                    "claimed_by": actor}
+                await event.edit(buttons=self._convert_markup(_rows(fresh)))
+                await event.answer("✋ استلمت الطلب", alert=True)
+                # يظهر لغيره من استلمه — تحديث بقية النسخ
+                await self._sync_admin_copies(
+                    event, db, fresh, exclude_chat=int(dest))
+                return
+
+            # ── الإنجاز ──
+            if action == supervisor_card.ACT_COMPLETE:
+                if str(task.get("state") or "new") != supervisor_card.STATE_CLAIMED:
+                    _gus().inc("supervisor_cb_ok")
+                    await event.answer("الطلب ليس في حالة مستلمة", alert=True)
+                    return
+                ok_set = await db.set_supervisor_task(
+                    tid, state=supervisor_card.STATE_COMPLETED)
+                if not ok_set:
+                    _gus().inc("supervisor_cb_errors")
+                    await event.answer("تعذر حفظ الإنجاز", alert=True)
+                    return
+                await db.record_supervisor_event(
+                    tid, "complete", actor=actor, actor_id=actor_id)
+                _gus().inc("supervisor_cb_ok")
+                _gus().inc("supervisor_completed")
+                fresh = await db.get_supervisor_task(tid) or task
+                await event.edit(buttons=self._convert_markup(_rows(fresh)))
+                await event.answer("✅ تم إنجاز الطلب", alert=True)
+                await self._sync_admin_copies(
+                    event, db, fresh, exclude_chat=int(dest))
+                return
+
+            # ── التحرير (يعيد الطلب جديداً) ──
+            if action == supervisor_card.ACT_RELEASE:
+                ok_set = await db.set_supervisor_task(
+                    tid, state=supervisor_card.STATE_NEW,
+                    claimed_by="", claimed_by_id=0, claimed_at=0)
+                if not ok_set:
+                    _gus().inc("supervisor_cb_errors")
+                    await event.answer("تعذر التحرير", alert=True)
+                    return
+                await db.record_supervisor_event(
+                    tid, "release", actor=actor, actor_id=actor_id)
+                _gus().inc("supervisor_cb_ok")
+                fresh = await db.get_supervisor_task(tid) or task
+                await event.edit(buttons=self._convert_markup(_rows(fresh)))
+                await event.answer("↩️ أعيد الطلب جديداً", alert=True)
+                await self._sync_admin_copies(
+                    event, db, fresh, exclude_chat=int(dest))
+                return
+
+            # ── التحويل (مسح الاستلام — الطلب يعود جديداً للجميع) ──
+            if action == supervisor_card.ACT_TRANSFER:
+                ok_set = await db.set_supervisor_task(
+                    tid, state=supervisor_card.STATE_NEW,
+                    claimed_by="", claimed_by_id=0, claimed_at=0)
+                if not ok_set:
+                    _gus().inc("supervisor_cb_errors")
+                    await event.answer("تعذر التحويل", alert=True)
+                    return
+                await db.record_supervisor_event(
+                    tid, "transfer", actor=actor, actor_id=actor_id)
+                _gus().inc("supervisor_cb_ok")
+                fresh = await db.get_supervisor_task(tid) or task
+                await event.edit(buttons=self._convert_markup(_rows(fresh)))
+                await event.answer("🔀 تم التحويل — الطلب عاد جديدًا للجميع", alert=True)
+                await self._sync_admin_copies(
+                    event, db, fresh, exclude_chat=0)
+                return
+
+            # ── إعادة الفتح بعد الإنجاز ──
+            if action == supervisor_card.ACT_REOPEN:
+                ok_set = await db.set_supervisor_task(
+                    tid, state=supervisor_card.STATE_CLAIMED,
+                    claimed_by=actor, claimed_by_id=actor_id,
+                    claimed_at=None)
+                if not ok_set:
+                    _gus().inc("supervisor_cb_errors")
+                    await event.answer("تعذر إعادة الفتح", alert=True)
+                    return
+                await db.record_supervisor_event(
+                    tid, "reopen", actor=actor, actor_id=actor_id)
+                _gus().inc("supervisor_cb_ok")
+                fresh = await db.get_supervisor_task(tid) or task
+                await event.edit(buttons=self._convert_markup(_rows(fresh)))
+                await event.answer("🔓 أُعيد فتح الطلب", alert=True)
+                await self._sync_admin_copies(
+                    event, db, fresh, exclude_chat=int(dest))
                 return
 
             # ── القوائم ──
             if action == supervisor_card.ACT_CLASSIFY_MENU:
                 _gus().inc("supervisor_cb_ok")
-                await self._sv_edit_rows(event, supervisor_card.supervisor_rows(
-                    task, menu="classify"))
+                await self._sv_edit_rows(event, _rows(task, menu="classify"))
                 await event.answer()
                 return
             if action == supervisor_card.ACT_RATE_MENU:
                 _gus().inc("supervisor_cb_ok")
-                await self._sv_edit_rows(event, supervisor_card.supervisor_rows(
-                    task, menu="rate"))
+                await self._sv_edit_rows(event, _rows(task, menu="rate"))
                 await event.answer()
                 return
             if action == supervisor_card.ACT_ADV_MENU:
                 _gus().inc("supervisor_cb_ok")
-                await self._sv_edit_rows(event, supervisor_card.supervisor_rows(
-                    task, menu="advanced"))
+                await self._sv_edit_rows(event, _rows(task, menu="advanced"))
                 await event.answer()
                 return
             if action == supervisor_card.ACT_BLOCK_CONFIRM:
                 _gus().inc("supervisor_cb_ok")
-                await self._sv_edit_rows(event, supervisor_card.supervisor_rows(
-                    task, menu="block_confirm"))
+                await self._sv_edit_rows(event, _rows(task, menu="block_confirm"))
+                await event.answer()
+                return
+            if action == supervisor_card.ACT_CANNED:
+                _gus().inc("supervisor_cb_ok")
+                await self._sv_edit_rows(event, _rows(task, menu="canned"))
                 await event.answer()
                 return
             if action == supervisor_card.ACT_BACK:
                 _gus().inc("supervisor_cb_ok")
-                await self._sv_edit_rows(event, supervisor_card.supervisor_rows(task))
+                await self._sv_edit_rows(event, _rows(task))
                 await event.answer()
                 return
 
-            # ── التصنيف ──
+            # ── تصنيف المرسل (sender_labels — على sender_id حصراً) ──
             if action == supervisor_card.ACT_CLASSIFY:
-                label = supervisor_card.CLASSIFY_LABELS.get(key)
-                if label is None:
+                if key not in ("none",) and key not in supervisor_card.LABEL_AR:
                     _gus().inc("supervisor_cb_denied")
                     await event.answer("خيار غير معروف", alert=True)
                     return
-                val = "" if key == "none" else key
-                ok_set = await db.set_supervisor_task(tid, classification=val)
+                try:
+                    sid = int(task.get("sender_id") or 0)
+                except Exception:
+                    sid = 0
+                if sid <= 0:
+                    # مواصفة حرفية: المرسل بلا user_id لا يمكن تصنيفه
+                    _gus().inc("supervisor_cb_denied")
+                    await event.answer(
+                        "لا يمكن تصنيف هذا المرسل — ليس لديه معرف مستخدم "
+                        "(حساب مخفي/قناة)", alert=True)
+                    return
+                label_val = "" if key == "none" else key
+                ok_set = await db.set_sender_label(
+                    sid, label_val, labeled_by=actor, labeled_by_id=actor_id)
                 if not ok_set:
                     _gus().inc("supervisor_cb_errors")
                     await event.answer("تعذر حفظ التصنيف", alert=True)
                     return
+                # لقطة على المهمة لعرضها في السطر الإداري
+                await db.set_supervisor_task(tid, classification=label_val)
                 await db.record_supervisor_event(
-                    tid, f"classify:{key}", actor=actor, actor_id=actor_id)
+                    tid, f"label:{key or 'none'}", actor=actor,
+                    actor_id=actor_id, detail=f"sender={sid}")
                 _gus().inc("supervisor_cb_ok")
                 _gus().inc("supervisor_classified")
-                fresh = {**task, "classification": val}
-                await self._sv_edit_rows(event, supervisor_card.supervisor_rows(fresh))
-                await event.answer(f"التصنيف: {label}", alert=True)
+                fresh = await db.get_supervisor_task(tid) or task
+                await event.edit(buttons=self._convert_markup(_rows(fresh)))
+                lbl_ar = supervisor_card.LABEL_AR.get(label_val)
+                await event.answer(
+                    f"التصنيف: {lbl_ar}" if lbl_ar else "تمت إزالة التصنيف",
+                    alert=True)
+                # ══ مزامنة بطاقة الأعضاء — نفس الطلب خلال ثانيتين ══
+                display = str(ctx.get("display") or "") or "مرسل غير محدد"
+                await self._sync_member_card_now(
+                    event, db, task, label_val, display)
+                # ثم بطاقاته في آخر 24 ساعة (حتى 20) — مهمة خلفية
+                self._spawn_member_sync_24h(event, db, sid, label_val)
+                # وتحديث كل النسخ الإدارية (سطر التصنيف يتغير)
+                await self._sync_admin_copies(
+                    event, db, fresh, exclude_chat=int(dest))
                 return
 
             # ── التقييم ──
@@ -663,27 +1099,59 @@ class AlertBotClient:
                     tid, f"rate:{key}", actor=actor, actor_id=actor_id)
                 _gus().inc("supervisor_cb_ok")
                 _gus().inc("supervisor_rated")
-                fresh = {**task, "rating": key}
-                await self._sv_edit_rows(event, supervisor_card.supervisor_rows(fresh))
+                fresh = await db.get_supervisor_task(tid) or task
+                await event.edit(buttons=self._convert_markup(_rows(fresh)))
                 await event.answer(f"التقييم: {label}", alert=True)
+                await self._sync_admin_copies(
+                    event, db, fresh, exclude_chat=int(dest))
                 return
 
-            # ── رفض الطلب (متقدم) ──
-            if action == supervisor_card.ACT_REJECT:
-                ok_set = await db.set_supervisor_task(
-                    tid, state=supervisor_card.STATE_REJECTED,
-                    classification="rej")
+            # ── علامات الجودة (طلب دقيق/تنبيه خاطئ) ──
+            if action in (supervisor_card.ACT_QUALITY_GOOD,
+                          supervisor_card.ACT_QUALITY_BAD):
+                q = "precise" if action == supervisor_card.ACT_QUALITY_GOOD else "wrong"
+                ok_set = await db.set_supervisor_task(tid, quality=q)
                 if not ok_set:
                     _gus().inc("supervisor_cb_errors")
-                    await event.answer("تعذر حفظ الرفض", alert=True)
+                    await event.answer("تعذر حفظ العلامة", alert=True)
                     return
                 await db.record_supervisor_event(
-                    tid, "reject", actor=actor, actor_id=actor_id)
+                    tid, f"quality:{q}", actor=actor, actor_id=actor_id)
                 _gus().inc("supervisor_cb_ok")
-                fresh = {**task, "state": supervisor_card.STATE_REJECTED,
-                         "classification": "rej"}
-                await self._sv_edit_rows(event, supervisor_card.supervisor_rows(fresh))
-                await event.answer("🚫 تم رفض الطلب", alert=True)
+                fresh = await db.get_supervisor_task(tid) or task
+                await event.edit(buttons=self._convert_markup(_rows(fresh)))
+                await event.answer(supervisor_card.QUALITY_LABELS[q], alert=True)
+                await self._sync_admin_copies(
+                    event, db, fresh, exclude_chat=int(dest))
+                return
+
+            # ── ملاحظة — البوت يطلب النص ويحفظ رد المشرف التالي ──
+            if action == supervisor_card.ACT_NOTE:
+                import time as _t
+                self._sv_note_pending[int(getattr(event, "sender_id", 0) or 0)] = {
+                    "task_id": tid, "at": _t.time()}
+                _gus().inc("supervisor_cb_ok")
+                await event.answer(
+                    "📝 أرسل نص الملاحظة الآن في هذه المحادثة (10 دقائق)",
+                    alert=True)
+                return
+
+            # ── السجل (منبثق من supervisor_task_events) ──
+            if action == supervisor_card.ACT_LOG:
+                evs = await db.get_supervisor_task_log(tid) or []
+                lines = ["📋 سجل الطلب (الأحدث أولاً):"]
+                if not evs:
+                    lines.append("— لا أحداث بعد")
+                for ev_ in evs[:10]:
+                    try:
+                        import time as _t
+                        ts = supervisor_card.riyadh_dt(ev_.get("created_at"))
+                        lines.append(
+                            f"• {ev_.get('action')} — {ev_.get('actor')} · {ts}")
+                    except Exception:
+                        continue
+                _gus().inc("supervisor_cb_ok")
+                await event.answer("\n".join(lines)[:400], alert=True)
                 return
 
             # ── حظر المرسل (متقدم — بعد تأكيد) ──
@@ -707,8 +1175,9 @@ class AlertBotClient:
                     tid, "block", actor=actor, actor_id=actor_id, detail=f"id={sid}")
                 _gus().inc("supervisor_cb_ok")
                 _gus().inc("supervisor_blocked")
-                await self._sv_edit_rows(event, supervisor_card.supervisor_rows(task))
-                await event.answer(f"🚫 تم حظر المرسل ID {sid}", alert=True)
+                await self._sv_edit_rows(event, _rows(task))
+                await event.answer(f"🚫 تم حظر المرسل ID {sid} نهائياً", alert=True)
+                await self._sync_admin_copies(event, db, task, exclude_chat=int(dest))
                 return
 
             # ── معلومات المرسل (منبثق — من DB بلا شبكة) ──
@@ -733,6 +1202,235 @@ class AlertBotClient:
                              f"msg {int(task.get('message_id') or 0)}")
                 _gus().inc("supervisor_cb_ok")
                 await event.answer("\n".join(lines)[:200], alert=True)
+                return
+
+            # ── تشخيص التسليم (من الإيصالات القائمة) ──
+            if action == supervisor_card.ACT_DIAG:
+                diag = await db.get_alert_diag(str(task.get("msg_hash") or "")) or {}
+                lines = ["🔍 تشخيص التسليم:"]
+                lines.append(f"الحالة: {diag.get('delivery_state') or '—'} · "
+                             f"النقل: {diag.get('transport') or '—'}")
+                atts = diag.get("attempts") or []
+                lines.append(f"محاولات مسجّلة: {len(atts)}")
+                for a_ in atts[:3]:
+                    lines.append(
+                        f"• #{a_.get('attempt_no')} {a_.get('status') or '—'} "
+                        f"({a_.get('transport') or '—'})"
+                        + (f" [{a_.get('error_class')}]" if a_.get("error_class") else ""))
+                _gus().inc("supervisor_cb_ok")
+                await event.answer("\n".join(lines)[:400], alert=True)
+                return
+
+            # ── إعادة تحليل (classifier — قراءة فقط) ──
+            if action == supervisor_card.ACT_REANALYZE:
+                text_ = str(ctx.get("body_text") or "").strip()
+                lines = ["🔄 إعادة التحليل:"]
+                if text_:
+                    try:
+                        from classifier import classify_text as _ct
+                        r = _ct(text_)
+                        lines.append(f"المادة: {r.get('subject') or '—'} · "
+                                     f"النوع: {r.get('type') or '—'}")
+                    except Exception as e:
+                        lines.append(f"تعذر التحليل: {type(e).__name__}")
+                else:
+                    lines.append("لا نص محفوظ لهذا الطلب")
+                await db.record_supervisor_event(
+                    tid, "reanalyze", actor=actor, actor_id=actor_id)
+                _gus().inc("supervisor_cb_ok")
+                await event.answer("\n".join(lines)[:200], alert=True)
+                return
+
+            # ── قائمة بيضاء (سجل قرارات المشرفين) ──
+            if action == supervisor_card.ACT_WHITELIST:
+                try:
+                    sid = int(task.get("sender_id") or 0)
+                except Exception:
+                    sid = 0
+                if sid <= 0:
+                    _gus().inc("supervisor_cb_errors")
+                    await event.answer("لا يوجد مرسل قابل للإضافة", alert=True)
+                    return
+                import json as _json
+                raw = await db.get_app_setting("whitelist_senders") or "[]"
+                try:
+                    wl = [int(x) for x in _json.loads(raw)]
+                except Exception:
+                    wl = []
+                if sid not in wl:
+                    wl.append(sid)
+                    await db.set_app_setting(
+                        "whitelist_senders", _json.dumps(wl[:500]))
+                await db.record_supervisor_event(
+                    tid, "whitelist", actor=actor, actor_id=actor_id,
+                    detail=f"sender={sid}")
+                _gus().inc("supervisor_cb_ok")
+                await event.answer(
+                    f"✅ أُضيف المرسل {sid} للقائمة البيضاء (السجل)", alert=True)
+                return
+
+            # ── إيجابي خاطئ — يغذي negative_memory ──
+            if action == supervisor_card.ACT_FP:
+                from negative_memory import mark_false_positive as _mfp
+                ok_fp = _mfp(str(task.get("msg_hash") or ""))
+                await db.record_supervisor_event(
+                    tid, "false_positive", actor=actor, actor_id=actor_id)
+                _gus().inc("supervisor_cb_ok")
+                await event.answer(
+                    "❌ وُسم الطلب إيجابياً خاطئاً (أُغذي negative_memory)"
+                    if ok_fp else "الطلب بلا معرف قابل للوسم", alert=True)
+                return
+
+            # ── كتم كلمة (أول كلمة مطابقة لهذا الطلب) ──
+            if action == supervisor_card.ACT_MUTE:
+                from negative_memory import mute_word as _mw
+                kw = ""
+                try:
+                    kws = ctx.get("keywords")
+                    if isinstance(kws, (list, tuple)) and kws:
+                        kw = str(kws[0])
+                    else:
+                        kw = str(ctx.get("keyword") or "")
+                except Exception:
+                    kw = ""
+                ok_mw = _mw(kw) if kw else False
+                await db.record_supervisor_event(
+                    tid, "mute_word", actor=actor, actor_id=actor_id,
+                    detail=kw[:60])
+                _gus().inc("supervisor_cb_ok")
+                await event.answer(
+                    f"🔇 تم كتم الكلمة «{kw[:24]}» (أُغذي negative_memory)"
+                    if ok_mw else "لا كلمة مطابقة قابلة للكتم في هذا الطلب",
+                    alert=True)
+                return
+
+            # ── تأجيل ──
+            if action == supervisor_card.ACT_DEFER:
+                ok_set = await db.set_supervisor_task(
+                    tid, state=supervisor_card.STATE_DEFERRED)
+                if not ok_set:
+                    _gus().inc("supervisor_cb_errors")
+                    await event.answer("تعذر التأجيل", alert=True)
+                    return
+                await db.record_supervisor_event(
+                    tid, "defer", actor=actor, actor_id=actor_id)
+                _gus().inc("supervisor_cb_ok")
+                fresh = await db.get_supervisor_task(tid) or task
+                await event.edit(buttons=self._convert_markup(_rows(fresh)))
+                await event.answer("⏸ تم تأجيل الطلب", alert=True)
+                await self._sync_admin_copies(
+                    event, db, fresh, exclude_chat=int(dest))
+                return
+
+            # ── تصعيد لبقية المشرفين ──
+            if action == supervisor_card.ACT_ESCALATE:
+                sent_n = 0
+                abot = getattr(self, "admin_bot_ref", None)
+                if abot is not None and getattr(abot, "enabled", False):
+                    code = str(ctx.get("code")
+                               or supervisor_card.request_code(tid))
+                    for aid in ids:
+                        if int(aid) == int(getattr(event, "sender_id", 0) or 0):
+                            continue
+                        try:
+                            ok_e, _, _ = await abot.send_plain(
+                                f"🚨 تصعيد: طلب #{code} يحتاج انتباهك — "
+                                "راجع بطاقة الطلب.", aid)
+                            if ok_e:
+                                sent_n += 1
+                        except Exception:
+                            continue
+                await db.record_supervisor_event(
+                    tid, "escalate", actor=actor, actor_id=actor_id,
+                    detail=f"notified={sent_n}")
+                _gus().inc("supervisor_cb_ok")
+                await event.answer(
+                    f"🚨 تم التصعيد — أُبلغ {sent_n} مشرفاً" if sent_n
+                    else "🚨 سُجل التصعيد — لا بوت إدارة متاح لإشعار الآخرين",
+                    alert=True)
+                return
+
+            # ── تصدير JSON بلا بيانات حساسة ──
+            if action == supervisor_card.ACT_EXPORT:
+                import json as _json
+                code = str(ctx.get("code") or supervisor_card.request_code(tid))
+                payload_out = {
+                    "code": code,
+                    "state": str(ctx.get("state") or ""),
+                    "quality": str(ctx.get("quality") or ""),
+                    "label": supervisor_card.LABEL_AR.get(
+                        str(ctx.get("label") or ""), ""),
+                    "category": str(ctx.get("category") or ""),
+                    "intent": str(ctx.get("intent") or ""),
+                    "confidence": ctx.get("confidence"),
+                    "reputation": ctx.get("reputation"),
+                    "total_requests": ctx.get("total_requests"),
+                    "blocked_count": ctx.get("blocked_count"),
+                    "repeated": ctx.get("repeated"),
+                    "source_title": str(ctx.get("source_title") or ""),
+                    "account_name": str(ctx.get("account_name") or ""),
+                    "note": str(ctx.get("note") or ""),
+                    "claimed_by": str(ctx.get("claimed_by") or ""),
+                    "claim_time": supervisor_card.riyadh_dt(
+                        ctx.get("claimed_at_ts")),
+                }
+                await event.respond(
+                    "📤 تصدير الطلب (بلا بيانات حساسة):\n"
+                    + _json.dumps(payload_out, ensure_ascii=False, indent=1))
+                await db.record_supervisor_event(
+                    tid, "export", actor=actor, actor_id=actor_id)
+                _gus().inc("supervisor_cb_ok")
+                await event.answer()
+                return
+
+            # ── ردود جاهزة (بتأكيد قبل الإرسال) ──
+            if action == supervisor_card.ACT_CANNED_GO:
+                import time as _t
+                try:
+                    idx = int(key or 0)
+                except Exception:
+                    idx = -1
+                if not (0 <= idx < len(supervisor_card.CANNED_REPLIES)):
+                    _gus().inc("supervisor_cb_denied")
+                    await event.answer("خيار غير معروف", alert=True)
+                    return
+                chat_key = int(getattr(event, "chat_id", 0) or 0)
+                pend = self._canned_pending.get(chat_key)
+                if (not pend or pend.get("task_id") != tid
+                        or pend.get("idx") != idx
+                        or _t.time() - float(pend.get("at") or 0) > 120):
+                    # الضغطة الأولى = طلب تأكيد (مواصفة: بتأكيد قبل الإرسال)
+                    self._canned_pending[chat_key] = {
+                        "task_id": tid, "idx": idx, "at": _t.time()}
+                    _gus().inc("supervisor_cb_ok")
+                    await event.answer(
+                        "⚠️ اضغط الزر نفسه مرة أخرى لتأكيد إرسال الرد الجاهز",
+                        alert=True)
+                    return
+                self._canned_pending.pop(chat_key, None)
+                text_r = supervisor_card.CANNED_REPLIES[idx]
+                try:
+                    sid = int(task.get("sender_id") or 0)
+                except Exception:
+                    sid = 0
+                abot = getattr(self, "admin_bot_ref", None)
+                if sid <= 0 or abot is None or not getattr(abot, "enabled", False):
+                    _gus().inc("supervisor_cb_errors")
+                    await event.answer(
+                        "الإرسال عبر البوت غير متاح حالياً", alert=True)
+                    return
+                ok_s, _, reason_s = await abot.send_plain(text_r, sid)
+                await db.record_supervisor_event(
+                    tid, "canned_reply", actor=actor, actor_id=actor_id,
+                    detail=f"idx={idx} ok={ok_s}")
+                _gus().inc("supervisor_cb_ok")
+                if ok_s:
+                    await event.answer("📨 أُرسل الرد الجاهز للمرسل", alert=True)
+                else:
+                    # مواصفة: فشل 403 — لم يبدأ المرسل البوت — يُسجل بصدق
+                    await event.answer(
+                        f"تعذر الإرسال للمرسل ({'لم يبدأ البوت — 403' if '403' in str(reason_s) else 'خطأ'})",
+                        alert=True)
                 return
 
             # إجراء غير معروف — رفض صادق (أزرار قديمة/مصنوعة)
