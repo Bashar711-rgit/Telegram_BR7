@@ -1347,6 +1347,18 @@ def _supervisor_card_html_from_ctx(
             return None
         from supervisor_card import admin_card_html, request_code
         c = dict(ctx)
+        # ══ v18.7.0: إثراء الأداء — لقطة تتبع التقاط ← تنبيه (فشل-آمن):
+        # p50/p90 من alert_latency (تُملأ عند كل إرسال تنبيه ناجح). غياب
+        # العينات يحذف سطر ⚡ من البطاقة كلياً — لا أرقام مُختلقة.
+        try:
+            _snap = alert_latency.snapshot()
+            _tot = _snap.get("total_lag_ms") or {}
+            if _tot.get("p50") is not None:
+                c["perf_total_p50_ms"] = _tot.get("p50")
+            if _tot.get("p90") is not None:
+                c["perf_total_p90_ms"] = _tot.get("p90")
+        except Exception:
+            pass
         an = analysis if isinstance(analysis, dict) else {}
         subject = str(c.get("subject") or an.get("subject") or "").strip()
         type_tag = str(c.get("type_tag") or an.get("type_tag") or "").strip()

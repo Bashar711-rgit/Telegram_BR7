@@ -1,7 +1,7 @@
 # ================================================================
-# render.yaml – Telegram Bot v18.6.0 (HARDENED EDITION)
+# render.yaml – Telegram Bot v18.7.0 (HARDENED EDITION)
 # Compatible with:
-#   main.py v18.6.0 | config.py v18.6.0 (BOT_VERSION) | database.py v14.5.1
+#   main.py v18.7.0 | config.py v18.7.0 (BOT_VERSION) | database.py v14.5.1
 #   monitors.py v15.6.0 | filter_engine.py v14.5.1 | alert_ui.py v14.5.1
 #   keywords.json v16.0.0
 #

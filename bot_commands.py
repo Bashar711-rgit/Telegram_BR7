@@ -566,6 +566,29 @@ class CommandRouter:
         # الصيانة
         maint = "🔧 مفعّل" if await get_maintenance_mode(db) else "✅ لا"
         lines.append(f"🔧 وضع الصيانة: {maint}")
+        # ⚡ الأداء (v18.7.0) — لقطة التقاط ← تنبيه (فشل-آمن)
+        try:
+            from monitors import alert_latency as _al
+            _tot = (_al.snapshot().get("total_lag_ms") or {})
+            if _tot:
+                lines.append(
+                    f"⚡ الأداء: وسيط {int(_tot.get('p50') or 0)}ms · "
+                    f"p90 {int(_tot.get('p90') or 0)}ms (التقاط ← تنبيه)"
+                )
+        except Exception:
+            pass
+        # 🎛 رابط لوحة التحكم (v18.7.0) — من RENDER_EXTERNAL_URL حصراً
+        try:
+            from config import CFG as _cfg
+            _base = str(getattr(_cfg, "RENDER_EXTERNAL_URL", "") or "").strip().rstrip("/")
+        except Exception:
+            _base = ""
+        if _base.startswith("https://") and " " not in _base:
+            lines.append(
+                f"\n🎛 لوحة التحكم: <a href=\"{esc(_base)}/admin\">فتح اللوحة (/admin)</a>"
+            )
+        else:
+            lines.append("\n🎛 لوحة التحكم: — (RENDER_EXTERNAL_URL غير مضبوط)")
         # توجيه
         lines.append(
             "\n<b>اختصارات:</b> <code>/status</code> · <code>/health</code> · "
@@ -635,6 +658,29 @@ class CommandRouter:
         except Exception:
             pass
         lines.append(f"🗄 قاعدة البيانات: {'✅ سليمة' if db.db_healthy else '⚠️'}")
+        # ══ ⚡ قسم الأداء (v18.7.0) — من تتبع alert_latency الفعلي ══
+        try:
+            from monitors import alert_latency as _al
+            _snap = _al.snapshot()
+            _recv = _snap.get("receive_lag_ms") or {}
+            _tot = _snap.get("total_lag_ms") or {}
+            if _tot:
+                lines.append(f"\n⚡ <b>الأداء (التقاط ← تنبيه)</b> — {_snap.get('samples', 0)} عينة:")
+                lines.append(
+                    f"• وسيط: {int(_tot.get('p50') or 0)}ms · "
+                    f"p90: {int(_tot.get('p90') or 0)}ms · "
+                    f"p99: {int(_tot.get('p99') or 0)}ms"
+                )
+                if _recv:
+                    lines.append(
+                        f"• تأخر الاستقبال من تيليجرام: وسيط {int(_recv.get('p50') or 0)}ms · "
+                        f"p90: {int(_recv.get('p90') or 0)}ms"
+                    )
+            _age = _snap.get("last_alert_age_s")
+            if _age is not None:
+                lines.append(f"• آخر تنبيه أُرسل: قبل {int(_age)}ث")
+        except Exception:
+            pass
         return "\n".join(lines)
 
     async def cmd_logs(self, args: str) -> str:

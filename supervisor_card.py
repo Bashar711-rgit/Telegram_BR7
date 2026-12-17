@@ -24,10 +24,13 @@ supervisor_card.py — بطاقتا التنبيه (v18.4.0 — التوزيع �
       🕒 أول ظهور: قبل 9 أيام · 🔁 مكرر: لا
       📂 واجب/محاسبة · ثقة 92%
       📍 المصدر: «اسم القروب» · حساب #3
+      ⚡ الأداء: وسيط 123ms · p90 456ms (التقاط ← تنبيه)   [v18.7.0 — اختياري]
+      🕐 الوصول: 2026-12-17 16:03 بتوقيت الرياض            [v18.7.0 — اختياري]
       ━━━━━━━━━━━━━━━
       💬 نص الرسالة…
       🔑 كلمات: …   🎯 النية: …
       📝 الملاحظة: —   🔒 المستلم: —   🕓 الاستلام: 2026-12-16 14:03
+      [ 🎛 لوحة التحكم ]                                    [v18.7.0 — اختياري]
   الحقل بلا بيانات يُكتب «—» أو يُحذف — لا قيم مُختلقة. الأوقات بتوقيت
   الرياض (UTC+3 ثابت — لا توقيت صيفي).
 
@@ -52,6 +55,7 @@ supervisor_card.py — بطاقتا التنبيه (v18.4.0 — التوزيع �
 from __future__ import annotations
 
 import html as _html
+import time
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -535,6 +539,30 @@ def admin_card_html(ctx: Dict[str, Any]) -> str:
         pass
     line_cat = " · ".join(parts_cat)
 
+    # ⚡ الأداء (v18.7.0): لقطة زمن التقاط ← تنبيه من تتبع alert_latency
+    # (p50/p90 لآخر 2000 تنبيه) — تُمررها الوحدات المستدعية في السياق؛
+    # غيابها يحذف السطر كلياً (لا أرقام مُختلقة). القيم بالميلي ثانية.
+    parts_perf: List[str] = []
+    for _pk, _pl in (("perf_total_p50_ms", "وسيط"), ("perf_total_p90_ms", "p90")):
+        try:
+            _pv = float(c.get(_pk))
+            if _pv > 0:
+                parts_perf.append(f"{_pl} {int(round(_pv))}ms")
+        except Exception:
+            pass
+    line_perf = ("⚡ الأداء: " + " · ".join(parts_perf) + " (التقاط ← تنبيه)") \
+        if parts_perf else ""
+
+    # 🕐 الوصول (v18.7.0): الوقت المطلق لاستلام الرسالة بتوقيت الرياض —
+    # مشتق صدقاً من عمر الطلب (age_s)؛ غياب age_s يحذف السطر.
+    line_arrival = ""
+    try:
+        _age = float(c.get("age_s"))
+        if _age >= 0:
+            line_arrival = f"🕐 الوصول: {riyadh_dt(time.time() - _age)} بتوقيت الرياض"
+    except Exception:
+        pass
+
     # 📍 المصدر
     parts_src: List[str] = []
     src_title = str(c.get("source_title") or "").strip()
@@ -587,6 +615,10 @@ def admin_card_html(ctx: Dict[str, Any]) -> str:
         lines.append(line_cat)
     if line_src:
         lines.append(line_src)
+    if line_perf:
+        lines.append(line_perf)
+    if line_arrival:
+        lines.append(line_arrival)
     lines.append(_SEP)
     lines.append(line_body)
     if line_kw:
@@ -647,6 +679,22 @@ def _contact_view_row(links: Optional[Dict[str, Any]], task_id: int) -> List[Dic
     if isinstance(view, dict) and view.get("url") and str(view.get("text") or "").strip():
         row.append(_url_btn(view["text"], view["url"]))
     return row
+
+
+def _dashboard_btn_row() -> List[List[Dict[str, Any]]]:
+    """صف [ 🎛 لوحة التحكم ] (v18.7.0) — رابط حقيقي حصراً.
+
+    المصدر: RENDER_EXTERNAL_URL من config (Render تحقنه تلقائياً).
+    غيابه أو شكله غير الآمن = قائمة فارغة (لا زر — لا اختراع).
+    """
+    try:
+        from config import CFG as _cfg
+        base = str(getattr(_cfg, "RENDER_EXTERNAL_URL", "") or "").strip().rstrip("/")
+    except Exception:
+        return []
+    if not base or not base.startswith("https://") or " " in base:
+        return []
+    return [[_url_btn("🎛 لوحة التحكم", base + "/admin")]]
 
 
 def supervisor_rows(
@@ -747,12 +795,14 @@ def supervisor_rows(
         rows.append([_btn("📋 السجل", ACT_LOG, tid),
                      _btn("🏷 تصنيف المرسل", ACT_CLASSIFY_MENU, tid)])
         rows.append([_btn("⚙️ متقدم", ACT_ADV_MENU, tid)])
+        rows.extend(_dashboard_btn_row())
         return rows
 
     if state in (STATE_REJECTED, STATE_CLOSED):
         rows.append([_btn("📋 السجل", ACT_LOG, tid),
                      _btn("🏷 تصنيف المرسل", ACT_CLASSIFY_MENU, tid)])
         rows.append([_btn("⚙️ متقدم", ACT_ADV_MENU, tid)])
+        rows.extend(_dashboard_btn_row())
         return rows
 
     # الحالات النشطة (new/claimed/deferred) — الصفوف الكاملة
@@ -767,6 +817,7 @@ def supervisor_rows(
         _btn("📋 السجل", ACT_LOG, tid),
     ])
     rows.append([_btn("⚙️ متقدم", ACT_ADV_MENU, tid)])
+    rows.extend(_dashboard_btn_row())
     return rows
 
 
