@@ -276,6 +276,27 @@ services:
       - key: ACTIVITY_ADMIN_ALERT_COOLDOWN_SECONDS
         value: "600"
 
+      # ════════════════════════════════════════════════════════════
+      # v17.8 محوّل تنبيهات بوتات الطلبات الثلاثة (S-bot / Engazz / طلبات)
+      # أي رسالة تصل من أحد هذه البوتات إلى أي حساب مراقَب تُنقل فوراً
+      # إلى قناة التنبيهات — خارج طابور الفلترة.
+      # BOTS_RELAY_BOTS يدعم: id:123456 / @username / اسم عرض — مفصولة بفواصل.
+      # BOTS_RELAY_CHANNEL_ID=0 → قناة التنبيهات الافتراضية TARGET_GROUP_ID.
+      # BOTS_RELAY_DEDUP_TTL_SECONDS يكتم تكرار نفس نص البوت عبر الحسابات.
+      # ════════════════════════════════════════════════════════════
+      - key: BOTS_RELAY_ENABLED
+        value: "true"
+      - key: BOTS_RELAY_BOTS
+        value: "S-bot,Engazz,طلبات"
+      - key: BOTS_RELAY_CHANNEL_ID
+        value: "0"
+      - key: BOTS_RELAY_DEDUP_TTL_SECONDS
+        value: "120"
+      - key: BOTS_RELAY_SKIP_PIPELINE
+        value: "true"
+      - key: BOTS_RELAY_SILENT
+        value: "false"
+
       - key: CLEANUP_INTERVAL
         value: "86400"
 

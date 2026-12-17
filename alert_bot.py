@@ -1488,6 +1488,61 @@ class AlertBot:
             self.last_error = reason
             return False, reason
 
+    async def send_bots_relay_card(
+        self,
+        html_text: str,
+        button: Optional[Tuple[str, str]] = None,
+        chat_id: Optional[int] = None,
+        silent: bool = False,
+    ) -> Tuple[bool, str]:
+        """v18.6 محوّل بوتات الطلبات: بطاقة HTML (بزر اختياري) إلى قناة التنبيهات.
+
+        رسالة واحدة بلا إعادة محاولة داخلية — الإعادات مسؤولية المستدعي
+        (_relay_send_with_retry في monitors.py). يعيد (ok, reason) ولا يرمي
+        استثناءات، ويحدّث last_error عند الفشل. الزر المعطوب لا يمنع
+        إرسال البطاقة نفسها.
+        """
+        if not self.enabled:
+            return False, "no_alert_bot_token"
+        try:
+            target = int(chat_id) if chat_id else self.chat_id
+        except Exception:
+            target = 0
+        if not target:
+            return False, "no_target_chat"
+        payload: Dict[str, Any] = {
+            "chat_id": target,
+            "text": str(html_text or "").strip()[:4000] or "\u200f",
+            "parse_mode": "HTML",
+            "disable_notification": bool(silent),
+            "link_preview_options": {"is_disabled": True},
+        }
+        try:
+            if button and len(button) >= 2 and str(button[0]).strip() and str(button[1]).strip():
+                payload["reply_markup"] = {
+                    "inline_keyboard": [
+                        [{"text": str(button[0])[:64], "url": str(button[1])}]
+                    ]
+                }
+        except Exception:
+            pass  # زر معطوب لا يمنع البطاقة
+        try:
+            status, body = await self._post("sendMessage", payload)
+            if status == 200 and isinstance(body, dict) and body.get("ok"):
+                return True, "ok"
+            desc = ""
+            try:
+                desc = str(body.get("description") or "")[:120]
+            except Exception:
+                pass
+            reason = f"http_{status}:{desc}" if desc else f"http_{status}"
+            self.last_error = reason
+            return False, reason
+        except Exception as e:
+            reason = f"{type(e).__name__}: {str(e)[:120]}"
+            self.last_error = reason
+            return False, reason
+
     async def get_me(self) -> Optional[Dict[str, Any]]:
         """getMe — يتحقق من صلاحية التوكن ويخزّن هوية البوت (id/username)."""
         if not self.token:

@@ -68,7 +68,7 @@ from message_context import (  # noqa: E402
     is_forbidden_identity_name as _mc_forbidden_identity,
 )
 
-__version__ = "18.5.0"  # موحّدة مع BOT_VERSION — بطاقة التنبيه — قناة المشرفين (آخر تغيير خوارزمي للوحدة: v16.5.0)
+__version__ = "18.6.0"  # موحّدة مع BOT_VERSION — بطاقة التنبيه — قناة المشرفين (آخر تغيير خوارزمي للوحدة: v16.5.0)
 
 _TG_URL = "https://t.me/"
 

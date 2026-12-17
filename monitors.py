@@ -145,12 +145,14 @@ and documented FOLLOW-UP items for other files.
 """
 from __future__ import annotations
 import asyncio
+import html
 import json
 import os
 import re
 import secrets
 import time
 from collections import defaultdict, deque, OrderedDict
+from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Set
 from cachetools import LRUCache, TTLCache
 from loguru import logger
@@ -323,6 +325,193 @@ def event_sender_gate(sender_id, sender=None, chat_id=None) -> bool:
         if sender is not None and bool(getattr(sender, "bot", False)):
             return True
     return False
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# ══ v18.6 محوّل تنبيهات بوتات الطلبات الثلاثة (طلب المالك — «اريده ايضا
+#    يحول تنبيهات هذه البوتات الثلاثه قناة التنبيهات فور وصولها») ══
+# البوتات الثلاثة المسمّاة في رسالة النشاط «انظر : بوت Engazz - S-bot -
+# طلبات» تُراقَب الآن مباشرة: أي رسالة تصل من أحدها إلى أي حساب مراقَب
+# تُبنى بطاقتها وتُرسل فوراً إلى قناة التنبيهات عبر AlertBot (Bot API) —
+# خارج طابور الفلترة كلياً. كل الدوال هنا بلا I/O وقابلة للاختبار
+# الوحدوي، وفشل المحوّل لا يمسّ مسار التنبيهات الأساسي إطلاقاً (فشل-آمن).
+# ═══════════════════════════════════════════════════════════════════════
+
+_RIYADH_TZ = timezone(timedelta(hours=3))  # الرياض: UTC+3 بلا توقيت صيفي
+_BOTS_RELAY_TEXT_MAX = 3000               # اقتطاع نص الرسالة في البطاقة
+_BOTS_RELAY_DEDUP_MAX = 4096              # سقف ذاكرة الكتم قبل التنظيف
+_BOTS_RELAY_DEDUP: Dict[Tuple[int, str], float] = {}
+
+# علامات الاتجاه/العرض + محارف لا تُرى — نفس فكرة تطبيع is_activity_message
+_RELAY_ZW_RE = re.compile(r"[\u200b\u200c\u200d\u200e\u200f\u2066-\u2069\ufeff]")
+
+
+def normalize_relay_name(value) -> str:
+    """تطبيع اسم عرض/يوزر للمطابقة: بلا علامات اتجاه، بلا حالة، بلا مسافات زائدة."""
+    try:
+        s = _RELAY_ZW_RE.sub("", str(value or ""))
+    except Exception:
+        return ""
+    return s.replace("\u00a0", " ").strip().lower()
+
+
+def parse_bots_relay_spec(raw) -> Dict[str, Set[str]]:
+    """يفكّ قائمة البوتات المراقَبة من BOTS_RELAY_BOTS إلى ثلاث مجموعات مطابقة.
+
+    الصيغ المدعومة لكل عنصر (الفاصلة «,» فاصلة):
+      * id:123456   → مطابقة بالمعرّف الرقمي مباشرة (>0 فقط)
+      * @username   → مطابقة بيوزر البوت حصراً (تُخزّن بلا @ وبلا حالة)
+      * اسم عرض     → يُطابق first_name/title بعد التطبيع؛ والكلمة اللاتينية
+                      الصرفة (بلا @) تُضاف أيضاً لليوزرات — قبول الصيغتين.
+    قائمة فارغة أو None → مواصفة فارغة (المحوّل لا يطابق شيئاً — فشل-آمن).
+    """
+    ids: Set[str] = set()
+    usernames: Set[str] = set()
+    names: Set[str] = set()
+    for token in str(raw or "").split(","):
+        t = token.strip()
+        if not t:
+            continue
+        low = t.lower()
+        if low.startswith("id:"):
+            tid = t[3:].strip().lstrip("@")
+            if tid.isdigit() and int(tid) > 0:
+                ids.add(str(int(tid)))
+            continue
+        u = t.lstrip("@").strip() if t.startswith("@") else ""
+        if u and re.fullmatch(r"[A-Za-z0-9_]{2,64}", u):
+            usernames.add(u.lower())
+            continue
+        n = normalize_relay_name(t)
+        if n:
+            names.add(n)
+            # الكلمة اللاتينية الصرفة قد تكون يوزراً بلا @ — قَبِل الصيغتين
+            if re.fullmatch(r"[A-Za-z0-9_]{2,64}", n):
+                usernames.add(n)
+    return {"ids": ids, "usernames": usernames, "names": names}
+
+
+_BOTS_RELAY_SPEC: Optional[Tuple[str, Dict[str, Set[str]]]] = None
+
+
+def _bots_relay_spec() -> Dict[str, Set[str]]:
+    """مواصفة البوتات المراقَبة مع كاش مربوط بنص env (تغيير CFG يُحدّث الكاش)."""
+    global _BOTS_RELAY_SPEC
+    raw = str(getattr(CFG, "BOTS_RELAY_BOTS", "") or "")
+    cached = _BOTS_RELAY_SPEC
+    if cached is not None and cached[0] == raw:
+        return cached[1]
+    spec = parse_bots_relay_spec(raw)
+    _BOTS_RELAY_SPEC = (raw, spec)
+    return spec
+
+
+def bots_relay_match(sender, sender_id) -> Optional[str]:
+    """هل هذا المرسل أحد بوتات الطلبات المراقَبة؟ يعيد وسم البوت أو None.
+
+    ترتيب المطابقة: المعرف الرقمي ← اليوزر ← اسم العرض. بلا I/O وبلا
+    استثناءات — None عند أي شك (فشل-آمن نحو عدم التحويل).
+    """
+    if not bool(getattr(CFG, "BOTS_RELAY_ENABLED", True)):
+        return None
+    spec = _bots_relay_spec()
+    if not (spec["ids"] or spec["usernames"] or spec["names"]):
+        return None
+    try:
+        sid = int(sender_id or 0)
+    except Exception:
+        sid = 0
+    if sid > 0 and str(sid) in spec["ids"]:
+        return f"id:{sid}"
+    if sender is None:
+        return None
+    u = str(getattr(sender, "username", "") or "").strip().lstrip("@").lower()
+    if u and u in spec["usernames"]:
+        return f"@{u}"
+    raw_name = getattr(sender, "first_name", None) or getattr(sender, "title", None)
+    n = normalize_relay_name(raw_name)
+    if n and n in spec["names"]:
+        return str(raw_name) if raw_name else n
+    return None
+
+
+def bots_relay_dedup_check(bot_id, text_norm: str, ttl_seconds: int, now: Optional[float] = None) -> bool:
+    """كتم التكرار الفوري للمحوّل — True يعني «مكرر، سُكِت».
+
+    المفتاح = (معرّف البوت، النص المطبّع المقتطع) — يكتم نسخ البوت الواحدة
+    المتطابقة عبر حسابات المراقبة المتعددة داخل المهلة (بوتات الطلبات تبثّ
+    نفس الطلب لكل الحسابات المسجلة). ttl_seconds<=0 يعطّل الكتم. بلا قفل:
+    الكتابة ذرّية عملياً تحت GIL والوظيفة تحسين تجميلي لا عقد صحة.
+    """
+    ttl = int(ttl_seconds or 0)
+    if ttl <= 0:
+        return False
+    ts = float(now if now is not None else time.time())
+    try:
+        bid = int(bot_id or 0)
+    except Exception:
+        bid = 0
+    key = (bid, str(text_norm or "")[:512])
+    last = _BOTS_RELAY_DEDUP.get(key)
+    if last is not None and (ts - last) < ttl:
+        return True
+    _BOTS_RELAY_DEDUP[key] = ts
+    if len(_BOTS_RELAY_DEDUP) > _BOTS_RELAY_DEDUP_MAX:
+        cutoff = ts - ttl
+        for k in [k for k, v in _BOTS_RELAY_DEDUP.items() if v < cutoff]:
+            _BOTS_RELAY_DEDUP.pop(k, None)
+        # ما زال فوق السقف → أسقط الأقدم حتى تحت السقف (المكتوم النشط يبقى)
+        if len(_BOTS_RELAY_DEDUP) > _BOTS_RELAY_DEDUP_MAX:
+            overflow = len(_BOTS_RELAY_DEDUP) - _BOTS_RELAY_DEDUP_MAX
+            for k, _ in sorted(_BOTS_RELAY_DEDUP.items(), key=lambda kv: kv[1])[:overflow]:
+                _BOTS_RELAY_DEDUP.pop(k, None)
+    return False
+
+
+def riyadh_time_str(ts: Optional[float] = None) -> str:
+    """ساعة الرياض (UTC+3) بصيغة HH:MM:SS — بلا اعتماد tzdata خارجي."""
+    try:
+        if ts is None:
+            dt = datetime.now(tz=_RIYADH_TZ)
+        else:
+            dt = datetime.fromtimestamp(float(ts), tz=_RIYADH_TZ)
+        return dt.strftime("%H:%M:%S")
+    except Exception:
+        return "--:--:--"
+
+
+def build_bots_relay_card_html(
+    bot_label: str,
+    bot_username: str,
+    text: str,
+    account_name: str,
+    msg_ts: Optional[float] = None,
+) -> str:
+    """بناء بطاقة التحويل الفوري (HTML) — بلا I/O، هروب كامل، اقتطاع «…».
+
+    البطاقة: سطر الترويسة (اسم البوت + رابط اليوزر إن وجد) ثم نص الرسالة
+    بين فاصلين، ثم سطر الختام (وقت الرياض + الحساب المستقبِل). النص الفارغ
+    يظهر كـ «—» بلا اختلاق، والهروب HTML يمنع أي حقن من نص البوت.
+    """
+    label = html.escape(str(bot_label or "بوت").strip()[:64] or "بوت")
+    head = f"\U0001F916 <b>تنبيه فوري من بوت:</b> {label}"
+    u = str(bot_username or "").strip().lstrip("@")
+    if u and _nav_valid_username(u):
+        head += f' — <a href="https://t.me/{u}">@{html.escape(u)}</a>'
+    t = html.escape(str(text or "").strip())
+    if not t:
+        t = "—"
+    if len(t) > _BOTS_RELAY_TEXT_MAX:
+        t = t[:_BOTS_RELAY_TEXT_MAX] + "…"
+    hhmm = riyadh_time_str(msg_ts)
+    acc = html.escape(str(account_name or "").strip()[:48] or "—")
+    return (
+        f"{head}\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"نص الرسالة:\n{t}\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"\U0001F550 {hhmm} بتوقيت الرياض · الحساب المستقبِل: {acc}"
+    )
 
 
 _ALERT_CARD_HEADER = "المرسل:"
@@ -1215,6 +1404,7 @@ class EnhancedAccountMonitor:
             "connect_attempts": 0, "reconnect_attempts": 0,
             "accepted": 0, "reviewed": 0, "ignored": 0, "avg_confidence": 0.0, "total_confidence": 0.0, "decisions_count": 0,
             "queue_insert_failed": 0, "queue_backpressure": 0,
+            "bots_relay_sent": 0, "bots_relay_failed": 0, "bots_relay_deduped": 0,  # v18.6
         }
         self._stats_lock = asyncio.Lock()
         self._entity_cache: TTLCache = TTLCache(maxsize=CFG.ENTITY_CACHE_MAX_SIZE, ttl=600)
@@ -1253,6 +1443,103 @@ class EnhancedAccountMonitor:
         self._v176_topic_seen: Set[Tuple[int, int]] = set()
 
     def set_bot(self, bot: Any) -> None: self._bot_ref = bot
+
+    # ══ v18.6 محوّل بوتات الطلبات: مسار الإرسال الفوري (خارج الطابور) ══
+
+    def _alert_bot_ref(self):
+        """مرجع AlertBot من EnhancedTelegramBot — بلا استثناءات، None عند الغياب."""
+        br = getattr(self, "_bot_ref", None)
+        return getattr(br, "alert_bot", None) if br is not None else None
+
+    async def _relay_send_with_retry(
+        self, html_text: str, button: Optional[Tuple[str, str]], chat_id: int
+    ) -> Tuple[bool, str]:
+        """إرسال بطاقة التحويل مع 3 محاولات (backoff 0s/0.8s/2s) — بلا رمي استثناءات.
+
+        الإعادات هنا (لا داخل AlertBot) كي تبقى send_bots_relay_card بسيطة
+        أحادية المحاولة مثل send_plain. الفشل الثلاثي يعيد (False, آخر سبب).
+        """
+        ab = self._alert_bot_ref()
+        if ab is None or not bool(getattr(ab, "enabled", False)):
+            return False, "no_alert_bot"
+        delays = (0.0, 0.8, 2.0)
+        reason = "unknown"
+        silent = bool(getattr(CFG, "BOTS_RELAY_SILENT", False))
+        for d in delays:
+            if d:
+                await asyncio.sleep(d)
+            try:
+                ok, reason = await ab.send_bots_relay_card(
+                    html_text, button=button, chat_id=chat_id, silent=silent
+                )
+            except Exception as e:
+                reason = f"{type(e).__name__}: {str(e)[:120]}"
+                ok = False
+            if ok:
+                return True, reason
+        return False, reason
+
+    async def _relay_bot_message(self, bot_label: str, event) -> None:
+        """تحويل رسالة بوت مراقَب إلى قناة التنبيهات فوراً — فشل-آمن بالكامل.
+
+        المسار: استخراج النص/اليوزر/الوقت ← كتم التكرار العابر للحسابات ←
+        بناء البطاقة ← إرسال بإعادات ← عدّادات. أي خطأ غير متوقع يُبتلع
+        ويُعدّ — لا يرتقي أبداً إلى المعالج الأصلي.
+        """
+        try:
+            sender = getattr(event, "sender", None)
+            sender_id = int(getattr(event, "sender_id", 0) or 0)
+            msg = getattr(event, "message", None)
+            text = str(
+                getattr(msg, "message", "") or getattr(event, "raw_text", "") or ""
+            ).strip()
+            if not text:
+                text = "📎 رسالة وسائط بلا نص"
+            username = str(getattr(sender, "username", "") or "").strip().lstrip("@")
+            msg_ts: Optional[float] = None
+            try:
+                _d = getattr(msg, "date", None)
+                msg_ts = _d.timestamp() if _d else None
+            except Exception:
+                msg_ts = None
+            # مفتاح مكرر فريد للبوت حتى بلا sender_id (مطابقة باسم عرض)
+            _bot_key = sender_id
+            if not _bot_key:
+                try:
+                    _bot_key = abs(hash(str(bot_label))) % 10_000_000
+                except Exception:
+                    _bot_key = 0
+            ttl = int(getattr(CFG, "BOTS_RELAY_DEDUP_TTL_SECONDS", 120) or 0)
+            if bots_relay_dedup_check(_bot_key, normalize_relay_name(text), ttl):
+                await self._inc_stat("bots_relay_deduped")
+                return
+            html_card = build_bots_relay_card_html(
+                bot_label, username, text, str(self.account.get("name", "")), msg_ts
+            )
+            button = ("محادثة البوت", f"https://t.me/{username}") if username else None
+            chat_id = int(getattr(CFG, "BOTS_RELAY_CHANNEL_ID", 0) or 0)
+            ok, reason = await self._relay_send_with_retry(html_card, button, chat_id)
+            if ok:
+                await self._inc_stat("bots_relay_sent")
+                logger.info(
+                    f"\U0001F916 bots_relay [{self.account['name']}] ← {bot_label} "
+                    f"(msg={getattr(msg, 'id', 0)}) → قناة التنبيهات"
+                )
+            else:
+                await self._inc_stat("bots_relay_failed")
+                logger.warning(
+                    f"bots_relay send failed [{self.account['name']}] ← {bot_label}: {reason}"
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            try:
+                await self._inc_stat("bots_relay_failed")
+            except Exception:
+                pass
+            logger.debug(
+                f"bots_relay error [{self.account['name']}]: {type(e).__name__}: {str(e)[:120]}"
+            )
 
     async def _inc_stat(self, name: str, delta: int = 1):
         async with self._stats_lock:
@@ -1629,6 +1916,36 @@ class EnhancedAccountMonitor:
                         self._stats["bot_messages_captured"] = self._stats.get("bot_messages_captured", 0) + 1
                 except Exception:
                     pass
+                # ══ v18.6 (طلب المالك — «يحول تنبيهات البوتات الثلاثة فور وصولها») ══
+                # محوّل فوري خارج الطابور: رسائل S-bot/Engazz/طلبات تُبنى بطاقتها
+                # وتُرسل إلى قناة التنبيهات لحظة الوصول عبر AlertBot — بلا انتظار
+                # طابور ولا كلمات مفتاحية. يعمل حتى مع CAPTURE_FROM_BOTS=false
+                # (ميزة مستقلة)، والرسالة المحوَّلة لا تدخل الطابور (منع تكرار
+                # البطاقة نفسها في القناة). الطوارئ الجديدة (catch_up) لا تُحوَّل.
+                try:
+                    _relay_label = bots_relay_match(
+                        event.sender, getattr(event, "sender_id", 0)
+                    )
+                except Exception:
+                    _relay_label = None
+                if _relay_label:
+                    _relay_msg = event.message
+                    _relay_date = getattr(_relay_msg, "date", None)
+                    _relay_fresh = (
+                        not _relay_date
+                        or self.started_at <= 0
+                        or _relay_date.timestamp() >= self.started_at - 5
+                    )
+                    if _relay_fresh:
+                        spawn_bg(
+                            self._relay_bot_message(_relay_label, event),
+                            name=f"bots_relay_{self.account['name']}_{getattr(_relay_msg, 'id', 0)}",
+                        )
+                        if bool(getattr(CFG, "BOTS_RELAY_SKIP_PIPELINE", True)):
+                            processing_time = (time.perf_counter() - start_time) * 1000
+                            await self._update_avg_time(processing_time)
+                            await self._inc_stat("messages_processed")
+                            return
                 if not bool(getattr(CFG, "CAPTURE_FROM_BOTS", True)):
                     # بديل التبديل اليدوي: استعادة سلوك التجاهل القديم
                     # بلا نشر جديد (CAPTURE_FROM_BOTS=false).

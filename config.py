@@ -813,6 +813,27 @@ class _ConfigData:
     # ما دامت الحالة مستمرة بلا تغيّرseverity.
     ACTIVITY_MEMORY_ALERT_REMINDER_SECONDS: int
 
+    # ═══════════════════════════════════════════════════════════════
+    # ── v17.8 محوّل تنبيهات بوتات الطلبات الثلاثة (S-bot / Engazz / طلبات) ──
+    # طلب المالك: «اريده ايضا يحول تنبيهات هذه البوتات الثلاثه قناة
+    # التنبيهات فور وصولها». أي رسالة تصل من أحد هذه البوتات إلى أي
+    # حساب مراقَب تُنقل فوراً إلى قناة التنبيهات — خارج طابور الفلترة
+    # كلياً (بلا كلمات مفتاحية ولا انتظار صف).
+    # BOTS_RELAY_BOTS: قائمة مفصولة بفواصل، كل عنصر يدعم:
+    #   id:123456   → مطابقة بالمعرّف الرقمي مباشرة
+    #   @username   → مطابقة بيوزر البوت (بلا حساسية حالة)
+    #   اسم عرض     → مطابقة بـ first_name/title (تطبيع عربي بلا حساسية حالة)
+    # BOTS_RELAY_CHANNEL_ID: وجهة التحويل (0 = قناة التنبيهات الافتراضية
+    #   TARGET_GROUP_ID). BOTS_RELAY_SKIP_PIPELINE=true يمنع التكرار:
+    #   الرسالة المحوَّلة لا تدخل طابور الفلترة أصلاً. BOTS_RELAY_DEDUP_TTL
+    #   يكتم تكرار نفس نص البوت عبر الحسابات المتعددة داخل المهلة.
+    BOTS_RELAY_ENABLED: bool
+    BOTS_RELAY_BOTS: str
+    BOTS_RELAY_CHANNEL_ID: int
+    BOTS_RELAY_DEDUP_TTL_SECONDS: int
+    BOTS_RELAY_SKIP_PIPELINE: bool
+    BOTS_RELAY_SILENT: bool
+
 # =============================================================================
 # Config Builder v14.5.1
 # =============================================================================
@@ -1025,6 +1046,17 @@ class Config:
             act_channel = int(act_channel_raw) if act_channel_raw else 0
         except Exception:
             act_channel = 0
+
+        # v17.8: قناة محوّل بوتات الطلبات (اختيارية) — نفس نمط قناة النشاط:
+        # أي قيمة غير رقمية تُعامل كغير محددة (فشل-آمن بلا انهيار إقلاع)،
+        # و0 = التحويل إلى قناة التنبيهات الافتراضية TARGET_GROUP_ID.
+        bots_relay_channel_raw = str(
+            SecretManager.get("BOTS_RELAY_CHANNEL_ID", None, required=False) or ""
+        ).strip()
+        try:
+            bots_relay_channel = int(bots_relay_channel_raw) if bots_relay_channel_raw else 0
+        except Exception:
+            bots_relay_channel = 0
 
         log_file_raw = SecretManager.get("LOG_FILE", "bot.log", required=False)
         db_file_raw = SecretManager.get("DB_FILE", "telegram_bot.db", required=False)
@@ -1330,6 +1362,20 @@ class Config:
             ACTIVITY_MEMORY_ALERT_REMINDER_SECONDS=SecretManager.get_int(
                 "ACTIVITY_MEMORY_ALERT_REMINDER_SECONDS", 3600, required=False
             ),
+            # ══════════ v18.6 محوّل تنبيهات بوتات الطلبات الثلاثة ══════════
+            # الافتراضي = أسماء العرض الثلاثة الواردة في رسالة النشاط
+            # «انظر : بوت Engazz - S-bot - طلبات» — والمالك يستطيع استبدالها
+            # بيوزرات/معرّفات دقيقة من بيئة Render دون تعديل كود.
+            BOTS_RELAY_ENABLED=SecretManager.get_bool("BOTS_RELAY_ENABLED", True),
+            BOTS_RELAY_BOTS=SecretManager.get(
+                "BOTS_RELAY_BOTS", "S-bot,Engazz,طلبات", required=False
+            ),
+            BOTS_RELAY_CHANNEL_ID=bots_relay_channel,
+            BOTS_RELAY_DEDUP_TTL_SECONDS=SecretManager.get_int(
+                "BOTS_RELAY_DEDUP_TTL_SECONDS", 120, required=False
+            ),
+            BOTS_RELAY_SKIP_PIPELINE=SecretManager.get_bool("BOTS_RELAY_SKIP_PIPELINE", True),
+            BOTS_RELAY_SILENT=SecretManager.get_bool("BOTS_RELAY_SILENT", False),
             # ========== Prefilter ==========
             PREFILTER_ENABLED=SecretManager.get_bool("PREFILTER_ENABLED", True),
             PREFILTER_MIN_WORDS=SecretManager.get_int("PREFILTER_MIN_WORDS", 1, required=False),
@@ -1520,8 +1566,8 @@ class Config:
 #     الحدث الطازج يُسلّم متأخراً بدل إسقاطه (قتل نمط stale_dropped_
 #     queue_wait=285 أسقاط من بوت حي). فوق التشبع يبقى صمام القبول
 #     عند الالتقاط هو الحارس (تكلفة صفر كما v15.4.1).
-BOT_VERSION: Final = "18.5.0"
-BOT_CODENAME: Final = "بطاقة المشرفين (v18.3.0): المرحلة ب من التوزيع المزدوج — كل بطاقة إدارية تحمل أزرار العمل التفاعلية (استلام/تصنيف/تقييم/متقدم) بآلة حالات supervisor_tasks + callbacks خلف ADMIN_TASKS_ENABLED (فشل-آمن لا يمس مسار الأعضاء ولا المرحلة أ) على قاعدة المرحلة أ (v18.2.0): كل بطاقة طلب تُرسل لوجهتين مستقلتين (الأعضاء عبر المسار القائم حرفياً + الإدارة عبر بوت إداري مستقل خلف DUAL_ALERTS_ENABLED/ADMIN_CARD_ENABLED بفشل-آمن لا يمس مسار الأعضاء) على قاعدة النسخة المكتملة الموحّدة (v18.1.0): أزرار 100% بإيصالات كاملة + محرك تسليم V2 حي (deliver_alert/outbox ذرّي) + وصول المرسل من جذوره (link-access v17.6) + الحل اللحظي للهوية (v17.7) + اتجاه عربي RTL موحّد (v17.8) + صيغة openmessage الحصرية للمراسلة (v17.9) + حارس ذاكرة ذكي بعتبة موحّدة (v18.0.0) + إصلاحات إنتاج الجذرية الستة (v18.0.1) + خط أساس اختباري مصفّر (1552/1552 صفر فشل)"
+BOT_VERSION: Final = "18.6.0"
+BOT_CODENAME: Final = "محوّل تنبيهات بوتات الطلبات الثلاثة (v18.6.0): S-bot/Engazz/طلبات تُراقب مباشرة — أي رسالة من أحدها تُنقل لحظة الوصول إلى قناة التنبيهات خارج طابور الفلترة (مطابقة بالمعرّف/اليوزر/اسم العرض + كتم التكرار العابر للحسابات + بطاقة HTML بتوقيت الرياض وزر محادثة البوت) على قاعدة بطاقة المشرفين (v18.3.0): المرحلة ب من التوزيع المزدوج — كل بطاقة إدارية تحمل أزرار العمل التفاعلية (استلام/تصنيف/تقييم/متقدم) بآلة حالات supervisor_tasks + callbacks خلف ADMIN_TASKS_ENABLED (فشل-آمن لا يمس مسار الأعضاء ولا المرحلة أ) على قاعدة المرحلة أ (v18.2.0): كل بطاقة طلب تُرسل لوجهتين مستقلتين (الأعضاء عبر المسار القائم حرفياً + الإدارة عبر بوت إداري مستقل خلف DUAL_ALERTS_ENABLED/ADMIN_CARD_ENABLED بفشل-آمن لا يمس مسار الأعضاء) على قاعدة النسخة المكتملة الموحّدة (v18.1.0): أزرار 100% بإيصالات كاملة + محرك تسليم V2 حي (deliver_alert/outbox ذرّي) + وصول المرسل من جذوره (link-access v17.6) + الحل اللحظي للهوية (v17.7) + اتجاه عربي RTL موحّد (v17.8) + صيغة openmessage الحصرية للمراسلة (v17.9) + حارس ذاكرة ذكي بعتبة موحّدة (v18.0.0) + إصلاحات إنتاج الجذرية الستة (v18.0.1) + خط أساس اختباري مصفّر (1552/1552 صفر فشل)"
 
 # =============================================================================
 # Pre-built config instance
