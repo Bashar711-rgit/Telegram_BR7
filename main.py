@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-main.py – Enhanced Telegram Bot v14.5.1 (RENDER CLOUD EDITION, HARDENED)
+main.py – Enhanced Telegram Bot v18.6.0 (RENDER CLOUD EDITION, HARDENED)
 متوافق مع استضافة Render المجانية (Web Service) – تشغيل 24/7
-متوافق مع: monitors.py v14.5.1, config.py v14.5.1, filter_engine.py v14.5.1, database.py v14.5.1
+متوافق مع: monitors.py v15.6.0, config.py v18.6.0 (BOT_VERSION), filter_engine.py v14.5.1, database.py v14.5.1
 
 v14.5.1 — correction pass (main.py aligned with the v14.5.1 stack):
   * ACCOUNTS is used directly from config (the module-level list). The

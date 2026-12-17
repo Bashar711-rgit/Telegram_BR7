@@ -1,9 +1,9 @@
 # ================================================================
-# render.yaml – Telegram Bot v2.0 (HARDENED EDITION)
+# render.yaml – Telegram Bot v18.6.0 (HARDENED EDITION)
 # Compatible with:
-#   main.py v13.1 | config.py v13.1 | database.py v9.0
-#   monitors.py v9.7 | filter_engine.py v14.1
-#   keywords.json v15.1
+#   main.py v18.6.0 | config.py v18.6.0 (BOT_VERSION) | database.py v14.5.1
+#   monitors.py v15.6.0 | filter_engine.py v14.5.1 | alert_ui.py v14.5.1
+#   keywords.json v16.0.0
 #
 # ملاحظة أمنية: هذا الملف لا يحتوي أي أسرار.
 # جميع القيم السرية (API_HASH, SESSION_STRING, ...) تُضاف من
@@ -37,8 +37,8 @@
 #     أن المشغّل لا يتجاهل هذا الخطر بصمت.
 #
 # ────────────────────────────────────────────────────────────────
-# ملاحظة بشأن Keep-Alive (إصلاح M-07 في main.py v13.1):
-#   main.py v13.1 لا يقبل fallback إلى 127.0.0.1 كعنوان keep-alive.
+# ملاحظة بشأن Keep-Alive (إصلاح M-07 — سلوك ثابت منذ v13.1):
+#   main.py لا يقبل fallback إلى 127.0.0.1 كعنوان keep-alive (منذ v13.1).
 #   إذا لم يُضبط RENDER_EXTERNAL_URL، يُعطّل keep-alive تماماً مع
 #   تحذير واضح. Render توفر هذا المتغير تلقائياً للخدمات المدفوعة
 #   وللخدمات المجانية التي لديها custom domain. إذا لم يظهر
@@ -145,11 +145,11 @@ services:
         generateValue: true
 
       # ════════════════════════════════════════════════════════════
-      # Keep-Alive (main.py v13.1 — إصلاح M-07)
+      # Keep-Alive (سلوك ثابت منذ v13.1 — إصلاح M-07)
       # Render توفر RENDER_EXTERNAL_URL تلقائياً للخدمات المدفوعة.
       # إذا لم يظهر تلقائياً، أضفه يدوياً:
       #   مثال: https://telegram-bot.onrender.com
-      # main.py v13.1 يرفض الـ fallback إلى 127.0.0.1 — إذا لم
+      # main.py يرفض الـ fallback إلى 127.0.0.1 منذ v13.1 — إذا لم
       # يُضبط هذا المتغير، يُعطّل keep-alive مع تحذير واضح.
       # ════════════════════════════════════════════════════════════
       - key: RENDER_EXTERNAL_URL
@@ -395,7 +395,7 @@ services:
       - key: DB_PRESSURE_CHECK_EVERY
         value: "12"
 
-      # Disk monitoring thresholds — main.py v13.1 (إصلاح M-15)
+      # Disk monitoring thresholds (سلوك ثابت منذ v13.1 — إصلاح M-15)
       - key: DISK_WARN_MB
         value: "200"
       - key: DISK_CRITICAL_MB
@@ -406,7 +406,7 @@ services:
         value: "480"
 
       # ════════════════════════════════════════════════════════════
-      # Memory Monitor — main.py v13.1 (إصلاح M-01/02/03)
+      # Memory Monitor (سلوك ثابت منذ v13.1 — إصلاح M-01/02/03)
       # tracemalloc يُفعّل فقط إذا كانت DEBUG_TRACEMALLOC=true.
       # ════════════════════════════════════════════════════════════
       - key: DEBUG_TRACEMALLOC
@@ -421,7 +421,7 @@ services:
       - key: CONSECUTIVE_LEAK_THRESHOLD
         value: "2"        # عدد الدورات المتتالية قبل تفعيل GC
 
-      # Task cancellation timeout — main.py v13.1 (إصلاح M-05/16)
+      # Task cancellation timeout (سلوك ثابت منذ v13.1 — إصلاح M-05/16)
       - key: TASK_CANCEL_TIMEOUT
         value: "15"
 
