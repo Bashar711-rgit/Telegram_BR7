@@ -110,7 +110,7 @@ import time
 import tracemalloc
 from collections import deque
 from datetime import datetime, timezone
-from typing import Any, Deque, Dict, List, Optional, Set
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 # محاولة استيراد uvloop بشكل آمن (قد لا يكون مثبتاً في Pydroid 3)
 try:
@@ -637,6 +637,9 @@ class EnhancedTelegramBot:
         # خريطة (رسالة التنبيه في المجموعة الهدف → بصمة الرسالة) لدعم مسار
         # الرد البديل: رد بـ«تواصل» أو برقم 1-5 على أي تنبيه/قائمة.
         self._alert_msg_map: Dict[int, str] = {}
+        # ══ v18.5.0 (نظام الأوامر): بوابة الصيانة — كاش TTL فوق app_settings؛
+        # /maintenance on يوقف المنتج عن السحب (الأحداث تبقى في الطابور وتُعالج فور الإيقاف).
+        self._maintenance_gate: Any = None
 
     # ─── Task tracking helper (M-05 / M-16) ────────────────────────────────
     def _track_task(self, coro: Any, name: str) -> asyncio.Task:
@@ -682,6 +685,23 @@ class EnhancedTelegramBot:
             pending: list = []
             while self.is_running:
                 try:
+                    # ══ v18.5.0: بوابة الصيانة (/maintenance on) — المنتج
+                    # يتوقف عن السحب مؤقتاً؛ الأحداث تبقى في processing_queue
+                    # وتُعالج فور الإيقاف (at-least-once كما هو). كاش TTL —
+                    # قراءة DB واحدة كل 15 ثانية أثناء الصيانة، صفر عند عدمها.
+                    if self._maintenance_gate is None:
+                        try:
+                            from bot_commands import MaintenanceGate
+                            self._maintenance_gate = MaintenanceGate(self.db)
+                        except Exception:
+                            self._maintenance_gate = False  # type: ignore[assignment]
+                    if self._maintenance_gate:
+                        try:
+                            if await self._maintenance_gate.on():
+                                await asyncio.sleep(1.0)
+                                continue
+                        except Exception:
+                            pass  # فشل القراءة = مسار مفتوح (فشل-آمن)
                     if not pending:
                         pending = await self.db.pop_batch_from_queue(batch_n)
                         if not pending:
@@ -3183,6 +3203,33 @@ class EnhancedTelegramBot:
                         _ui.admin_bot_ref = getattr(self, "admin_alert_bot", None)
                     except Exception:
                         pass
+                    # ══ v18.5.0 (نظام الأوامر): سياق الأوامر الحي ══
+                    # مراجع كل الأنظمة الفرعية + عمليات حية (إعادة إرسال/
+                    # تنبيه تجريبي/نسخ يدوي/إعادة تشغيل) — أوامر البوت
+                    # تعمل فعلياً عبر عميل البوت الحي.
+                    try:
+                        from bot_commands import CommandContext
+                        _ui.commands_ctx = CommandContext(
+                            db=self.db, bot=self,
+                            alert_bot=self.alert_bot,
+                            alert_ui=_ui,
+                            admin_bot=getattr(self, "admin_alert_bot", None),
+                            ops={
+                                "resend_alert": self._cmd_op_resend_alert,
+                                "send_test_alert": self._cmd_op_send_test_alert,
+                                "run_backup": self._cmd_op_run_backup,
+                                "request_restart": self._cmd_op_request_restart,
+                            },
+                        )
+                        logger.info(
+                            "✅ سياق أوامر البوت مربوط — 50 أمراً حية "
+                            "(bot_commands v18.5.0)"
+                        )
+                    except Exception as _cmd_err:
+                        logger.warning(
+                            f"⚠️ commands ctx skipped: "
+                            f"{type(_cmd_err).__name__}: {str(_cmd_err)[:120]}"
+                        )
                 else:
                     self.alert_ui_client = None
             except Exception as _ui_err:
@@ -3290,6 +3337,14 @@ class EnhancedTelegramBot:
             )
             # v11.5.2: هوية البوت من هويّاتنا — رسائله في مجموعة الهدف لا تُراقب
             register_self_sender(self.alert_bot.bot_id)
+            # ══ v18.5.0 (نظام الأوامر): مزامنة قائمة الأوامر الرسمية عبر
+            # Bot API — مسار موازٍ لتسجيل alert_ui (Telethon). فشلها تحذير
+            # فقط؛ المسار الآخر يكمل والقائمة تُعاد في كل إقلاع.
+            try:
+                await self.alert_bot.register_commands()
+            except Exception as _reg_err:
+                logger.debug(f"register_commands skipped: "
+                             f"{type(_reg_err).__name__}")
             # ══ v15.0: الإصلاح الحدوي الفوري عند فقدان العضوية ══
             # بدل انتظار دورة الـwatchdog (60s) — كل اكتشاف لفقدان العضوية
             # (فحص استباقي قبل الإرسال أو 403 أثناء الإرسال) يطلق الإصلاح
@@ -3759,6 +3814,92 @@ class EnhancedTelegramBot:
             logger.debug(f"memory_guard stop skipped: {type(_mg_err).__name__}: {_mg_err}")
         await self.db.close()
         logger.info("✅ Shutdown complete")
+
+    # ── v18.5.0 (نظام الأوامر): العمليات الحية لأوامر البوت ───────────────
+    # يستدعيها CommandRouter عبر ctx.ops — كلها فشل-آمنة تعيد (ok, detail).
+
+    async def _cmd_op_resend_alert(self, row: Dict[str, Any]) -> Tuple[bool, str]:
+        """إعادة إرسال تنبيه محفوظ (/resend) عبر alert_bot للوجهة الافتراضية.
+
+        يبنى data من صف alerts الموثق حصراً — نفس مسار الإرسال القياسي
+        (القالب الموحد + الأزرار). لا كتابة في alerts (لا تكرار بصمة).
+        """
+        ab = self.alert_bot
+        if ab is None or not getattr(ab, "enabled", False):
+            return False, "alert_bot_disabled"
+        try:
+            data = {
+                "chat_id": int(row.get("chat_id") or 0),
+                "message_id": int(row.get("message_id") or 0),
+                "sender_id": int(row.get("sender_id") or 0),
+                "sender_username": row.get("sender_username") or None,
+                "sender_first_name": row.get("sender_display") or "",
+                "sender_last_name": "",
+                "sender_type": "user",
+                "text": row.get("alert_text") or "",
+                "sender_usernames": None,
+                "chat_username": row.get("chat_username") or None,
+            }
+            ok, method, reason = await ab.send(
+                data,
+                msg_link=row.get("msg_link") or None,
+                group_link=row.get("group_link") or None,
+                chat_username=row.get("chat_username") or None,
+                sender_username=row.get("sender_username") or None,
+            )
+            return bool(ok), (str(method) if ok else str(reason))
+        except Exception as e:
+            return False, f"{type(e).__name__}: {str(e)[:120]}"
+
+    async def _cmd_op_send_test_alert(self) -> Tuple[bool, str]:
+        """تنبيه تجريبي (/testalert) عبر alert_bot للوجهة الافتراضية."""
+        ab = self.alert_bot
+        if ab is None or not getattr(ab, "enabled", False):
+            return False, "alert_bot_disabled"
+        try:
+            data = {
+                "chat_id": int(getattr(CFG, "TARGET_GROUP_ID", 0) or 0),
+                "message_id": 0,
+                "sender_id": 8131176720,
+                "sender_username": None,
+                "sender_first_name": "اختبار النظام",
+                "sender_last_name": "",
+                "sender_type": "user",
+                "text": ("🧪 رسالة تجريبية — فحص مسار التنبيهات "
+                         "(أمر /testalert · نظام الأوامر v18.5.0)"),
+                "sender_usernames": None,
+                "chat_username": None,
+            }
+            ok, method, reason = await ab.send(data)
+            return bool(ok), (str(method) if ok else str(reason))
+        except Exception as e:
+            return False, f"{type(e).__name__}: {str(e)[:120]}"
+
+    async def _cmd_op_run_backup(self) -> Tuple[bool, str]:
+        """نسخة يدوية للبيانات الحرجة (/backup) — JSON في downloads/."""
+        try:
+            import json as _json
+            from pathlib import Path as _Path
+            payload = await self.db.export_critical_data()
+            out_dir = _Path("downloads")
+            out_dir.mkdir(exist_ok=True)
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            path = out_dir / f"critical_backup_{ts}.json"
+            path.write_text(
+                _json.dumps(payload, ensure_ascii=False, default=str),
+                encoding="utf-8",
+            )
+            n = sum(len(v or []) for v in (payload.get("tables") or {}).values())
+            return True, (f"نسخة يدوية جاهزة: {path.name} "
+                          f"({path.stat().st_size:,} بايت، {n} صفاً)")
+        except Exception as e:
+            return False, f"{type(e).__name__}: {str(e)[:120]}"
+
+    async def _cmd_op_request_restart(self) -> Tuple[bool, str]:
+        """إعادة تشغيل آمنة (/restart) — نفس آلية اللوحة الرسمية."""
+        ok = self.request_safe_restart("command /restart")
+        return bool(ok), ("restart scheduled" if ok
+                          else "restart refused (not running / loop closed)")
 
     def request_safe_restart(self, reason: str = "dashboard") -> bool:
         """══ v15.1.0: إعادة تشغيل آمنة مطلوبة من لوحة التحكم ══

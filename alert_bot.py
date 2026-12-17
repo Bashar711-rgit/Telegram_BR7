@@ -1506,6 +1506,45 @@ class AlertBot:
             logger.warning(f"⚠️ AlertBot getMe error: {type(e).__name__}: {e}")
         return None
 
+    async def register_commands(self) -> bool:
+        """v18.5.0: تسجيل قائمة أوامر البوت عبر Bot API (setMyCommands).
+
+        المصدر الوحيد bot_commands.COMMANDS (نفس أوامر المالك حرفياً) —
+        نطاق افتراضي + نطاق عربي. مسار موازٍ لتسجيل alert_ui (Telethon
+        SetBotCommands) — كلاهما متماثل ومتكرر بلا ضرر، فتُسجّل القائمة
+        حتى لو تعطل أحد المسارين. يعيد True عند نجاح المسارين أو أحدهما.
+        """
+        if not self.enabled:
+            return False
+        try:
+            from bot_commands import commands_for_menu
+            cmds = commands_for_menu()
+        except Exception as e:
+            logger.warning(f"⚠️ commands_for_menu unavailable: "
+                           f"{type(e).__name__} — قائمة الأوامر لن تُحدَّث")
+            return False
+        ok_any = False
+        for lang in ("", "ar"):
+            try:
+                status, body = await self._post(
+                    "setMyCommands",
+                    {"commands": cmds, "language_code": lang},
+                )
+                if status == 200 and isinstance(body, dict) and body.get("ok"):
+                    ok_any = True
+                else:
+                    desc = str((body or {}).get("description") or "")[:120]
+                    logger.warning(
+                        f"⚠️ setMyCommands(lang={lang or 'default'}) failed: "
+                        f"http_{status} {desc}")
+            except Exception as e:
+                logger.warning(f"⚠️ setMyCommands(lang={lang or 'default'}) "
+                               f"error: {type(e).__name__}: {str(e)[:120]}")
+        if ok_any:
+            logger.info(f"✅ قائمة أوامر البوت مسجلة عبر Bot API: "
+                        f"{len(cmds)} أمراً (default + ar)")
+        return ok_any
+
     async def check_membership(self) -> Optional[str]:
         """فحص عضوية البوت في TARGET_GROUP_ID عبر getChatMember.
 

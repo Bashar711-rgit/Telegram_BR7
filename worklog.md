@@ -1912,3 +1912,49 @@ PostgreSQL الدائمة: **عادت ومُثبتة** (اتصال + كتابة 
 ### الاختبارات
 - tests/test_membership_governance_v18_4_2.py: 12 اختباراً (عضو خارج القائمة/غادر/محظور/فشل شبكة/قائمة فورية/بلا عميل/محادثة خاطئة + صف الاحتياطي/بطاقة غنية لا بطاقة أعضاء/لا تصادم رموز/لا هروب مزدوج/أقل سياق).
 - **السويت الكاملة: 1646/1646 خضراء — صفر فشل** (ترقية الإصدار المثبت في dashboard test محدثة).
+
+## v18.5.0 — نظام أوامر البوت الكامل: دمج وتفعيل الأوامر الخمسين (طلب المالك 2026-12-17)
+
+### الطلب الحرفي
+«حسنا هذا البوت الان @alzariqi711r_bot وهذه قائمة الأوامر (50 أمراً)… اريد منك دمج وتفعيل الأوامر وتفعيلها في البوت بشكل صحيح وأساسي».
+
+### التشخيص (فوق v18.4.2 القائم — لا إعادة بناء)
+- القائمة كانت مسجلة على البوت (BotFather) كملصقات فقط — **لا معالجات خلفها**: الضغط على أي أمر لا يفعل شيئاً.
+- القائمة المسجلة ناقصة 6 أوامر من قائمة المالك: alertinfo، deletealert، blockedwords، filterstatus، senderinfo، report (39 مسجلاً مقابل 50 مطلوبة).
+- التوكن الحي مُتحقق: `getMe` → @alzariqi711r_bot (id 8433129002) — نفس بوت التنبيهات الحي في الإنتاج.
+
+### التنفيذ
+| الموضع | التغيير |
+|---|---|
+| **bot_commands.py (جديد)** | سجل واحد `COMMANDS` — أوامر المالك الخمسون وأوصافها وترتيبها حرفياً (يغذي setMyCommands و/help من مصدر واحد بلا انزياح). `CommandRouter` — جدول مفوض واحد، معالجات فشل-آمنة تعيد HTML ثابت. كل معالج يقرأ من الأنظمة الحقيقية: DB (stats/audit/features/sources/people/alerts)، المراقبين، الفلتر، antispam، dedup، إعدادات app_settings. `CommandAuth` — حوكمة قرار المالك v18.4.2 ممتدة من الأزرار إلى الأوامر: المالك 8131176720 + ADMIN_USER_IDS فوريان، مشرفون مفوَّضون ديناميكياً في app_settings (add_dynamic_admin/remove_dynamic_admin ذرّية)، عضو فعلي في قناة المشرفين مصرح (فحص get_permissions حي بكاش TTL 5 دقائق — فشل = رفض صادق فشل-مغلق، العميل الخام مستخرج من غلاف AlertBotClient). أوامر عامة فقط تتجاوز الحوكمة: start/help/about/version/report. `build_welcome` — نص الترحيب الموحد (أمر /start + غير المصرح في خاص البوت). `MaintenanceGate` — كاش TTL فوق app_settings لحلقة الاستهلاك. |
+| database.py | 5 دوال جديدة: `list_recent_alerts` (/recent)، `search_alerts` (/search — LIKE مهرَّب ESCAPE نفس عقد list_people)، `get_alert_by_id` (/alertinfo)، `delete_alert` (/deletealert — يحذف supervisor_card_copies المرتبطة بالـalert_id؛ supervisor_tasks تبقى سجلاً)، `remove_sender_contact` (/removeuser — True فقط عند حذف فعلي). |
+| alert_ui.py | معالج NewMessage جديد بنمط `^/(?!start\b)` — **نطاق الأوامر: خاص البوت + قناة المشرفين حصراً** (قناة الأعضاء لا تجيب أي أمر — وجهة عرض فقط). `/start` مستثناة — معالجها المخصص يحتفظ بعقد تفعيل المشرفين، وغير المصرح له يحصل على الترحيب الموحد. `_register_command_menu` — SetBotCommands عبر MTProto (default + ar) عند الإقلاع، فشلها تحذير فقط. `commands_ctx` — السياق الحي من main؛ غيابه يبني سياقاً مصغراً عند أول أمر (فشل-آمن). |
+| alert_bot.py | `register_commands()` — نفس القائمة عبر Bot API setMyCommands (default + ar). مسار موازٍ متماثل: القائمة تُسجَّل حتى لو تعطل أحد المسارين، والإعادة idempotent بلا ضرر. |
+| main.py | ربط السياق الحي بعد نجاح AlertBotClient.start: `CommandContext(db, bot, alert_bot, alert_ui, admin_bot, ops={resend_alert, send_test_alert, run_backup, request_restart})`. 4 عمليات حية: `_cmd_op_resend_alert` (إعادة إرسال من صف alerts الموثق عبر alert_bot.send — القالب الموحد والأزرار)، `_cmd_op_send_test_alert`، `_cmd_op_run_backup` (export_critical_data → JSON مؤرخ في downloads/)، `_cmd_op_request_restart` (نفس آلية اللوحة الرسمية). فحص الإقلاع يستدعي `alert_bot.register_commands()`. **بوابة الصيانة**: المنتج في _consumer_loop يتوقف عن السحب عند /maintenance on — الأحداث تبقى في processing_queue وتُعالج فور الإيقاف (at-least-once كما هو؛ فشل قراءة = مسار مفتوح). |
+| الإصدار | BOT_VERSION/DASHBOARD_VERSION/contact_target → **18.5.0** + توقعات الاختبارات المحدثة |
+| البيئة المحلية | accounts.env (0600، gitignored مؤكد): ALERT_BOT_TOKEN/BOT_TOKEN = توكن @alzariqi711r_bot المقدم حياً. |
+
+### الخرائط الوظيفية (لا أمر وهمي)
+- **النظام**: status (مراقبون حقيقيون)، health (HealthMonitor)، stats (get_stats)، logs (audit_logs)، panel (ملخص حي).
+- **التنبيهات**: alerts (نظرة + مهام مشرفين)، recent/search/alertinfo (استعلامات DB حقيقية)، resend (alert_bot.send فعلي)، deletealert (حذف نهائي مسجّل)، testalert (مسار Bot API الحقيقي).
+- **القنوات**: channels/listchannels/channelinfo (sources)، addchannel/removechannel (add_source/remove_source + تدقيق)، testchannel (send_plain حقيقي — فشل 403 صادق).
+- **الأعضاء**: users/listusers/userinfo (contacts+reputation+activity)، adduser/removeuser (دفتر الاتصال)، blockuser/unblockuser (block_sender + إشعار moderation).
+- **المشرفون**: admins/listadmins (مالك + بيئة + DB)، addadmin/removeadmin (app_settings دائم عبر إعادة التشغيل؛ المالك غير قابل للإزالة؛ مشرف البيئة يوجه للوحة Render)، admininfo (شرح مصدر الصلاحية).
+- **الفلترة**: filter (features)، setfilter (set_feature_enabled فوري)، filterstatus (get_telemetry + بوابة الموحدة)، blockedwords (عدادات + reload_keywords بدون نشر)، whitelist/blacklist (allowed_entities/blocked مع add/remove).
+- **التشغيل**: duplicates (dedup snapshot)، antispam (antispam snapshot)، senderinfo (ملف كامل)، report (إشعار + تحويل حي لقناة المشرفين)، settings/notifications/templates (مصادر حقيقية)، backup (نسخة يدوية فعلية)، maintenance (بوابة حية)، restart (آلية رسمية).
+- **معلومات**: about/version (موحدة 18.5.0).
+
+### الاختبارات [RUN]
+- ملف جديد `tests/test_bot_commands_v18_5.py` — **68 اختباراً**: السجل الحرفي (قائمة المالك متطابقة ترتيباً ووصفاً)، التحليل (/cmd@bot، الأحرف الكبيرة، الوسائط)، الحوكمة (مالك فوري/مفوَّض ديناميكي idempotent/عضو قناة بكاش/غريب وغادر وخطأ شبكة مرفوضون فشل-مغلق/أوامر عامة/أمر مجهول)، المعالجات القرائية على FakeDB بعقد EnhancedDatabase الحرفي، العمليات الكتابية (حظر/تفويض/حذف/قنوات/whitelist/testchannel/report مع تحويل حي للقناة/إعادة إرسال عبر ops)، الصيانة (toggle + بوابة TTL + فشل-مفتوح)، الفشل-الأمان (استثناء → رد صادق، HTML مهرَّب، راوتر مخزَّن)، وربط alert_ui (النطاق: خاص+قناة المشرفين فقط، سياق مصغر تلقائي، تسجيل Telethon بالسجل نفسه، تسجيل Bot API default+ar).
+- **السويت الكاملة: 1714/1714 خضراء — صفر فشل (exit=0)** (1646 سابقة + 68 جديدة).
+
+### التحقق الحي [RUN] — مكتمل
+- `getMe` → @alzariqi711r_bot حي (id 8433129002).
+- `setMyCommands` (default + ar) بنفس payload الإقلاع → **ok=true**، و`getMyCommands` يعيد **50 أمراً مطابقة** — القائمة الحية الآن كاملة (كانت 39 ناقصة). البوت الحي سيعيد التسجيل idempotently عند كل إقلاع.
+- تنبيه صادق: الأوامر تجيب فعلياً بعد نشر v18.5.0 (الإقلاع التالي على Render) — القائمة الحية تسبق كود الإجابة، وهذا متسق: الضغط على أمر قبل النشر يبقى بلا رد كما كان، وبعد النشر تجيب كل الأوامر الخمسون.
+
+### الحدود الصادقة
+- أوامر الإدارة في خاص البوت تعمل للمالك/قائمة البيئة/المفوَّضين/أعضاء قناة المشرفين (فحص حي بكاش) — الفحص الحي يحتاج العميل الحي (alert_ui)؛ بلا عميل يبقى القائمة+DB فحسب (فشل-مغلق للعضوية).
+- /start في قناة المشرفين لا ترد (عقد التفعيل خاص حصراً) — باقي الأوامر تعمل في القناة للأعضاء.
+- قناة الأعضاء لا تجيب أي أمر بالتصميم — عرض فقط.
+- run_backup يكتب في القرص المحلي للخدمة (downloads/) — على Render القرص عابر إلا مع persistent disk؛ النسخ الدوري الرسمي يبقى مسار الحماية الأول.

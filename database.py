@@ -3500,6 +3500,127 @@ class EnhancedDatabase(LinkAccessMixin):
         except Exception:
             return None
 
+    # ══ v18.5.0: أوامر البوت (/recent /search /alertinfo /deletealert) ══
+    # قراءة عرضية للعرض فقط + حذف صريح مسجّل بالتدقيق — لا يمس مسار الإرسال.
+
+    _ALERT_SELECT_COLS = (
+        "id, message_hash, chat_id, sender_id, account_name, keyword, "
+        "alert_text, timestamp, decision, confidence, reasons, intent_verb, "
+        "academic_object, sender_username, sender_display, sender_contact_url, "
+        "message_id, msg_link, group_link, chat_username"
+    )
+
+    async def list_recent_alerts(self, limit: int = 10,
+                                 offset: int = 0) -> List[Dict[str, Any]]:
+        """أحدث التنبيهات لأمر /recent — ترتيب تنازلي بالطابع الزمني."""
+        try:
+            limit = max(1, min(int(limit), 50))
+            offset = max(0, int(offset))
+        except Exception:
+            limit, offset = 10, 0
+        try:
+            rows = await self._fetchall(
+                f"SELECT {self._ALERT_SELECT_COLS} FROM alerts "
+                "ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?",
+                (limit, offset),
+            )
+            return [dict(r) for r in rows]
+        except Exception as e:
+            logger.debug(f"list_recent_alerts skipped: {type(e).__name__}")
+            return []
+
+    async def search_alerts(self, query: str,
+                            limit: int = 10) -> List[Dict[str, Any]]:
+        """بحث نصي في التنبيهات لأمر /search — نص التنبيه/الكلمة/المرسل.
+
+        ESCAPE '\\' مع _escape_like — نفس عقد البحث في list_people.
+        """
+        q = str(query or "").strip()
+        if len(q) < 2:
+            return []
+        try:
+            limit = max(1, min(int(limit), 30))
+        except Exception:
+            limit = 10
+        needle = f"%{_escape_like(q)}%"
+        try:
+            rows = await self._fetchall(
+                f"SELECT {self._ALERT_SELECT_COLS} FROM alerts "
+                "WHERE alert_text LIKE ? ESCAPE '\\'"
+                " OR keyword LIKE ? ESCAPE '\\'"
+                " OR sender_display LIKE ? ESCAPE '\\'"
+                " OR sender_username LIKE ? ESCAPE '\\'"
+                " OR CAST(sender_id AS TEXT) LIKE ? ESCAPE '\\'"
+                " ORDER BY timestamp DESC, id DESC LIMIT ?",
+                (needle, needle, needle, needle, needle, limit),
+            )
+            return [dict(r) for r in rows]
+        except Exception as e:
+            logger.debug(f"search_alerts skipped: {type(e).__name__}")
+            return []
+
+    async def get_alert_by_id(self, alert_id: int) -> Optional[Dict[str, Any]]:
+        """صف تنبيه كامل بالرقم لأمر /alertinfo — None عند الغياب."""
+        try:
+            aid = int(alert_id or 0)
+        except Exception:
+            return None
+        if aid <= 0:
+            return None
+        try:
+            row = await self._fetchone(
+                f"SELECT {self._ALERT_SELECT_COLS} FROM alerts "
+                "WHERE id = ? LIMIT 1",
+                (aid,),
+            )
+            return dict(row) if row else None
+        except Exception as e:
+            logger.debug(f"get_alert_by_id skipped: {type(e).__name__}")
+            return None
+
+    async def delete_alert(self, alert_id: int) -> bool:
+        """حذف تنبيه بالرقم لأمر /deletealert — نهائي مع نسخ بطاقة المشرفين.
+
+        يعيد True فقط إذا حُذف صف alerts فعلاً (رقم خاطئ → False صادق).
+        supervisor_card_copies المرتبطة (alert_id) تُحذف لاتساق العرض —
+        supervisor_tasks تبقى (سجل تدقيق حالة الضغط لا يُمس).
+        """
+        try:
+            aid = int(alert_id or 0)
+        except Exception:
+            return False
+        if aid <= 0:
+            return False
+        try:
+            await self._execute(
+                "DELETE FROM supervisor_card_copies WHERE alert_id = ?", (aid,))
+            affected = await self._execute_affected(
+                "DELETE FROM alerts WHERE id = ?", (aid,))
+            await self._commit()
+            return bool(affected)
+        except Exception as e:
+            logger.warning(f"delete_alert failed: {type(e).__name__}: "
+                           f"{str(e)[:120]}")
+            return False
+
+    async def remove_sender_contact(self, sender_id: int) -> bool:
+        """حذف عضو من دفتر جهات الاتصال لأمر /removeuser — True فقط عند حذف فعلي."""
+        try:
+            sid = int(sender_id or 0)
+        except Exception:
+            return False
+        if sid <= 0:
+            return False
+        try:
+            affected = await self._execute_affected(
+                "DELETE FROM sender_contacts WHERE sender_id = ?", (sid,))
+            await self._commit()
+            return bool(affected)
+        except Exception as e:
+            logger.warning(f"remove_sender_contact failed: "
+                           f"{type(e).__name__}: {str(e)[:120]}")
+            return False
+
     async def get_alert_sender_by_hash(self, msg_hash: str) -> Optional[Dict[str, Any]]:
         try:
             row = await self._fetchone(

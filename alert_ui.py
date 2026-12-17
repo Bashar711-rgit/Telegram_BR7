@@ -66,6 +66,13 @@ from contact_target import (  # noqa: E402
 from unified_alerts.card import is_safe_button_url  # noqa: E402
 # v18.3.0 (بطاقة المشرفين): منطق خالص للتحليل/الصفوف/الصلاحية — بلا شبكة.
 import supervisor_card  # noqa: E402
+# v18.5.0 (نظام الأوامر): سجل الأوامر + الحوكمة + المفوّض — وحدة خالصة
+# بلا أي شبكة في الاستيراد (فشل استيرادها = الأوامر تعطّل بصدق بلا انهيار).
+try:
+    import bot_commands  # noqa: E402
+except Exception as _bc_err:  # pragma: no cover - defensive
+    bot_commands = None  # type: ignore[assignment]
+    logger.warning(f"bot_commands import skipped: {type(_bc_err).__name__}")
 
 try:  # Telethon ≥ 1.45 — طبقة الأزرار المُعاد هيكلتها
     from telethon.tl.types import (
@@ -204,6 +211,11 @@ class AlertBotClient:
         self._sv_note_pending: Dict[int, Dict[str, Any]] = {}
         # تأكيد الرد الجاهز: admin_chat_id → {"task_id", "idx", "at"}
         self._canned_pending: Dict[int, Dict[str, Any]] = {}
+        # ══ v18.5.0 (نظام الأوامر): سياق الأوامر الحي — يضبطه main.initialize
+        # بعد الإقلاع (مراجع db/bot/alert_bot)؛ غيابه يبني سياقاً مصغراً
+        # عند أول أمر (db فقط) — الأوامر القرائية تعمل، العمليات الحيّة
+        # ترد برسالة صادقة عن غياب الاتصال.
+        self.commands_ctx: Any = None
 
     # ── الحالة ──
     @property
@@ -231,6 +243,9 @@ class AlertBotClient:
             self.bot_username = getattr(me, "username", None)
             self.bot_id = getattr(me, "id", None)
             self._started = True
+            # v18.5.0: تسجيل قائمة الأوامر الرسمية على تيليجرام — فشلها
+            # تحذير فقط (القائمة تُكمل آلياً في إقلاع قادم؛ بلا انهيار).
+            await self._register_command_menu()
             logger.info(
                 f"✅ AlertBotClient جاهز: @{self.bot_username} — يستقبل Callbacks "
                 "ويعمل طبقة إرسال احتياطية بالأزرار (v11.0)"
@@ -279,6 +294,15 @@ class AlertBotClient:
         @client.on(events.NewMessage(pattern=r"^/start$", incoming=True))
         async def _bot_start(ev: Any) -> None:  # pragma: no cover - wiring only
             await self._handle_bot_start(ev)
+
+        # ══ v18.5.0 (نظام الأوامر): كل أوامر البوت تعمل فعلياً ══
+        # خاص البوت + قناة المشرفين — حوكمة المالك/المشرفين/أعضاء القناة.
+        # /start مستثناة (معالجها المخصص أدناه يحتفظ بعقد تفعيل المشرفين)
+        # — باقي الأوامر تمر عبر bot_commands.handle_bot_command.
+        if bot_commands is not None:
+            @client.on(events.NewMessage(pattern=r"^/(?!start\b)", incoming=True))
+            async def _bot_command(ev: Any) -> None:  # pragma: no cover - wiring only
+                await self._handle_command_event(ev)
 
         # ══ v18.4.0: تدفق نص الملاحظة — زر 📝 ملاحظة يطلب النص ويتتبع
         # رد المشرف التالي في الخاص (TTL 10 دقائق) ثم يُحفظ في البطاقة.
@@ -774,7 +798,12 @@ class AlertBotClient:
     # ══ v18.4.0 — /start وتدفق الملاحظة ═════════════════════════════════
 
     async def _handle_bot_start(self, event: Any) -> None:
-        """رد /start في خاص البوت — توثيق تفعيل المشرف (فشل-آمن)."""
+        """رد /start في خاص البوت — توثيق تفعيل المشرف (فشل-آمن).
+
+        v18.5.0: غير المصرح له يحصل على رسالة الترحيب الرسمية (نفس نص
+        أمر /start في نظام الأوامر — مصدر واحد) بدل جملة الرفض المجردة؛
+        المشرف المصرح له يبقى بهذه الرسالة كما هي (عقد التفعيل).
+        """
         try:
             if not getattr(event, "is_private", False):
                 return
@@ -787,15 +816,109 @@ class AlertBotClient:
                         "بطاقات الطلبات ستصلك هنا — اضغط Start كان مفعلّاً. "
                         "الأزرار تعمل للمشرفين المصرّح لهم فقط.")
                 else:
-                    await event.respond(
-                        "أهلاً بك. هذا البوت لتنبيهات المشرفين — "
-                        "أنت غير مدرج في قائمة المشرفين.")
+                    # v18.5.0: ترحيب كامل + حوكمة الأوامر شرح صادق
+                    # (أعضاء قناة المشرفين مصرحون بالحوكمة الحية — هنا
+                    # الفحص القائمة فقط لتكلفة صفرية، الفحص الحي في الأوامر).
+                    try:
+                        v = str(getattr(__import__("config").CFG,
+                                        "BOT_VERSION", ""))
+                    except Exception:
+                        v = ""
+                    if bot_commands is not None:
+                        await event.respond(
+                            bot_commands.build_welcome(v), parse_mode="html")
+                    else:
+                        await event.respond(
+                            "أهلاً بك. هذا البوت لتنبيهات المشرفين — "
+                            "أنت غير مدرج في قائمة المشرفين.")
             else:
                 await event.respond(
                     "🛡 أهلاً بك في بطاقة المشرفين — بطاقات الطلبات "
                     "ستصل هنا.")
         except Exception as e:
             logger.debug(f"bot start reply skipped: {type(e).__name__}")
+
+    # ══ v18.5.0 (نظام الأوامر) ════════════════════════════════════════════
+
+    async def _register_command_menu(self) -> None:
+        """تسجيل قائمة الأوامر الرسمية على تيليجرام (SetBotCommands).
+
+        المصدر الوحيد: bot_commands.COMMANDS (نفس أوامر المالك وأوصافها
+        وترتيبها) — نطاق افتراضي + نطاق عربي. الفشل = تحذير فقط:
+        البوت يعمل بلا قائمة (الأوامر تُرسل يدوياً وتُجاب كما هي).
+        """
+        if self.client is None or bot_commands is None:
+            return
+        try:
+            from telethon.tl import functions, types
+            cmds = [types.BotCommand(command=c, description=d)
+                    for c, d in bot_commands.COMMANDS]
+            await self.client(functions.bots.SetBotCommandsRequest(
+                scope=types.BotCommandScopeDefault(), lang_code="",
+                commands=cmds))
+            await self.client(functions.bots.SetBotCommandsRequest(
+                scope=types.BotCommandScopeDefault(), lang_code="ar",
+                commands=cmds))
+            logger.info(
+                f"✅ قائمة أوامر البوت مسجلة: {len(cmds)} أمراً "
+                "(default + ar) — من bot_commands.COMMANDS"
+            )
+        except Exception as e:
+            logger.warning(
+                f"⚠️ تسجيل قائمة الأوامر فشل ({type(e).__name__}: "
+                f"{str(e)[:120]}) — البوت يعمل والقائمة تُعاد في الإقلاع التالي"
+            )
+
+    def _command_scope_ok(self, event: Any) -> bool:
+        """نطاق الأوامر: خاص البوت أو قناة المشرفين حصراً.
+
+        قناة الأعضاء (TARGET_GROUP_ID) لا تجيب أي أمر — وجهة تنبيهات
+        للعرض فقط، وأي رد إداري فيها ضوضاء على الأعضاء.
+        """
+        if getattr(event, "is_private", False):
+            return True
+        try:
+            from config import CFG
+            sv = int(getattr(CFG, "SUPERVISORS_CHANNEL_ID", 0) or 0)
+        except Exception:
+            sv = 0
+        if sv < 0 and self._same_chat(getattr(event, "chat_id", None), sv):
+            return True
+        return False
+
+    async def _handle_command_event(self, event: Any) -> None:
+        """تنفيذ أمر البوت فعلياً — حوكمة ثم رد HTML فشل-آمن.
+
+        * النطاق: خاص البوت + قناة المشرفين (قرار المالك v18.4.2 ممتد).
+        * غير المصرح له: أوامر الإدارة ترفض برسالة صادقة؛ الأوامر العامة
+          (start/help/about/version/report) تعمل للجميع.
+        * أي فشل = تسجيل وتجاهل صامت — لا يمس مسار الأعضاء إطلاقاً.
+        """
+        if bot_commands is None:
+            return
+        try:
+            if not self._command_scope_ok(event):
+                return
+            raw = str(getattr(event, "raw_text", "") or "").strip()
+            if not raw.startswith("/"):
+                return
+            sid = getattr(event, "sender_id", None)
+            ctx = self.commands_ctx
+            if ctx is None:
+                # سياق مصغر فشل-آمن — يُستبدل بالسياق الكامل من main.initialize
+                ctx = bot_commands.CommandContext(db=self.db, alert_ui=self)
+                self.commands_ctx = ctx
+            handled, reply = await bot_commands.handle_bot_command(ctx, sid, raw)
+            if handled and reply:
+                try:
+                    await event.respond(reply, parse_mode="html",
+                                        link_preview=False)
+                except Exception as reply_err:
+                    logger.debug(
+                        f"cmd reply failed: {type(reply_err).__name__}")
+        except Exception as e:
+            logger.debug(f"command handler skipped: {type(e).__name__}: "
+                         f"{str(e)[:120]}")
 
     async def _handle_note_text(self, event: Any) -> None:
         """التقاط نص الملاحظة بعد زر 📝 — رد المشرف التالي في الخاص."""
