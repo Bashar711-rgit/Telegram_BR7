@@ -826,8 +826,8 @@ services:
       - key: EARLY_FAST_REJECT_ENABLED  # رفض FastGate المبكر قبل طابور DB
         value: "true"
       # ── v19.2.0: التنبيه اللحظي ─────────────────────────────────────
-      - key: FAST_LANE_ENABLED  # معالجة فورية من الذاكرة (الحفظ الدائم بالتوازي)
-        value: "true"
+      - key: FAST_LANE_ENABLED  # معالجة فورية من الذاكرة — فعّلها بعد نقل DB إلى أوهايو
+        value: "false"
       - key: FAST_LANE_WORKERS
         value: "8"
       - key: INSTANT_LABEL_SYNC  # قوسا التصنيف على بطاقة الأعضاء فور ضغط المشرف

@@ -843,7 +843,8 @@ class EnhancedTelegramBot:
                     account_name = event_data.get("account_name", "")
                     monitor = self._get_monitor(account_name)
                     if monitor:
-                        await monitor.process_event_from_queue(event_data)
+                        async with proc_sem:
+                            await monitor.process_event_from_queue(event_data)
                     else:
                         # v9.12 (audit M-08): the source-account monitor is
                         # missing/disconnected. The old behaviour handed the
@@ -933,6 +934,12 @@ class EnhancedTelegramBot:
         # (كانتا ~1-10 ثوانٍ على DB بعيد). الحفظ الدائم يجري بالتوازي
         # (صف in_flight) كشبكة أمان للاسترداد بعد أي انهيار.
         fast_queue = self._fast_queue
+        # v19.2.0 (تصحيح بعد القياس الحي): سقف تزامن مشترك بين عمال المسار
+        # السريع والعمال العاديين = PROCESSING_WORKERS — مضاعفة المعالجات
+        # المتزامنة كانت تضاعف التنافس على مجمع DB (10 اتصالات بزمن رحلة
+        # >1s) فتنخفض الإنتاجية الكلية بدل أن ترتفع.
+        proc_sem = asyncio.Semaphore(max(1, int(CFG.PROCESSING_WORKERS)))
+        self._proc_sem = proc_sem
 
         async def fast_worker(worker_id: int):
             while self.is_running:
@@ -953,7 +960,8 @@ class EnhancedTelegramBot:
                                 monitor = m
                                 break
                     if monitor is not None:
-                        await monitor.process_event_from_queue(event_data)
+                        async with proc_sem:
+                            await monitor.process_event_from_queue(event_data)
                         self._fast_lane_ack(event_data)
                     else:
                         # لا حساب متصل إطلاقاً — الصف الدائم (in_flight) يُسترد لاحقاً
@@ -1043,6 +1051,15 @@ class EnhancedTelegramBot:
                 return False
             fq = self._fast_queue
             if fq is None or fq.full():
+                return False
+            # v19.2.0: يقبل فقط عند وجود سعة فارغة — تحت الضغط يعود الحدث
+            # للمسار الدائم (صمام القبول وأولوية الطازج كما كانا).
+            try:
+                _backlog = max(0, int(getattr(CFG, "FAST_LANE_MAX_BACKLOG", 4) or 0))
+            except Exception:
+                _backlog = 4
+            if fq.qsize() >= _backlog:
+                self._fast_stats["overflow"] = self._fast_stats.get("overflow", 0) + 1
                 return False
             now = time.time()
             try:

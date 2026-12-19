@@ -678,6 +678,7 @@ class _ConfigData:
     FAST_LANE_ENABLED: bool
     FAST_LANE_WORKERS: int
     FAST_LANE_MAX: int
+    FAST_LANE_MAX_BACKLOG: int
     # تحديث بطاقة الأعضاء فور تصنيف المشرف (قبل كتابات DB الإدارية)
     INSTANT_LABEL_SYNC: bool
     # ══ v17.8 توحيد تصميم التنبيهات — اتجاه RTL (طلب المالك) ══
@@ -1343,7 +1344,10 @@ class Config:
             # ══ v17.7 الحل اللحظي للهوية (طلب المالك) ══
             REALTIME_SENDER_RESOLVE_ENABLED=SecretManager.get_bool("REALTIME_SENDER_RESOLVE_ENABLED", True),
             REALTIME_SENDER_RESOLVE_TIMEOUT_S=SecretManager.get_float("REALTIME_SENDER_RESOLVE_TIMEOUT_S", 1.2, required=False),
-            FAST_LANE_ENABLED=SecretManager.get_bool("FAST_LANE_ENABLED", True),
+            # افتراضي false حتى نقل DB إلى منطقة Render (القياس الحي: مع رحلة
+            # DB >1s المسار السريع لا يرفع الإنتاجية).
+            FAST_LANE_ENABLED=SecretManager.get_bool("FAST_LANE_ENABLED", False),
+            FAST_LANE_MAX_BACKLOG=max(0, SecretManager.get_int("FAST_LANE_MAX_BACKLOG", 4, required=False)),
             FAST_LANE_WORKERS=max(1, min(32, SecretManager.get_int("FAST_LANE_WORKERS", 8, required=False))),
             FAST_LANE_MAX=max(50, SecretManager.get_int("FAST_LANE_MAX", 500, required=False)),
             INSTANT_LABEL_SYNC=SecretManager.get_bool("INSTANT_LABEL_SYNC", True),

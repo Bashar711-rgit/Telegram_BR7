@@ -214,6 +214,7 @@ async def test_fast_dispatch_fallbacks():
     bot = _bot()
     for i in range(3):
         assert bot.fast_dispatch({"chat_id": 1, "message_id": i}, 8)
+    assert bot._fast_queue.full()
     # ممتلئ → المسار الدائم القديم
     assert bot.fast_dispatch({"chat_id": 1, "message_id": 99}, 8) is False
     bot.db.gate.set()
@@ -300,7 +301,8 @@ def test_lat_mark_first_wins():
 def test_version_19_2():
     from config import BOT_VERSION, CFG
     assert BOT_VERSION == "19.2.0"
-    assert CFG.FAST_LANE_ENABLED is True
+    assert CFG.FAST_LANE_ENABLED is False  # حتى نقل DB
+    assert CFG.FAST_LANE_MAX_BACKLOG >= 0
     assert CFG.INSTANT_LABEL_SYNC is True
     import inspect
     import config as _c
@@ -363,3 +365,18 @@ async def test_antispam_complete_list_skips_db():
     assert await eng.is_ignored_async(5) is True
     assert await eng.is_ignored_async(6) is False
     assert _DB.calls == 0
+
+
+async def test_fast_dispatch_backlog_overflow_falls_back(monkeypatch):
+    from config import CFG
+    object.__setattr__(CFG, "FAST_LANE_MAX_BACKLOG", 1)
+    try:
+        bot = _bot()
+        assert bot.fast_dispatch({"chat_id": 1, "message_id": 1}, 8) is True
+        # طابور غير فارغ = لا سعة → المسار الدائم
+        assert bot.fast_dispatch({"chat_id": 1, "message_id": 2}, 8) is False
+        assert bot._fast_stats["overflow"] == 1
+        bot.db.gate.set()
+        await asyncio.sleep(0)
+    finally:
+        object.__setattr__(CFG, "FAST_LANE_MAX_BACKLOG", 4)
