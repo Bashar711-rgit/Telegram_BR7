@@ -2745,6 +2745,70 @@ class EnhancedAccountMonitor:
         except Exception:
             pass
 
+    def _prefetch_facts(self, data: Dict[str, Any]) -> None:
+        """v19.2.0: إطلاق _load_v176_facts خلفياً على نسخة بيانات منفصلة."""
+        try:
+            if not data.get("has_text") or not data.get("_fast_lane"):
+                return
+            key = (data.get("chat_id"), data.get("message_id"))
+            store = self.__dict__.setdefault("_facts_prefetch", {})
+            if key in store:
+                return
+            holder: Dict[str, Any] = {"topic_id": data.get("topic_id"),
+                                      "message_id": data.get("message_id")}
+
+            async def _job() -> Dict[str, Any]:
+                await self._load_v176_facts(
+                    holder, sender_id=int(data.get("sender_id") or 0),
+                    chat_id=int(data.get("chat_id") or 0))
+                return holder
+
+            store[key] = asyncio.ensure_future(_job())
+            if len(store) > 500:
+                for k in list(store.keys())[:250]:
+                    t = store.pop(k, None)
+                    if t is not None and not t.done():
+                        t.cancel()
+        except Exception:
+            pass
+
+    async def _await_facts(self, data: Dict[str, Any], *, sender_id: int,
+                           chat_id: int) -> None:
+        """v19.2.0: حقائق الوصول بسقف انتظار قصير — الحقائق اختيارية
+        (غيابها = سلوك v17.5 حرفياً)، فلا تحجب إرسال التنبيه."""
+        store = self.__dict__.get("_facts_prefetch") or {}
+        task = store.pop((data.get("chat_id"), data.get("message_id")), None)
+        try:
+            cap = max(0.0, float(getattr(CFG, "ALERT_FACTS_WAIT_S", 0.3) or 0.0))
+        except Exception:
+            cap = 0.3
+        if task is None:
+            if not data.get("_fast_lane"):
+                await self._load_v176_facts(data, sender_id=sender_id, chat_id=chat_id)
+                return
+            holder: Dict[str, Any] = {"topic_id": data.get("topic_id"),
+                                      "message_id": data.get("message_id")}
+            task = asyncio.ensure_future(self._load_v176_facts(
+                holder, sender_id=sender_id, chat_id=chat_id))
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=cap)
+            except Exception:
+                return
+            got = holder
+        else:
+            try:
+                got = await asyncio.wait_for(asyncio.shield(task), timeout=cap)
+            except Exception:
+                try:
+                    from unified_alerts.stats import get_unified_stats as _gus
+                    _gus().inc("facts_wait_timeout")
+                except Exception:
+                    pass
+                return
+        for k in ("_v176_contact_facts", "_v176_link_facts"):
+            if isinstance(got, dict) and isinstance(got.get(k), dict):
+                data[k] = got[k]
+
     async def _load_v176_facts(
         self, data: Dict[str, Any], *, sender_id: int, chat_id: int,
     ) -> None:
@@ -3451,6 +3515,9 @@ class EnhancedAccountMonitor:
         # 27 فشلاً مقابل صفر نجاح تحت الحمل (sender_resolve_failure=27 /
         # success=0) — انتظار كيان بارد يضرب سلالة العمال بلا مقابل.
         _draining = bool(getattr(getattr(self, "_bot_ref", None), "drain_mode", False))
+        # v19.2.0: جلب حقائق الوصول مبكراً بالتوازي مع التحقق/التحليل —
+        # تكون جاهزة (أو شبه جاهزة) لحظة بناء البطاقة بدل رحلة DB متسلسلة.
+        self._prefetch_facts(data)
         if data.get("_sender_needs_enrichment"):
             # v18.8.0: إثراء مقيّد بسقف (كان بلا سقف) + fallback DB كما هو
             await self._enrich_sender_bounded(data, draining=_draining)
@@ -4326,7 +4393,7 @@ class EnhancedAccountMonitor:
         # غياب facts = السلوك القديم حرفياً — لا يؤثر على الإرسال إطلاقاً.
         # ══ v18.8.0: القراءتان متوازيتان (asyncio.gather) بدل تسلسلهما —
         # خصم صافٍ من زمن التقاط ← تنبيه بلا أي تغيير في الدلالات.
-        await self._load_v176_facts(data, sender_id=sender_id, chat_id=chat_id)
+        await self._await_facts(data, sender_id=sender_id, chat_id=chat_id)
         _lat_mark(data, "facts")
 
         # ══ v17.7 (طلب المالك): الحل اللحظي للهوية — مرسل بلا يوزرنيم
@@ -4360,7 +4427,14 @@ class EnhancedAccountMonitor:
                     f"[chat={chat_id} msg={message_id}] (v12.4 duplicate-proof)"
                 )
                 return False
-        claimed = await get_deduplicator().check_and_claim(dedup_fp)
+        _dd = get_deduplicator()
+        _fast_claim = getattr(_dd, "check_and_claim_fast", None) \
+            if data.get("_fast_lane") and not data.get("_recovered") else None
+        if _fast_claim is not None:
+            # v19.2.0: حجز الذاكرة فوري والحجز الدائم في DB خلفي
+            claimed = bool(_fast_claim(dedup_fp))
+        else:
+            claimed = await _dd.check_and_claim(dedup_fp)
         if not claimed and data.get("_recovered"):
             _steal_min_age = 120.0
             try:
@@ -4475,10 +4549,17 @@ class EnhancedAccountMonitor:
         analysis["msg_hash"] = msg_hash
         nav_sender_username: Optional[str] = None
         try:
-            nav_sender_username = await _nav_resolver.enrich_alert_navigation(
+            _nav_coro = _nav_resolver.enrich_alert_navigation(
                 monitor=self, data=data, chat_info=chat_info,
                 event_chat_username=chat_username, send_client=send_client,
             )
+            if data.get("_fast_lane"):
+                # v19.2.0: سقف للإثراء الملاحي — المهلة تسقط إلى verify_navigation
+                nav_sender_username = await asyncio.wait_for(
+                    _nav_coro,
+                    timeout=max(0.1, float(getattr(CFG, "ALERT_NAV_TIMEOUT_S", 0.6) or 0.6)))
+            else:
+                nav_sender_username = await _nav_coro
         except Exception as nav_err:
             logger.debug(f"nav_resolver skipped [{account_name}]: {type(nav_err).__name__}")
             try:

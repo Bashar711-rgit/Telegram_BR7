@@ -259,6 +259,38 @@ class AlertDeduplicator:
         self._stats["claimed"] += 1
         return True
 
+    def check_and_claim_fast(self, fingerprint: str) -> bool:
+        """v19.2.0 (المسار السريع): قرار L1 فوري بلا await، وحجز L2 في DB
+        خلفياً. الحدث الطازج مرّ بحارس التكرار العابر للحسابات في الذاكرة؛
+        الحجز الدائم يحمي إعادة التشغيل (يكتمل خلال جزء من الثانية بعد
+        الإرسال). تكرار نادر يصل DB أولاً من مسار آخر لا يُلغى هنا — مقبول
+        مقابل إزالة رحلة DB كاملة من زمن كل تنبيه."""
+        if not self.enabled:
+            return True
+        now = time.time()
+        if self.window_seconds <= 0:
+            return True
+        if self._mem_has(fingerprint, now):
+            self._stats["blocked"] += 1
+            return False
+        self._mem_claim(fingerprint, now)
+        if self.db is not None:
+            try:
+                from task_util import spawn_bg as _spawn_bg
+
+                async def _persist() -> None:
+                    try:
+                        await self.db.claim_alert_fingerprint(
+                            fingerprint, first_seen=now, window_hint=self.window_seconds)
+                    except Exception as e:
+                        self._stats["db_errors"] += 1
+                        logger.debug(f"dedup: bg DB claim failed: {type(e).__name__}")
+                _spawn_bg(_persist(), name="dedup_claim_bg")
+            except Exception:
+                pass
+        self._stats["claimed"] += 1
+        return True
+
     async def release(self, fingerprint: str) -> None:
         """فك الحجز عند فشل الإرسال — تسمح بإعادة محاولة DLQ بإرساله لاحقاً."""
         self._mem_release(fingerprint)

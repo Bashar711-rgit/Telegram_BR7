@@ -305,3 +305,61 @@ def test_version_19_2():
     import inspect
     import config as _c
     assert '"REALTIME_SENDER_RESOLVE_TIMEOUT_S", 1.2' in inspect.getsource(_c)
+
+
+# ══ الجولة الثانية: لقطات الحظر/التجاهل + حجز التكرار السريع ═══════════════
+
+async def test_block_snapshot_zero_db(db):
+    await db.block_sender(4242, "x")
+    await db.block_chat(-100777, "y")
+    assert await db.refresh_block_snapshot()
+
+    async def _boom(*a, **k):
+        raise AssertionError("no DB expected")
+
+    orig = db._fetchone
+    db._fetchone = _boom
+    assert await db.is_blocked_sender(4242) is True
+    assert await db.is_blocked_sender(1) is False
+    assert await db.is_blocked_chat(-100777) is True
+    db._fetchone = orig
+    await db.unblock_sender(4242)
+    db._fetchone = _boom
+    assert await db.is_blocked_sender(4242) is False  # تحديث فوري للقطة
+    db._fetchone = orig
+
+
+async def test_block_snapshot_absent_falls_back(db):
+    db._block_snap = None
+    await db.block_sender(99, "x")
+    db._blocked_senders_cache.clear()
+    assert await db.is_blocked_sender(99) is True
+
+
+def test_dedup_fast_claim_memory_first():
+    from dedup import AlertDeduplicator
+    d = AlertDeduplicator(db=None)
+    if not d.enabled or d.window_seconds <= 0:
+        pytest.skip("dedup disabled in this config")
+    assert d.check_and_claim_fast("fp-1") is True
+    assert d.check_and_claim_fast("fp-1") is False
+
+
+async def test_antispam_complete_list_skips_db():
+    from antispam import AntiSpamEngine
+
+    class _DB:
+        calls = 0
+
+        async def get_spam_ignored(self, limit=0):
+            return [{"sender_id": 5}]
+
+        async def get_spam_ignored_entry(self, sid):
+            _DB.calls += 1
+            return None
+
+    eng = AntiSpamEngine()
+    await eng.setup(_DB())
+    assert await eng.is_ignored_async(5) is True
+    assert await eng.is_ignored_async(6) is False
+    assert _DB.calls == 0

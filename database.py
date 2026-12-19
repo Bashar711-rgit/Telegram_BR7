@@ -387,6 +387,8 @@ class EnhancedDatabase(LinkAccessMixin):
         # v19.2.0: مواضع بطاقات الأعضاء في الذاكرة (msg_hash → bot_message_id)
         # كي يُعدَّل القوسان فور التصنيف بلا انتظار قراءة/كتابة alerts.
         self._member_cards: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._block_snap: Optional[Dict[str, Any]] = None
+        self._block_snap_refreshing = False
         self._sender_label_cache: Dict[int, Optional[Dict[str, Any]]] = {}
         self._sender_label_full: bool = False
         self._sender_label_full_ts: float = 0.0
@@ -457,6 +459,7 @@ class EnhancedDatabase(LinkAccessMixin):
             await self.start_writer()
             # v19.2.0: كل تصنيفات المرسلين في الذاكرة (رحلة واحدة عند الإقلاع)
             try:
+                await self.refresh_block_snapshot()
                 _nl = await self.preload_sender_labels()
                 logger.info(f"sender labels preloaded: {_nl} (in-memory, write-through)")
             except Exception as _pl_err:
@@ -4137,7 +4140,75 @@ class EnhancedDatabase(LinkAccessMixin):
             cache.clear()
             cache.update(keep)
 
+    # ══ v19.2.0: لقطة كاملة لقوائم الحظر في الذاكرة ══
+    # جدولان صغيران؛ تحميلهما كاملين (رحلتان كل دقيقة خلفياً) يجعل فحص
+    # الحظر صفر رحلات على مسار التنبيه. الحظر/الفك من البوت يحدّث اللقطة
+    # فوراً؛ تغييرات خارجية (اللوحة) تظهر خلال BLOCKLIST_SNAPSHOT_TTL.
+    def _block_snapshot_fresh(self) -> bool:
+        snap = getattr(self, "_block_snap", None)
+        if not snap:
+            return False
+        try:
+            ttl = max(10.0, float(os.getenv("BLOCKLIST_SNAPSHOT_TTL", "60")))
+        except Exception:
+            ttl = 60.0
+        fresh = (time.time() - snap["ts"]) < ttl
+        if not fresh:
+            self._kick_block_snapshot()
+        return fresh or (time.time() - snap["ts"]) < ttl * 10
+
+    def _kick_block_snapshot(self) -> None:
+        if getattr(self, "_block_snap_refreshing", False):
+            return
+        try:
+            from task_util import spawn_bg as _spawn_bg
+            self._block_snap_refreshing = True
+            _spawn_bg(self.refresh_block_snapshot(), name="block_snapshot")
+        except Exception:
+            self._block_snap_refreshing = False
+
+    async def refresh_block_snapshot(self) -> bool:
+        try:
+            srows = await self._fetchall("SELECT sender_id FROM blocked_senders")
+            crows = await self._fetchall("SELECT chat_id FROM blocked_chats")
+            senders = set()
+            for r in srows or []:
+                try:
+                    senders.add(int(r.get("sender_id")))
+                except Exception:
+                    continue
+            chats = set()
+            for r in crows or []:
+                try:
+                    chats.add(int(r.get("chat_id")))
+                except Exception:
+                    continue
+            self._block_snap = {"ts": time.time(), "senders": senders, "chats": chats}
+            return True
+        except Exception as e:
+            logger.debug(f"block snapshot refresh failed: {type(e).__name__}")
+            return False
+        finally:
+            self._block_snap_refreshing = False
+
+    def _block_snap_update(self, kind: str, ident: Any, blocked: bool) -> None:
+        try:
+            snap = getattr(self, "_block_snap", None)
+            if snap:
+                bucket = snap[kind]
+                if blocked:
+                    bucket.add(int(ident))
+                else:
+                    bucket.discard(int(ident))
+        except Exception:
+            pass
+
     async def is_blocked_sender(self, sender_id: int) -> bool:
+        try:
+            if self._block_snapshot_fresh():
+                return int(sender_id or 0) in self._block_snap["senders"]
+        except Exception:
+            pass
         try:
             now = time.time()
             cached = self._blocked_senders_cache.get(sender_id)
@@ -4166,6 +4237,11 @@ class EnhancedDatabase(LinkAccessMixin):
                 return False
 
     async def is_blocked_chat(self, chat_id: int) -> bool:
+        try:
+            if self._block_snapshot_fresh():
+                return int(chat_id or 0) in self._block_snap["chats"]
+        except Exception:
+            pass
         try:
             now = time.time()
             cached = self._blocked_chats_cache.get(chat_id)
@@ -4200,6 +4276,7 @@ class EnhancedDatabase(LinkAccessMixin):
             )
             await self._commit()
             self._blocked_senders_cache.pop(sender_id, None)
+            self._block_snap_update("senders", sender_id, True)
             logger.info(f"Sender {sender_id} blocked: {reason}")
         except Exception as e:
             logger.error(f"block_sender error: {e}")
@@ -4208,6 +4285,7 @@ class EnhancedDatabase(LinkAccessMixin):
         await self._execute("DELETE FROM blocked_senders WHERE sender_id = ?", (sender_id,))
         await self._commit()
         self._blocked_senders_cache.pop(sender_id, None)
+        self._block_snap_update("senders", sender_id, False)
 
     async def block_chat(self, chat_id: int, reason: str = "", by: str = "system") -> None:
         try:
@@ -4219,6 +4297,7 @@ class EnhancedDatabase(LinkAccessMixin):
             )
             await self._commit()
             self._blocked_chats_cache.pop(chat_id, None)
+            self._block_snap_update("chats", chat_id, True)
             logger.info(f"Chat {chat_id} blocked: {reason}")
         except Exception as e:
             logger.error(f"block_chat error: {e}")
@@ -4227,6 +4306,7 @@ class EnhancedDatabase(LinkAccessMixin):
         await self._execute("DELETE FROM blocked_chats WHERE chat_id = ?", (chat_id,))
         await self._commit()
         self._blocked_chats_cache.pop(chat_id, None)
+        self._block_snap_update("chats", chat_id, False)
 
     # ─── Blocked Management — v15.7.0 (dashboard-driven) ───────────────────
     # قراءة/عرض/حذف جماعي لقوائم الحظر الموجودة (blocked_senders/blocked_chats)
@@ -4330,6 +4410,7 @@ class EnhancedDatabase(LinkAccessMixin):
                 )
                 await self._commit()
                 cache.pop(eid, None)
+                self._block_snap_update("senders" if kind == "sender" else "chats", eid, False)
                 removed += cur.rowcount or 0
             except Exception as e:
                 logger.debug(f"unblock_bulk[{kind}:{eid}] skipped: {e}")
@@ -5981,6 +6062,7 @@ class EnhancedDatabase(LinkAccessMixin):
                     continue
                 imported = 0
                 if replace and table not in cleared:
+                    self._block_snap = None  # v19.2.0: استيراد كامل يبطل لقطة الحظر
                     try:
                         await self._execute(f"DELETE FROM {table}")
                     except Exception:

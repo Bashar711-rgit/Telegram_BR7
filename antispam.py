@@ -222,6 +222,9 @@ class AntiSpamEngine:
             if db:
                 # Prime the LRU with the most-recently-added ignored senders.
                 rows = await db.get_spam_ignored(limit=self._ignored.maxsize)
+                # v19.2.0: قائمة أقصر من سعة الـLRU = محمّلة كاملة — المرسل
+                # غير الموجود ليس متجاهَلاً بلا أي رحلة DB على مسار التنبيه.
+                self._ignored_complete = rows is not None and len(rows) < int(self._ignored.maxsize)
                 if rows:
                     for r in rows:
                         try:
@@ -296,6 +299,8 @@ class AntiSpamEngine:
             if sid in self._ignored:
                 return True
             if sid in self._ignored_negative_cache:
+                return False
+            if getattr(self, "_ignored_complete", False):
                 return False
             # DB fallback.
             if self._db is None:
