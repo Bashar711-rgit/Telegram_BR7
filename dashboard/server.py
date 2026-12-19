@@ -395,11 +395,16 @@ def setup_dashboard(app: web.Application, bot: Any) -> None:
     async def api_account_add_start(request: web.Request) -> web.Response:
         body = await body_json(request)
         phone = str(body.get("phone") or "")
-        result = await link_manager.start(bot, phone)
+        # v18.9.0: api_id/api_hash مخصّصة اختيارية (تطبيق الحساب الخاص — BR7Manager)
+        _api_id = body.get("api_id")
+        _api_hash = body.get("api_hash")
+        result = await link_manager.start(
+            bot, phone, api_id=_api_id, api_hash=_api_hash)
         _audit_bg(
             "dashboard.account_add_start",
             object_id=str(phone)[:3] + "***" + str(phone)[-2:] if phone else "",
-            new_value="ok" if result.get("ok") else str(result.get("error_code") or ""),
+            new_value=("ok" if result.get("ok") else str(result.get("error_code") or ""))
+            + ("|custom_api" if (_api_id or _api_hash) else ""),
         )
         return _json(result)
 
@@ -472,10 +477,14 @@ def setup_dashboard(app: web.Application, bot: Any) -> None:
         if body is None:
             return _json({"ok": False, "error": "invalid_body"}, 400)
         phone = str(body.get("phone") or "")
-        result = await link_manager.start(bot, phone)
+        # v18.9.0: api_id/api_hash مخصّصة اختيارية (تطبيق الحساب الخاص)
+        result = await link_manager.start(
+            bot, phone,
+            api_id=body.get("api_id"), api_hash=body.get("api_hash"))
         _audit_bg("service.account_add_start",
                   object_id=_svc_mask_phone(phone) if phone else "",
-                  new_value="ok" if result.get("ok") else str(result.get("error_code") or ""))
+                  new_value=("ok" if result.get("ok") else str(result.get("error_code") or ""))
+                  + ("|custom_api" if (body.get("api_id") or body.get("api_hash")) else ""))
         return _json(result)
 
     async def svc_link_code(request: web.Request) -> web.Response:

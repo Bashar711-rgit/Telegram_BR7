@@ -68,9 +68,21 @@ async function engineCall<T = EngineLinkResult>(
   });
 }
 
-/** الخطوة 1: إرسال رمز التأكيد إلى الرقم (يدعم "+966…" — المحرك يوحّد الصيغة). */
-export function linkStart(phone: string) {
-  return engineCall('/service/accounts/link_start', { body: { phone }, timeoutMs: 45000 });
+/** الخطوة 1: إرسال رمز التأكيد إلى الرقم (يدعم "+966…" — المحرك يوحّد الصيغة).
+ *  v18.9.0: apiId/apiHash مخصّصة اختيارية — تطبيق API الخاص بالحساب
+ *  (توصية تيليجرام: تطبيق لكل حساب). تُترك فارغة للاعتماد الموحّد PANEL_API. */
+export function linkStart(
+  phone: string,
+  opts?: { apiId?: string; apiHash?: string },
+) {
+  const body: Record<string, string> = { phone };
+  const apiId = String(opts?.apiId || '').trim();
+  const apiHash = String(opts?.apiHash || '').trim();
+  if (apiId && apiHash) {
+    body.api_id = apiId;
+    body.api_hash = apiHash;
+  }
+  return engineCall('/service/accounts/link_start', { body, timeoutMs: 45000 });
 }
 
 /** الخطوة 2: إرسال OTP (يعيش في ذاكرة المحرك حصراً). */

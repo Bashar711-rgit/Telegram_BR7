@@ -508,6 +508,18 @@
           <input id="wizPhoneInput" type="tel" inputmode="numeric" placeholder="5XXXXXXXX" autocomplete="tel-national">
         </label>
       </div>
+      <details class="wiz-advanced" style="margin-top:10px">
+        <summary style="cursor:pointer;font-size:12px;opacity:.75">متقدم — بيانات API الخاصة بهذا الحساب (اختياري)</summary>
+        <p class="wiz-desc" style="font-size:11.5px;opacity:.7">تُوصي تيليجرام بتطبيق API مستقل لكل حساب. اتركه فارغاً لاستخدام الاعتماد الموحّد للنظام (PANEL_API).</p>
+        <div class="wiz-phonewrap">
+          <label class="field" style="max-width:180px">API_ID
+            <input id="wizApiIdInput" type="text" inputmode="numeric" placeholder="32307661" autocomplete="off">
+          </label>
+          <label class="field">API_HASH
+            <input id="wizApiHashInput" type="text" placeholder="32 حرفاً سداسي عشري" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+      </details>
       <div id="wizPhoneErr" class="error hidden"></div>
       <div class="modal-actions">
         <button id="wizPhoneCancel" class="btn ghost">إلغاء</button>

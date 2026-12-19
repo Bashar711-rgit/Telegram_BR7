@@ -1474,6 +1474,12 @@ function openWizard() {
   $("wizCC").innerHTML = WIZ_COUNTRIES.map(([c, n]) => `<option value="${c}">${c} — ${n}</option>`).join("");
   $("wizCC").value = "+966";
   $("wizPhoneInput").value = ""; $("wizCodeInput").value = ""; $("wizPassInput").value = "";
+  // v18.9.0: حقول API المخصصة — تُمسّ عند فتح المعالج وتُطوى
+  const apiIdEl = $("wizApiIdInput"), apiHashEl = $("wizApiHashInput");
+  if (apiIdEl) apiIdEl.value = "";
+  if (apiHashEl) apiHashEl.value = "";
+  const adv = document.querySelector("#wizPhone details.wiz-advanced");
+  if (adv) adv.open = false;
   wizClearErr();
   wizShowStep("Phone");
   $("wiz").classList.remove("hidden");
@@ -1500,10 +1506,20 @@ async function wizPhoneNext() {
   const national = $("wizPhoneInput").value.replace(/\D/g, "");
   wizClearErr();
   if (!national || national.length < 6) { wizErr("wizPhoneErr", "أدخل رقم الهاتف كاملاً دون مفتاح الدولة"); return; }
+  // v18.9.0: API المخصصة اختيارية — تُرسل فقط إن امتلكت الاثنان معاً
+  const apiIdRaw = (($("wizApiIdInput") || {}).value || "").trim();
+  const apiHashRaw = (($("wizApiHashInput") || {}).value || "").trim();
+  const hasBoth = apiIdRaw && apiHashRaw;
+  if ((apiIdRaw || apiHashRaw) && !hasBoth) {
+    wizErr("wizPhoneErr", "للتطبيق المخصص أدخل API_ID وAPI_HASH معاً — أو اترك الحقلين فارغين");
+    return;
+  }
+  const body = { phone: cc + national };
+  if (hasBoth) { body.api_id = apiIdRaw; body.api_hash = apiHashRaw; }
   const btn = $("wizPhoneNext");
   btn.disabled = true; btn.textContent = "جارٍ الإرسال…";
   try {
-    const r = await api("/admin/api/accounts/add/start", { method: "POST", body: { phone: cc + national } });
+    const r = await api("/admin/api/accounts/add/start", { method: "POST", body });
     const d = r.data || {};
     if (d.ok && d.op) {
       wizOpId = d.op.op_id;

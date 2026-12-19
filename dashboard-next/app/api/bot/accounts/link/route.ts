@@ -8,8 +8,19 @@ export const dynamic = 'force-dynamic';
 
 const opId = z.string().regex(/^[0-9a-f]{8,64}$/i, 'op_id غير صالح');
 
+// v18.9.0: api_id/api_hash مخصّصة اختيارية — تطبيق API الخاص بالحساب
+// (توصية تيليجرام: تطبيق لكل حساب). تتحقق المحرك من الشكل مجدداً فشل-مغلق.
+const startSchema = z
+  .object({
+    action: z.literal('start'),
+    phone: z.string().min(8).max(24),
+    api_id: z.string().regex(/^\d{1,10}$/, 'API_ID غير صالح').optional(),
+    api_hash: z.string().regex(/^[0-9a-fA-F]{32}$/, 'API_HASH يجب أن يكون 32 حرفاً سداسي عشري').optional(),
+  })
+  .strict();
+
 const schema = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('start'), phone: z.string().min(8).max(24) }).strict(),
+  startSchema,
   z
     .object({ action: z.literal('code'), op_id: opId, code: z.string().regex(/^\d{4,10}$/) })
     .strict(),
@@ -61,7 +72,8 @@ export const POST = withApi(
     };
 
     let res;
-    if (cmd.action === 'start') res = await linkStart(cmd.phone);
+    if (cmd.action === 'start')
+      res = await linkStart(cmd.phone, { apiId: cmd.api_id, apiHash: cmd.api_hash });
     else if (cmd.action === 'code') res = await linkCode(cmd.op_id, cmd.code);
     else if (cmd.action === 'password') res = await linkPassword(cmd.op_id, cmd.password);
     else res = await linkCancel(cmd.op_id);

@@ -555,6 +555,9 @@ export default function BotAccounts() {
   const [wizard, setWizard] = React.useState(false);
   const [wStep, setWStep] = React.useState<WStep>('phone');
   const [wPhone, setWPhone] = React.useState('');
+  // v18.9.0: api_id/api_hash مخصّصة اختيارية — تطبيق API الخاص بالحساب (BR7Manager)
+  const [wApiId, setWApiId] = React.useState('');
+  const [wApiHash, setWApiHash] = React.useState('');
   const [wOpId, setWOpId] = React.useState<string | null>(null);
   const [wCode, setWCode] = React.useState('');
   const [wPassword, setWPassword] = React.useState('');
@@ -567,6 +570,8 @@ export default function BotAccounts() {
   const resetWizard = () => {
     setWStep('phone');
     setWPhone('');
+    setWApiId('');
+    setWApiHash('');
     setWOpId(null);
     setWCode('');
     setWPassword('');
@@ -610,7 +615,20 @@ export default function BotAccounts() {
     setWBusy(true);
     setWErr(null);
     setWInfo(null);
-    const j = await callLink({ action: 'start', phone: wPhone.trim() });
+    // v18.9.0: API المخصصة اختيارية — تُرسل فقط إن امتلكت الاثنان معاً
+    const apiIdTrim = wApiId.trim();
+    const apiHashTrim = wApiHash.trim();
+    const extra: Record<string, string> = {};
+    if (apiIdTrim || apiHashTrim) {
+      if (!apiIdTrim || !apiHashTrim) {
+        setWBusy(false);
+        setWErr('للتطبيق المخصص أدخل API_ID وAPI_HASH معاً — أو اترك الحقلين فارغين');
+        return;
+      }
+      extra.api_id = apiIdTrim;
+      extra.api_hash = apiHashTrim;
+    }
+    const j = await callLink({ action: 'start', phone: wPhone.trim(), ...extra });
     setWBusy(false);
     if (j.ok && j.data?.op) {
       if (j.data.op.state === 'waiting_code') {
@@ -1413,6 +1431,30 @@ export default function BotAccounts() {
                   maxLength={24}
                 />
               </label>
+              <details className="text-xs text-panel-muted">
+                <summary className="cursor-pointer opacity-75">متقدم — بيانات API الخاصة بهذا الحساب (اختياري)</summary>
+                <div className="mt-2 grid grid-cols-1 gap-2">
+                  <label className="block">API_ID
+                    <Input
+                      value={wApiId}
+                      onChange={(e) => setWApiId(e.target.value.replace(/[^0-9]/g, ''))}
+                      placeholder="32307661"
+                      dir="ltr"
+                      maxLength={10}
+                    />
+                  </label>
+                  <label className="block">API_HASH
+                    <Input
+                      value={wApiHash}
+                      onChange={(e) => setWApiHash(e.target.value.trim())}
+                      placeholder="32 حرفاً سداسي عشري"
+                      dir="ltr"
+                      maxLength={32}
+                    />
+                  </label>
+                  <div className="opacity-70">تُوصي تيليجرام بتطبيق API مستقل لكل حساب. اتركه فارغاً لاستخدام الاعتماد الموحّد للنظام (PANEL_API).</div>
+                </div>
+              </details>
               <div className="text-xs text-panel-muted">
                 سيُرسل تيليجرام رمز تأكيد إلى هذا الرقم (تطبيق تيليجرام أو SMS). الجلسة تُحفظ مشفرة في قاعدة البيانات ولا تعرض أبداً.
               </div>

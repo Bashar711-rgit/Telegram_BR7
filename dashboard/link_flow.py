@@ -79,6 +79,7 @@ ERRORS_AR: Dict[str, str] = {
     "phone_banned": "الرقم محظور لدى تيليجرام",
     "phone_unoccupied": "الرقم غير مسجل في تيليجرام — أنشئ حساباً به أولاً ثم أعد الربط",
     "api_id_invalid": "بيانات API_ID/API_HASH غير صالحة — راجع متغيرات البيئة",
+    "api_creds_invalid": "بيانات API المخصصة غير صالحة — API_ID رقم موجب وAPI_HASH يجب أن يكون 32 حرفاً سداسي عشري",
     "code_invalid": "الرمز غير صحيح — تحقق من الرمز المرسل في تيليجرام وأعد المحاولة",
     "code_expired": "انتهت صلاحية رمز التأكيد — أبدأ عملية الربط من جديد لتوليد رمز آخر",
     "code_empty": "أدخل رمز التأكيد",
@@ -128,6 +129,29 @@ def normalize_phone(raw: Any) -> Optional[str]:
 def _norm_key(phone: str) -> str:
     """مفتاح مقارنة الرقم (منع التكرار): أرقام فقط."""
     return re.sub(r"\D", "", phone or "")
+
+
+_API_HASH_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+
+
+def _validate_explicit_creds(api_id: Any, api_hash: Any) -> Optional[Dict[str, Any]]:
+    """التحقق من بيانات API المخصّصة الصريحة لعملية ربط (v18.9.0).
+
+    تيليجرام توصي بتطبيق API مستقل لكل حساب (one api_id per account) —
+    هذا يسمح بربط الحساب بتطبيقه الخاص بدل الاعتماد الموحّد PANEL_API_*.
+
+    الشكل الصحيح: api_id عدد صحيح موجب، api_hash نصّ 32 حرفاً سداسي عشري.
+    تالفة/ناقصة → None (المتصل يعيد api_creds_invalid قبل أي اتصال بشبكة
+    تيليجرام — ولا يُسجّل كبداية فاشلة لأنه خطأ إدخال وليس ضغطاً).
+    """
+    try:
+        aid = int(str(api_id or "").strip())
+    except (TypeError, ValueError):
+        return None
+    ahash = str(api_hash or "").strip()
+    if aid <= 0 or not _API_HASH_RE.match(ahash):
+        return None
+    return {"api_id": aid, "api_hash": ahash.lower()}
 
 
 @dataclass
@@ -317,7 +341,16 @@ class AccountLinkManager:
 
     # ─── الخطوة 1: إدخال رقم الهاتف وإرسال الرمز ─────────────────────────
 
-    async def start(self, bot: Any, phone_raw: Any) -> Dict[str, Any]:
+    async def start(
+        self, bot: Any, phone_raw: Any,
+        api_id: Any = None, api_hash: Any = None,
+    ) -> Dict[str, Any]:
+        """بدء عملية ربط — v18.9.0 يقبل api_id/api_hash مخصّصة اختيارية.
+
+        إن مُرّرت بيانات صريحة فهي أولوية قصوى (تطبيق الحساب الخاص، مثل
+        BR7Manager) ويمحوها فحص الشكل قبل أي اتصال — وإلا هبوط للسلوك
+        القديم حرفياً (PANEL_API_* ثم أول حساب env).
+        """
         phone = normalize_phone(phone_raw)
         if phone is None:
             return _err("phone_invalid")
@@ -332,6 +365,14 @@ class AccountLinkManager:
         if len(active_ops) >= MAX_CONCURRENT_OPS:
             return _err("too_many_ops")
 
+        # v18.9.0: بيانات API صريحة؟ فحص الشكل أولاً (قبل أي اتصال بشبكة تيليجرام)
+        explicit_creds = None
+        if (api_id is not None and str(api_id).strip()) or \
+                (api_hash is not None and str(api_hash).strip()):
+            explicit_creds = _validate_explicit_creds(api_id, api_hash)
+            if explicit_creds is None:
+                return _err("api_creds_invalid")
+
         # منع التكرار: env + مراقبين أحياء + DB
         if phone_key in self._env_account_phones() or phone_key in self._live_monitor_phones(bot):
             return _err("phone_duplicate")
@@ -342,9 +383,12 @@ class AccountLinkManager:
         except Exception as e:
             logger.warning(f"find_existing_cb failed (fail-open to Telegram check): {type(e).__name__}")
 
-        creds = self._api_creds()
-        if creds is None:
-            return _err("no_api_creds")
+        if explicit_creds is not None:
+            creds = explicit_creds
+        else:
+            creds = self._api_creds()
+            if creds is None:
+                return _err("no_api_creds")
 
         op = LinkOperation(op_id=secrets.token_hex(12), phone=phone, api_creds=creds)
         self._ops[op.op_id] = op

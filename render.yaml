@@ -797,3 +797,13 @@ services:
 
       - key: ACCOUNT_5_SESSION_STRING
         sync: false
+
+      # ── اعتماد API الموحّد لمعالج ربط اللوحة (v18.9.0) ──────────
+      # PANEL_API_ID/PANEL_API_HASH هي الأولوية الأولى لكل عملية ربط
+      # حساب جديد من اللوحة؛ ومع v18.9.0 يمكن تجاوزها لكل عملية بإدخال
+      # api_id/api_hash صريحة (تطبيق الحساب الخاص — BR7Manager).
+      - key: PANEL_API_ID
+        sync: false
+
+      - key: PANEL_API_HASH
+        sync: false
