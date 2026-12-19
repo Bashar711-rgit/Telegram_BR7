@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-main.py – Enhanced Telegram Bot v18.9.0 (RENDER CLOUD EDITION, HARDENED)
+main.py – Enhanced Telegram Bot v19.0.0 (RENDER CLOUD EDITION, HARDENED)
 متوافق مع استضافة Render المجانية (Web Service) – تشغيل 24/7
-متوافق مع: monitors.py v15.6.0, config.py v18.9.0 (BOT_VERSION), filter_engine.py v14.5.1, database.py v14.5.1
+متوافق مع: monitors.py v15.6.0, config.py v19.0.0 (BOT_VERSION), filter_engine.py v14.5.1, database.py v14.5.1
 
 v14.5.1 — correction pass (main.py aligned with the v14.5.1 stack):
   * ACCOUNTS is used directly from config (the module-level list). The
@@ -487,6 +487,76 @@ def _fast_gate_health_snapshot() -> Dict[str, Any]:
         return health_snapshot()
     except Exception:
         return {"enabled": False, "engine": "snapshot_error"}
+
+
+# ══ v19.0.0 (R1): حماية /health/full من تسريب الهويات ══
+# المسار عام (تستهلكه لوحة Vercel بلا توكن)، فالنسخة العامة تُخفي رقم الهاتف
+# (آخر 4 أرقام فقط) وتحذف معرّفات المحادثات/المرسلين. النسخة الكاملة تتطلب
+# HEALTH_FULL_TOKEN في ترويسة (Authorization: Bearer أو X-Health-Token) —
+# مقارنة زمن-ثابت، ولا قبول للتوكن عبر الرابط (يظهر في سجلات الوكلاء).
+_HEALTH_REDACT_MONITOR_KEYS = ("last_event_chat_id", "last_event_sender_id")
+
+
+def _mask_phone(phone: Any) -> Optional[str]:
+    digits = re.sub(r"\D", "", str(phone or ""))
+    if not digits:
+        return None
+    return f"••••{digits[-4:]}" if len(digits) > 4 else "••••"
+
+
+def _health_token_ok(headers: Any, token: str) -> bool:
+    """True فقط إذا طابق توكن الترويسة HEALTH_FULL_TOKEN (زمن ثابت)."""
+    if not token:
+        return False
+    import hmac
+    auth = str(headers.get("Authorization", "") or "").strip()
+    supplied = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    supplied = supplied or str(headers.get("X-Health-Token", "") or "").strip()
+    if not supplied:
+        return False
+    return hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8"))
+
+
+_LEGACY_MUTATING_ADMIN_CMDS = frozenset({"block", "unblock", "purge", "unspam"})
+
+
+def _is_env_admin(sender_id: Any) -> bool:
+    """المالك/ADMIN_USER_IDS من CFG — فشل-مغلق."""
+    try:
+        sid = int(sender_id or 0)
+    except Exception:
+        return False
+    if sid <= 0:
+        return False
+    try:
+        ids = {int(a) for a in (getattr(CFG, "ADMIN_USER_IDS", ()) or ())}
+    except Exception:
+        return False
+    return sid in ids
+
+
+def _redact_health_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """نسخة عامة من حمولة /health/full بلا أرقام هواتف ولا معرّفات — لا تعدّل الأصل."""
+    out = dict(payload)
+    detail = out.get("monitor_detail")
+    if isinstance(detail, list):
+        red = []
+        for row in detail:
+            if not isinstance(row, dict):
+                continue
+            r = dict(row)
+            r["phone"] = _mask_phone(r.get("phone"))
+            for k in _HEALTH_REDACT_MONITOR_KEYS:
+                r.pop(k, None)
+            red.append(r)
+        out["monitor_detail"] = red
+    act = out.get("activity")
+    if isinstance(act, dict) and "last_real_chat_id" in act:
+        act = dict(act)
+        act.pop("last_real_chat_id", None)
+        out["activity"] = act
+    out["redacted"] = True
+    return out
 
 
 # =============================================================================
@@ -1097,6 +1167,12 @@ class EnhancedTelegramBot:
         templates = get_contact_templates()
         if not (1 <= index <= len(templates)):
             return False, "رقم الرسالة الجاهزة غير صالح"
+        # v19.0.0 (R6): رسالة واحدة لكل طلب — المسار مفتوح لكل من يرد في مجموعة
+        # الهدف، فبدون هذا السقف يمكن إغراق صاحب الطلب برسائل من حساب المراقبة
+        # (ويُعرّض الحساب لحظر السبام من تيليجرام).
+        sent_map = self.__dict__.setdefault("_contact_sent_hashes", {})
+        if msg_hash in sent_map:
+            return False, "أُرسلت رسالة جاهزة لهذا الطلب مسبقاً"
         info = await self.db.get_alert_sender_by_hash(msg_hash)
         if not info:
             return False, "تعذر العثور على بيانات المرسل الأصلي (تنبيه قديم؟)"
@@ -1124,6 +1200,10 @@ class EnhancedTelegramBot:
                 await client.send_message(int(sender_id), text, link_preview=False)
             else:
                 await client.send_message(peer, text, link_preview=False)
+            if len(sent_map) > 5000:
+                for k in list(sent_map)[:2500]:
+                    sent_map.pop(k, None)
+            sent_map[msg_hash] = time.time()
             logger.info(
                 f"Contact template #{index} sent to sender={sender_id} "
                 f"(msg_hash={str(msg_hash)[:12]}...) by supervisor flow"
@@ -1742,12 +1822,10 @@ class EnhancedTelegramBot:
 
                 async def health_full_handler(request):
                     # v14.6.1: نفس المسار — يقرأ اللقطة (حداثة ≤10s) فوراً.
-                    token = os.getenv("HEALTH_FULL_TOKEN", "")
-                    if token:
-                        supplied = (request.headers.get("Authorization", "")
-                                    .replace("Bearer ", "").strip()) or request.query.get("token", "")
-                        if supplied != token:
-                            return web.json_response({"error": "unauthorized"}, status=401)
+                    # v19.0.0 (R1): العامة مُنقّحة، والكاملة بتوكن ترويسة فقط.
+                    full_access = _health_token_ok(
+                        request.headers, os.getenv("HEALTH_FULL_TOKEN", "")
+                    )
                     snap = snapshot.get()
                     if not snap.get("boot_complete"):
                         return web.json_response({
@@ -1761,6 +1839,8 @@ class EnhancedTelegramBot:
                             "note": "snapshot warming",
                             "time": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                         }, status=200)
+                    if not full_access:
+                        payload = _redact_health_payload(payload)
                     return web.json_response(payload)
 
                 app.router.add_get('/health', health_handler)
@@ -2480,6 +2560,16 @@ class EnhancedTelegramBot:
         text: str = (event.message.text or "").strip()
         cmd, _, args = text.partition(" ")
         cmd = cmd.lstrip("/").lower()
+
+        # v19.0.0 (R5): الأوامر المغيِّرة للحالة كانت بلا فحص هوية — أي عضو في
+        # ADMIN_CHAT_ID يستطيع تفريغ الطابور أو رفع الحظر. الآن: المالك ومشرفو
+        # البيئة (ADMIN_USER_IDS) فقط؛ أوامر القراءة باقية كما هي.
+        if cmd in _LEGACY_MUTATING_ADMIN_CMDS and not _is_env_admin(
+                getattr(event, "sender_id", None)):
+            logger.warning(
+                f"legacy admin /{cmd} denied for sender={getattr(event, 'sender_id', None)}")
+            await event.reply("🔒 هذا الأمر للمالك ومشرفي البيئة (ADMIN_USER_IDS) فقط.")
+            return
 
         if cmd == "help":
             await event.reply("<b>أوامر البوت:</b>\n/stats – إحصائيات\n/status – حالة الحسابات\n/accounts – التفاصيل\n/health – الصحة\n/block &lt;id&gt; – حظر\n/unblock &lt;id&gt; – رفع حظر\n/purge – تفريغ الطابور\n/spam – قوائم مكافحة السبام\n/unspam &lt;id&gt; – إزالة من تجاهل السبام\n/contact – الرسائل الجاهزة", parse_mode="html")

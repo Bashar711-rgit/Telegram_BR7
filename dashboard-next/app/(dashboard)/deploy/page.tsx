@@ -99,7 +99,7 @@ export default function DeployPage() {
       const a = await api<{ rows?: Array<Record<string, unknown>> }>('/api/audit?limit=5');
       const found = (a.ok ? (a as { data: { rows?: Array<Record<string, unknown>> } }).data.rows || [] : []).some((r) => String(r.action || '').includes('deploy') || String(r.action || '').includes('tag'));
       setStep(5, found ? 'done' : 'failed', found ? 'قيود التدقيق موجودة' : 'لم يُعثر على قيود تدقيق حديثة');
-      setResult({ renderUrl: 'https://telegram-br7.onrender.com/health', vercelUrl: 'https://telegram-br-7.vercel.app' });
+      setResult({ renderUrl: 'https://telegram-br7-21kn.onrender.com/health', vercelUrl: 'https://telegram-br-7.vercel.app' });
     } finally {
       setRunning(false);
     }

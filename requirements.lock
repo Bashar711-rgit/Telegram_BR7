@@ -20,15 +20,15 @@
 #     .venv/bin/python -c "import importlib.metadata as md; print('\n'.join(sorted(f'{p.metadata[\"Name\"]}=={p.version}' for p in md.distributions())))"
 # (includes test-only deps: pytest/pytest-asyncio/httpx/beautifulsoup4)
 
-PyArabic==0.6.15
-Pygments==2.21.0
-RapidFuzz==3.14.6
-Telethon==1.45.0
+# v19.0.0 (R7): أُضيفت argon2-cffi وpyotp وpyahocorasick — كان CI يختبر مسارات
+# الاحتياط (scrypt/بلا TOTP/AC بلغة Python) بدل مسار الإنتاج الفعلي.
 aiohappyeyeballs==2.7.1
 aiohttp==3.14.5
 aiosignal==1.4.0
 aiosqlite==0.22.1
 anyio==4.15.1
+argon2-cffi-bindings==26.2.0
+argon2-cffi==25.1.0
 asyncpg==0.32.0
 attrs==26.1.0
 beautifulsoup4==4.15.0
@@ -52,14 +52,20 @@ pluggy==1.7.0
 propcache==0.5.4
 psutil==5.9.8
 pyaes==1.6.1
+pyahocorasick==2.3.1
+PyArabic==0.6.15
 pyasn1==0.6.4
 pycparser==3.11
+Pygments==2.21.0
+pyotp==2.12.5
 pytest-asyncio==1.4.0
 pytest==9.1.1
 python-dotenv==1.2.4
+RapidFuzz==3.14.6
 rsa==4.9.1
 six==1.17.0
 soupsieve==3.0.3
+Telethon==1.45.0
 typing_extensions==4.16.0
 uvloop==0.23.0
 yarl==1.25.1

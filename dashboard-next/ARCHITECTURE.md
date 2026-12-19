@@ -4,7 +4,7 @@
 
 ```
 Telegram_BR7 (monorepo)
-├── بوت Python (Render: telegram-br7-7oyu.onrender.com / srv-dbhptf0ae00c73ed9m7g)
+├── بوت Python (Render: telegram-br7-21kn.onrender.com / srv-dbhptf0ae00c73ed9m7g)
 ├── dashboard/assets (الـSPA القديمة — تُخدم من Render وVercel/main)
 └── dashboard-next/   ← لوحة التحكم الجديدة (Next.js 15) — rootDirectory على Vercel
 ```

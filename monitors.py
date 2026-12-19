@@ -2055,6 +2055,26 @@ class EnhancedAccountMonitor:
                     processing_time = (time.perf_counter() - start_time) * 1000
                     await self._update_avg_time(processing_time)
                     return
+                # ══ v19.0.0 (R17/R18): الرفض المبكر قبل الطابور ══
+                # كانت كل رسالة تمر بطابور DB بعيد (~400ms لكل رحلة) قبل أن
+                # تُرفض بالبوابة السريعة في العامل — فيمتلئ الطابور بما سيُرفض
+                # حتماً ويُسقط صمام القبول رسائل حقيقية. الآن: نفس قرار
+                # FastGate (مكافئ no_keyword) يُطبق هنا أولاً، بضمانات تمنع
+                # فقدان أي تنبيه (allowlist وقواعد allow تُعطّله).
+                try:
+                    if await self._early_fast_reject(event_data):
+                        await self._inc_stat("early_fast_rejected")
+                        try:
+                            from unified_alerts.stats import get_unified_stats as _gus
+                            _gus().inc("capture_early_fast_rejected")
+                        except Exception:
+                            pass
+                        processing_time = (time.perf_counter() - start_time) * 1000
+                        await self._update_avg_time(processing_time)
+                        await self._inc_stat("messages_processed")
+                        return
+                except Exception as _er_err:
+                    logger.debug(f"early reject skipped [{self.account['name']}]: {type(_er_err).__name__}")
                 # ══ v15.5.0: صمام قبول عند الالتقاط — لا إطعام طابور محكوم عليه ══
                 # عمق الطابور ≥ QUEUE_ADMISSION_MAX → الرسالة لن تُعالج ضمن
                 # سقف انتظار 600s أبداً (المعدل التاريخي أثبت ذلك: 15266
@@ -2150,6 +2170,59 @@ class EnhancedAccountMonitor:
             await self._handle_deleted_event(event)
         self._deleted_handler_func = _deleted_handler
         logger.info(f"Event handler registered for {self.account['name']}")
+
+    async def _early_fast_reject(self, event_data: Dict[str, Any]) -> bool:
+        """v19.0.0: True إذا كانت الرسالة مرفوضة حتماً قبل دخول الطابور.
+
+        الشروط كلها (أي شك = False = المسار الكامل كما قبل):
+          * EARLY_FAST_REJECT_ENABLED مفعّل، ونص بلا وسائط.
+          * المرسل والمحادثة خارج allowlist (القبول بلا كلمة مفتاحية).
+          * لا قاعدة allow مفعّلة في محرك القواعد.
+          * FastGate يحكم reject (لا مصطلح قبول ولا إنقاذ ضبابي).
+        مكافحة السبام تُغذّى خلفياً بنفس الرسالة حتى لا تفقد عدّاداتها.
+        """
+        if not bool(getattr(CFG, "EARLY_FAST_REJECT_ENABLED", True)):
+            return False
+        if event_data.get("has_media"):
+            return False
+        text = event_data.get("text") or ""
+        if not isinstance(text, str) or not text.strip():
+            return False
+        try:
+            from fast_gate import get_fast_gate as _get_fg
+            fg = _get_fg()
+        except Exception:
+            return False
+        if fg is None:
+            return False
+        sender_id = event_data.get("sender_id") or 0
+        chat_id = event_data.get("chat_id") or 0
+        db = self.db
+        if getattr(CFG, "ALLOWLIST_ENABLED", True):
+            try:
+                if await db.is_sender_allowed(sender_id) or await db.is_chat_allowed(chat_id):
+                    return False
+            except Exception:
+                return False
+        if getattr(CFG, "RULE_ENGINE_ENABLED", True):
+            checker = getattr(db, "has_enabled_allow_rules", None)
+            if checker is None:
+                return False
+            if await checker():
+                return False
+        verdict, _meta = await asyncio.to_thread(fg.evaluate, text)
+        if verdict != "reject":
+            return False
+        if getattr(CFG, "ANTISPAM_ENABLED", True):
+            try:
+                from task_util import spawn_bg as _spawn_bg
+                _spawn_bg(
+                    get_antispam().observe(sender_id, chat_id, text, ts=event_data.get("timestamp")),
+                    name=f"early_antispam_{self.account['name']}_{event_data.get('message_id')}",
+                )
+            except Exception:
+                pass
+        return True
 
     async def _spawn_media_task(self, event_data: Dict[str, Any]) -> None:
         async def _run():

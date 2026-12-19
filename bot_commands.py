@@ -30,6 +30,7 @@ bot_commands.py – v18.5.0 نظام أوامر البوت الكامل (50 أم
 
 from __future__ import annotations
 
+import contextvars
 import json
 import re
 import time
@@ -120,8 +121,15 @@ COMMAND_SECTIONS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
 # أوامر عامة لا تحتاج حوكمة (أي شخص في خاص البوت).
 PUBLIC_COMMANDS = frozenset({"start", "help", "about", "version", "report"})
 
+# v19.0.0 (R4): أوامر المستوى الأعلى — المالك ومشرفو البيئة (ADMIN_USER_IDS) حصراً.
+# قبلها كان أي عضو في قناة المشرفين قادراً على /addadmin لنفسه أو لغيره، ويبقى
+# التفويض في DB حتى بعد مغادرته القناة (تصعيد صلاحيات دائم).
+OWNER_TIER_COMMANDS = frozenset({"addadmin", "removeadmin", "restart", "backup"})
+
 OWNER_USER_ID = 8131176720  # نفس ثابت config.py — المالك دائماً
 _EXTRA_ADMINS_KEY = "bot_extra_admin_ids"
+_CURRENT_SENDER: "contextvars.ContextVar[Any]" = contextvars.ContextVar(
+    "br7_cmd_sender", default=None)
 _MAINTENANCE_KEY = "bot_maintenance_mode"
 _MEMBERSHIP_TTL = 300.0  # ثوان — كاش عضوية قناة المشرفين للأوامر
 
@@ -362,7 +370,7 @@ def _cfg(name: str, default: Any = None) -> Any:
 
 
 def _bot_version() -> str:
-    return str(_cfg("BOT_VERSION", "18.9.0"))  # v18.9.0: مواءمة الاحتياطي
+    return str(_cfg("BOT_VERSION", "19.0.0"))  # v19.0.0: مواءمة الاحتياطي
 
 
 def _monitors(ctx: CommandContext) -> List[Any]:
@@ -1448,7 +1456,7 @@ class CommandRouter:
             dest = 0
         if ab is not None and dest < 0:
             body = (f"📮 <b>بلاغ مشكلة</b>\n"
-                    f"من: <code>{esc(getattr(self.ctx, 'reporter_id', 0) or 'مستخدم')}</code>\n"
+                    f"من: <code>{esc(_CURRENT_SENDER.get() or getattr(self.ctx, 'reporter_id', 0) or 'مستخدم')}</code>\n"
                     f"{esc(text[:400])}")
             try:
                 ok, _ = await ab.send_plain(body, chat_id=dest, silent=False)
@@ -1753,6 +1761,13 @@ async def handle_bot_command(
     router = _router_for(ctx)
     # الأمر غير المعروف: لا تلمسه إلا وهو مصرح (الرفض يشرح) — الصمت للأغlab.
     is_public = cmd in PUBLIC_COMMANDS
+    if cmd in OWNER_TIER_COMMANDS and not ctx.auth.is_instant_admin(sender_id):
+        await _audit(ctx, "cmd_denied", f"/{cmd} by {sender_id} (owner_tier)",
+               severity="warning")
+        return True, (
+            "🔒 هذا الأمر للمالك ومشرفي البيئة (<code>ADMIN_USER_IDS</code>) فقط.\n"
+            "إدارة المشرفين وإعادة التشغيل والنسخ الاحتياطي لا تُتاح لأعضاء القناة."
+        )
     if not is_public:
         ok, reason = await ctx.auth.authorize_with_reason(
             sender_id, ctx.db, ctx.alert_ui)
@@ -1768,12 +1783,13 @@ async def handle_bot_command(
     if not router.has(cmd):
         return True, (f"❌ أمر غير معروف <code>/{esc(cmd)}</code>\n"
                       "استخدم <code>/help</code> لعرض الأوامر المتاحة.")
-    # تسليم reporter_id للأمر العام report (يظهر في التحويل)
+    # v19.0.0 (R10): المبلِّغ عبر ContextVar لكل مهمة — كان يُكتب على سياق
+    # مشترك فيتبادل أمرا /report متزامنان هوية المبلِّغ.
+    token = _CURRENT_SENDER.set(sender_id)
     try:
-        ctx.reporter_id = sender_id  # type: ignore[attr-defined]
-    except Exception:
-        pass
-    reply = await router.dispatch(text)
+        reply = await router.dispatch(text)
+    finally:
+        _CURRENT_SENDER.reset(token)
     return True, reply
 
 

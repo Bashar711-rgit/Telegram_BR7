@@ -807,3 +807,21 @@ services:
 
       - key: PANEL_API_HASH
         sync: false
+
+      # ── v19.0.0: مواءمة المخطط مع التشغيل الفعلي (R9) ─────────────
+      # مفاتيح يقرؤها الكود ولم تكن معرّفة هنا. sync:false = تُضبط من
+      # لوحة Render ولا تُكتب أسرار في المستودع.
+      - key: HEALTH_FULL_TOKEN        # يفتح الحمولة الكاملة لـ /health/full (ترويسة فقط)
+        sync: false
+      - key: ENGINE_COMMAND_SECRET    # بوابة أوامر المحرك من لوحة Vercel
+        sync: false
+      - key: ADMIN_USER_IDS           # مشرفو البيئة (المالك مضاف دائماً)
+        sync: false
+      - key: SUPERVISORS_CHANNEL_ID   # قناة «الإدارة والمشرفين»
+        sync: false
+      - key: DUAL_ALERTS_ENABLED
+        value: "true"
+      - key: ADMIN_TASKS_ENABLED
+        value: "true"
+      - key: EARLY_FAST_REJECT_ENABLED  # رفض FastGate المبكر قبل طابور DB
+        value: "true"

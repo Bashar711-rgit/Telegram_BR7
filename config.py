@@ -220,6 +220,36 @@ def setup_logging(
 # =============================================================================
 # Secret Manager (Fernet Encryption)
 # =============================================================================
+# ══ v19.0.0 (أمن حرج): كلمة مرور اللوحة ══
+# قبل v19.0.0 كانت لـ DASHBOARD_PASSWORD قيمة افتراضية مكتوبة في الكود (ومنشورة
+# في تاريخ git). ولأن مسار «استعادة المالك» يعيد تعيين كلمة مرور المالك لكل من
+# يعرف كلمة مرور env، فالقيمة المنشورة = استيلاء كامل على اللوحة. الآن: لا قيمة
+# افتراضية، وأي قيمة مسرّبة معروفة تُرفض (مقارنة بالبصمة لا بالنص).
+_LEAKED_DASHBOARD_PASSWORD_SHA256 = frozenset({
+    "750bc3f7934b1f749d26d05d879e828101ddb4ddd88f414d0201b5cc4411f573",
+})
+
+
+def _is_leaked_dashboard_password(pw: str) -> bool:
+    import hashlib
+    return hashlib.sha256(str(pw or "").encode("utf-8")).hexdigest() in _LEAKED_DASHBOARD_PASSWORD_SHA256
+
+
+def _dashboard_env_password() -> str:
+    """DASHBOARD_PASSWORD من البيئة، أو "" إن غابت أو كانت قيمة مسرّبة/قصيرة."""
+    raw = str(os.getenv("DASHBOARD_PASSWORD", "") or "")
+    if not raw:
+        return ""
+    if _is_leaked_dashboard_password(raw) or len(raw) < 8:
+        import logging
+        logging.getLogger(__name__).critical(
+            "DASHBOARD_PASSWORD مرفوضة (قيمة مسرّبة معروفة أو أقصر من 8) — "
+            "استعادة المالك من env معطّلة حتى تُضبط كلمة مرور جديدة قوية على Render"
+        )
+        return ""
+    return raw
+
+
 class SecretManager:
     _cache: Dict[str, Any] = {}
     _fernet: Optional[Fernet] = None
@@ -427,6 +457,8 @@ class _ConfigData:
     # يمنع انفجار الذاكرة (hard_reset ×3 عند 456MB) وحلقة الإسقاط الشاملة.
     # 0 = معطّل.
     QUEUE_ADMISSION_MAX: int
+    # v19.0.0 (R17/R18): رفض FastGate المبكر قبل طابور DB (بضمانات allowlist/allow rules)
+    EARLY_FAST_REJECT_ENABLED: bool
     # تخفيف الحمل التلقائي (drain mode): عمق الطابور ≥ هذا الحد → fuzzy
     # يُعطّل مؤقتاً (exact/regex فقط) وإثراء المرسل عبر تيليجرام يتوقف —
     # الطاقة كلها للتنبيهات. يعود كل شيء تلقائياً تحت حد التعافي (hysteresis).
@@ -656,8 +688,8 @@ class _ConfigData:
 
     # ══ v15.1.0 Lightweight Control Dashboard ══
     # لوحة التحكم الخفيفة على نفس خادم aiohttp (صفر deps، صفر خيوط جديدة).
-    # بيانات الدخول الافتراضية bashar / bashar123r (طلب المالك) وتُتجاوز
-    # عبر env: DASHBOARD_USERNAME / DASHBOARD_PASSWORD. الجلسات HttpOnly
+    # v19.0.0: لا كلمة مرور افتراضية — DASHBOARD_PASSWORD من env حصراً
+    # (بدونها تُعطَّل استعادة المالك وإنشاؤه من env). اسم المستخدم الافتراضي bashar. الجلسات HttpOnly
     # SameSite=Strict + CSRF + Rate Limit + قفل محاولات. الأسرار (Session
     # Strings / API Hash / Bot Token) لا تُعرض في الواجهة أبداً.
     DASHBOARD_ENABLED: bool
@@ -1167,6 +1199,7 @@ class Config:
             # ══ v15.5.0 Fresh-First Stability ══
             QUEUE_FRESH_PRIORITY=SecretManager.get_int("QUEUE_FRESH_PRIORITY", 8, required=False),
             QUEUE_ADMISSION_MAX=SecretManager.get_int("QUEUE_ADMISSION_MAX", 400, required=False),
+            EARLY_FAST_REJECT_ENABLED=SecretManager.get_bool("EARLY_FAST_REJECT_ENABLED", True),
             FUZZY_DEGRADE_QUEUE_DEPTH=SecretManager.get_int("FUZZY_DEGRADE_QUEUE_DEPTH", 200, required=False),
             FUZZY_RECOVER_QUEUE_DEPTH=SecretManager.get_int("FUZZY_RECOVER_QUEUE_DEPTH", 100, required=False),
             PRODUCER_POP_BATCH=SecretManager.get_int("PRODUCER_POP_BATCH", 16, required=False),
@@ -1295,7 +1328,7 @@ class Config:
             # ══ v15.1.0 Control Dashboard ══
             DASHBOARD_ENABLED=SecretManager.get_bool("DASHBOARD_ENABLED", True),
             DASHBOARD_USERNAME=str(SecretManager.get("DASHBOARD_USERNAME", "bashar", required=False) or "bashar"),
-            DASHBOARD_PASSWORD=str(SecretManager.get("DASHBOARD_PASSWORD", "bashar123r", required=False) or "bashar123r"),
+            DASHBOARD_PASSWORD=_dashboard_env_password(),  # v19.0.0: بلا قيمة افتراضية
             DASHBOARD_SESSION_TTL_MINUTES=SecretManager.get_int("DASHBOARD_SESSION_TTL_MINUTES", 480, required=False),
             DASHBOARD_MAX_SESSIONS=SecretManager.get_int("DASHBOARD_MAX_SESSIONS", 10, required=False),
             DASHBOARD_API_RATE_PER_MIN=SecretManager.get_int("DASHBOARD_API_RATE_PER_MIN", 120, required=False),
@@ -1574,8 +1607,8 @@ class Config:
 #     الحدث الطازج يُسلّم متأخراً بدل إسقاطه (قتل نمط stale_dropped_
 #     queue_wait=285 أسقاط من بوت حي). فوق التشبع يبقى صمام القبول
 #     عند الالتقاط هو الحارس (تكلفة صفر كما v15.4.1).
-BOT_VERSION: Final = "18.9.0"
-BOT_CODENAME: Final = "ربط الحساب بتطبيق API مخصص (v18.9.0): معالج ربط الحسابات يقبل api_id/api_hash صريحة لكل حساب (توصية تيليجرام: تطبيق لكل حساب) عبر اللوحة الداخلية وبوابة الخدمة معاً — فحص شكل مسبق قبل أي اتصال بشبكة تيليجرام (API_ID رقم موجب وAPI_HASH 32 حرفاً سداسي عشري) وخطأ عربي واضح api_creds_invalid بلا تسجيل كبداية فاشلة — الحفظ والتفعيل آليان (الصف يخزن اعتماديات التطبيق مشفرة Fernet) — توافق خلفي حرفي: بلا حقول صريحة يُستخدم PANEL_API_* ثم أول حساب env كما v18.8.0 على قاعدة زمن وصول Telegram الحقيقي (v18.8.0): بطاقة المشرفين تعرض «قبل X» و«🕐 الوصول بتوقيت الرياض» من msg_date_ts بدل وقت معالجة البوت + فلترة أسرع: قراءة حقائق الوصول بالتوازي (gather)، منع محاولة الحل الشبكية المكررة (_v177_resolve_attempted)، وسقف إثراء المرسل في الـpipeline (PIPELINE_ENRICH_TIMEOUT_S=1.5s) على قاعدة بطاقة المشرفين (v18.3.0): المرحلة ب من التوزيع المزدوج — كل بطاقة إدارية تحمل أزرار العمل التفاعلية (استلام/تصنيف/تقييم/متقدم) بآلة حالات supervisor_tasks + callbacks خلف ADMIN_TASKS_ENABLED (فشل-آمن لا يمس مسار الأعضاء ولا المرحلة أ) على قاعدة المرحلة أ (v18.2.0): كل بطاقة طلب تُرسل لوجهتين مستقلتين (الأعضاء عبر المسار القائم حرفياً + الإدارة عبر بوت إداري مستقل خلف DUAL_ALERTS_ENABLED/ADMIN_CARD_ENABLED بفشل-آمن لا يمس مسار الأعضاء) على قاعدة النسخة المكتملة الموحّدة (v18.1.0): أزرار 100% بإيصالات كاملة + محرك تسليم V2 حي (deliver_alert/outbox ذرّي) + وصول المرسل من جذوره (link-access v17.6) + الحل اللحظي للهوية (v17.7) + اتجاه عربي RTL موحّد (v17.8) + صيغة openmessage الحصرية للمراسلة (v17.9) + حارس ذاكرة ذكي بعتبة موحّدة (v18.0.0) + إصلاحات إنتاج الجذرية الستة (v18.0.1) + خط أساس اختباري مصفّر (1552/1552 صفر فشل)"
+BOT_VERSION: Final = "19.0.0"
+BOT_CODENAME: Final = "إصلاح شامل أمني وأداء (v19.0.0): /health/full منقّح بلا أرقام هواتف + إزالة كلمة مرور اللوحة الافتراضية المسرّبة + أوامر المستوى الأعلى للمالك فقط + رفض FastGate المبكر قبل طابور DB + إصلاح جذري لأعمدة int4 التي عطّلت بطاقة المشرفين على PostgreSQL على قاعدة ربط الحساب بتطبيق API مخصص (v18.9.0): معالج ربط الحسابات يقبل api_id/api_hash صريحة لكل حساب (توصية تيليجرام: تطبيق لكل حساب) عبر اللوحة الداخلية وبوابة الخدمة معاً — فحص شكل مسبق قبل أي اتصال بشبكة تيليجرام (API_ID رقم موجب وAPI_HASH 32 حرفاً سداسي عشري) وخطأ عربي واضح api_creds_invalid بلا تسجيل كبداية فاشلة — الحفظ والتفعيل آليان (الصف يخزن اعتماديات التطبيق مشفرة Fernet) — توافق خلفي حرفي: بلا حقول صريحة يُستخدم PANEL_API_* ثم أول حساب env كما v18.8.0 على قاعدة زمن وصول Telegram الحقيقي (v18.8.0): بطاقة المشرفين تعرض «قبل X» و«🕐 الوصول بتوقيت الرياض» من msg_date_ts بدل وقت معالجة البوت + فلترة أسرع: قراءة حقائق الوصول بالتوازي (gather)، منع محاولة الحل الشبكية المكررة (_v177_resolve_attempted)، وسقف إثراء المرسل في الـpipeline (PIPELINE_ENRICH_TIMEOUT_S=1.5s) على قاعدة بطاقة المشرفين (v18.3.0): المرحلة ب من التوزيع المزدوج — كل بطاقة إدارية تحمل أزرار العمل التفاعلية (استلام/تصنيف/تقييم/متقدم) بآلة حالات supervisor_tasks + callbacks خلف ADMIN_TASKS_ENABLED (فشل-آمن لا يمس مسار الأعضاء ولا المرحلة أ) على قاعدة المرحلة أ (v18.2.0): كل بطاقة طلب تُرسل لوجهتين مستقلتين (الأعضاء عبر المسار القائم حرفياً + الإدارة عبر بوت إداري مستقل خلف DUAL_ALERTS_ENABLED/ADMIN_CARD_ENABLED بفشل-آمن لا يمس مسار الأعضاء) على قاعدة النسخة المكتملة الموحّدة (v18.1.0): أزرار 100% بإيصالات كاملة + محرك تسليم V2 حي (deliver_alert/outbox ذرّي) + وصول المرسل من جذوره (link-access v17.6) + الحل اللحظي للهوية (v17.7) + اتجاه عربي RTL موحّد (v17.8) + صيغة openmessage الحصرية للمراسلة (v17.9) + حارس ذاكرة ذكي بعتبة موحّدة (v18.0.0) + إصلاحات إنتاج الجذرية الستة (v18.0.1) + خط أساس اختباري مصفّر (1552/1552 صفر فشل)"
 
 # =============================================================================
 # Pre-built config instance

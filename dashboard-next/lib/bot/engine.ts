@@ -1,13 +1,13 @@
 import { fetchJson } from '../http';
 import { getService } from '../render';
 import { requireService } from '../supabase';
+import { RENDER_URL, healthFullHeaders } from './render-url';
 
 /**
  * Real engine status — derived live from Render public health endpoints and the
  * Render service API. No cached/stored "running" value is ever trusted.
  */
 
-const RENDER_URL = () => process.env.RENDER_URL || 'https://telegram-br7-7oyu.onrender.com';
 
 export type EngineState =
   | 'running' | 'degraded' | 'starting' | 'stopping' | 'restarting'
@@ -41,7 +41,7 @@ export type BotStatus = {
 
 async function fetchFull(): Promise<Record<string, unknown> | null> {
   try {
-    const r = await fetchJson<Record<string, unknown>>(`${RENDER_URL()}/health/full`, { timeoutMs: 8000 });
+    const r = await fetchJson<Record<string, unknown>>(`${RENDER_URL()}/health/full`, { timeoutMs: 8000, headers: healthFullHeaders() });
     return r.status === 200 && r.data ? r.data : null;
   } catch {
     return null;

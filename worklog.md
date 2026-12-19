@@ -1,3 +1,31 @@
+## 2026-12-19 — v19.0.0 — إصلاح شامل: الأمن والأداء وبطاقة المشرفين (طلب المالك، من تقرير التدقيق الشامل)
+
+### الأمن
+1. **حرج — كلمة مرور اللوحة**: أُزيلت القيمة الافتراضية المكتوبة في `config.py` (كانت منشورة في git، ومسار «استعادة المالك» يعيد تعيين كلمة مرور المالك لمن يعرفها = استيلاء كامل). القيمة المسرّبة تُرفض بالبصمة حتى لو ضُبطت في env، وكذلك أي كلمة أقصر من 8. أُزيلت بيانات الدخول الصريحة من `scripts/br7_panel_smoke.sh`.
+2. **R1 `/health/full`**: النسخة العامة تُخفي الهاتف (آخر 4 أرقام) وتحذف معرّفات المحادثات/المرسلين؛ الكاملة بـ `HEALTH_FULL_TOKEN` في ترويسة فقط (مقارنة زمن-ثابت، لا `?token=`). لوحة Vercel ترسل التوكن إن ضُبط.
+3. **R4**: `addadmin/removeadmin/restart/backup` للمالك و`ADMIN_USER_IDS` حصراً (لا لأعضاء القناة ولا المفوَّضين الديناميكيين).
+4. **R5**: أوامر `main.py` القديمة المغيّرة (`block/unblock/purge/unspam`) تتطلب مشرف بيئة.
+5. **R6**: رسالة جاهزة واحدة لكل طلب (منع إغراق صاحب الطلب من حساب المراقبة).
+6. **R10**: هوية مبلِّغ `/report` عبر ContextVar لكل مهمة. **R11**: `/start@bot` و`/start <param>`.
+
+### الأداء (R17/R18)
+7. **رفض FastGate المبكر قبل طابور DB** (`EARLY_FAST_REJECT_ENABLED`، افتراضي مفعّل): نفس قرار البوابة (مكافئ no_keyword) يُطبق عند الالتقاط فلا تدخل الرسائل المرفوضة حتماً طابور PostgreSQL البعيد (~400ms/رحلة). ضمانات: allowlist (مرسل/محادثة) وأي قاعدة allow مفعّلة تُعطّله؛ الوسائط والنص الفارغ لا يُمسّان؛ مكافحة السبام تُغذّى خلفياً. عدّاد جديد `unified_gate.capture_early_fast_rejected`.
+
+### بطاقة المشرفين (R19 — السبب الجذري)
+8. أعمدة `supervisor_tasks.admin_chat_id/claimed_by_id` و`supervisor_task_events.actor_id` و`sender_labels.labeled_by_id` بقيت **int4** على PostgreSQL (ترجمة DDL لا تحوّل إلا `INTEGER NOT NULL`). معرّف قناة المشرفين `-100…` يتجاوز int4 ⇒ فشل كل INSERT بصمت (debug) ⇒ `tasks_total=0` و`admin_card_legacy_fallback=439/439` حياً (سجلات Render: `reason=no_alert_row`). الإصلاح: ترحيل `_migrate_bigint_ids_v190` idempotent + DDL بـ BIGINT + تحذيرات محدودة التكرار بدل debug لفشل إدراج المهمة و`insert_alert_planned`.
+
+### البنية
+9. **R3**: مصدر واحد لعنوان Render في dashboard-next (`lib/bot/render-url.ts`) — الاحتياط كان خدمة `7oyu` الميتة؛ `vercel.json` محدّث إلى `21kn`.
+10. **R7**: `requirements.lock` يضم argon2-cffi وpyotp وpyahocorasick (CI يختبر مسار الإنتاج). **R9**: `render.yaml` يعرّف المفاتيح الناقصة.
+
+### التحقق
+- السويت الكاملة خضراء مع اعتماديات الإنتاج (Argon2/TOTP/AC) + 53 اختباراً جديداً في `tests/test_v19_0_security.py`؛ `tsc --noEmit` للوحة Vercel نظيف.
+
+### على المالك بعد النشر
+- **تدوير `DASHBOARD_PASSWORD` على Render** إلى قيمة جديدة قوية (القديمة الافتراضية مكشوفة في تاريخ git)، وتغيير كلمة مرور المالك من اللوحة إن كانت هي نفسها.
+- ضبط `HEALTH_FULL_TOKEN` على Render وVercel (اختياري — بدونه تبقى النسخة العامة المنقّحة).
+- مراقبة `/health/full`: `supervisor_cards.tasks_total` يجب أن يرتفع، و`capture_rejected_queue_full` أن يتوقف عن النمو.
+
 ## 2026-12-19 — v18.9.0 — ربط الحساب بتطبيق API مخصص — إضافة حساب BR7Manager (طلب المالك)
 
 ### الطلب الحرفي المنفذ

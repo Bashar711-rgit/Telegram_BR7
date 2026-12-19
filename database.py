@@ -432,6 +432,7 @@ class EnhancedDatabase(LinkAccessMixin):
             await self._migrate_supervisor_tasks_v183()  # v18.3.0: بطاقة المشرفين
             await self._migrate_dual_alert_channels_v184()  # v18.4.0: بطاقة التنبيه
             await self._migrate_arrival_ts_v188()  # v18.8.0: زمن وصول Telegram الحقيقي
+            await self._migrate_bigint_ids_v190()  # v19.0.0: أعمدة معرفات int4 المتبقية (R19)
             await self._ensure_queue_dedup_index()
             await self._create_indexes()
             self.is_connected = True
@@ -1734,6 +1735,21 @@ class EnhancedDatabase(LinkAccessMixin):
                 f"Database migration v12.1.0: processing_queue inflight (+{added} columns)"
             )
 
+    def _warn_limited(self, key: str, msg: str, every_s: float = 300.0) -> None:
+        """v19.0.0: تحذير لا يتكرر لنفس المفتاح أكثر من مرة كل every_s (مع عدّاد)."""
+        try:
+            st = self.__dict__.setdefault("_warn_state", {})
+            last, n = st.get(key, (0.0, 0))
+            now = time.time()
+            n += 1
+            if now - last >= every_s:
+                logger.warning(f"{msg} (occurrences={n})")
+                st[key] = (now, 0)
+            else:
+                st[key] = (last, n)
+        except Exception:
+            pass
+
     @staticmethod
     def _pg_translate_ddl(s: str) -> str:
         """ترجمة DDL من لهجة SQLite إلى PostgreSQL — نفس السلسلة التي كانت
@@ -1934,6 +1950,60 @@ class EnhancedDatabase(LinkAccessMixin):
                 f"Database migration v18.8.0: real-arrival timestamp columns "
                 f"(+{added} columns)"
             )
+
+    # v19.0.0 (R19 — السبب الجذري): ترجمة DDL لا تحوّل إلا «INTEGER NOT NULL»
+    # وأسماء محددة إلى BIGINT، فبقيت هذه الأعمدة int4 على PostgreSQL. معرّف
+    # قناة المشرفين (-100…) ومعرفات المستخدمين الحديثة (> 2^31) تتجاوز int4،
+    # ففشل كل INSERT في supervisor_tasks بصمت (debug) — tasks_total=0 و
+    # admin_card_legacy_fallback=439/439 في الإنتاج. ALTER TYPE BIGINT
+    # idempotent (بلا أثر إن كان العمود BIGINT أصلاً)، والجدول الغائب يُتجاوز.
+    _BIGINT_V190_COLUMNS = (
+        ("supervisor_tasks", "chat_id"),
+        ("supervisor_tasks", "message_id"),
+        ("supervisor_tasks", "sender_id"),
+        ("supervisor_tasks", "claimed_by_id"),
+        ("supervisor_tasks", "admin_chat_id"),
+        ("supervisor_tasks", "admin_message_id"),
+        ("supervisor_task_events", "task_id"),
+        ("supervisor_task_events", "actor_id"),
+        ("sender_labels", "labeled_by_id"),
+        ("supervisor_card_copies", "alert_id"),
+        ("users", "user_id"),
+        ("group_messages", "user_id"),
+        ("group_messages", "reply_to_user_id"),
+        ("message_analysis", "user_id"),
+    )
+
+    async def _migrate_bigint_ids_v190(self) -> None:
+        if self.db_type != "postgresql":
+            return
+        try:
+            rows = await self._fetchall(
+                "SELECT table_name, column_name, data_type FROM information_schema.columns "
+                "WHERE table_schema = current_schema()", ())
+        except Exception as e:
+            logger.warning(f"bigint v190 introspection failed: {type(e).__name__}: {str(e)[:120]}")
+            return
+        types = {(str(r.get("table_name")), str(r.get("column_name"))): str(r.get("data_type") or "")
+                 for r in rows or []}
+        widened, failed = 0, []
+        for table, col in self._BIGINT_V190_COLUMNS:
+            dt = types.get((table, col))
+            if dt is None or dt == "bigint":
+                continue  # جدول/عمود غائب أو موسَّع أصلاً
+            try:
+                await self._execute(f"ALTER TABLE {table} ALTER COLUMN {col} TYPE BIGINT")
+                widened += 1
+            except Exception as e:
+                failed.append(f"{table}.{col}")
+                logger.error(
+                    f"bigint v190 migration FAILED: {table}.{col} ({dt}): "
+                    f"{type(e).__name__}: {str(e)[:160]}")
+        await self._commit()
+        if widened or failed:
+            logger.info(
+                f"Database migration v19.0.0: int4 id columns widened to BIGINT "
+                f"({widened} widened, {len(failed)} failed)")
 
     @staticmethod
     def _claim_payload(event_id: Any, raw: Any) -> dict:
@@ -4570,7 +4640,9 @@ class EnhancedDatabase(LinkAccessMixin):
             await self._commit()
             return bool(changed)
         except Exception as e:
-            logger.debug(f"insert_alert_planned skipped: {type(e).__name__}: {str(e)[:120]}")
+            self._warn_limited(
+                "insert_alert_planned",
+                f"insert_alert_planned FAILED: {type(e).__name__}: {str(e)[:160]}")
             return False
 
     async def record_delivery_attempt(
@@ -5695,6 +5767,25 @@ class EnhancedDatabase(LinkAccessMixin):
             logger.debug(f"apply_rules skipped: {e}")
             return None
 
+    async def has_enabled_allow_rules(self) -> bool:
+        """v19.0.0: هل توجد قاعدة مفعّلة بإجراء allow؟ (نفس كاش apply_rules).
+
+        قاعدة allow تقبل رسالة بلا كلمة مفتاحية، فالرفض المبكر عند الالتقاط
+        يُعطَّل بالكامل عند وجود أي منها. فشل-آمن: الخطأ = True (لا رفض مبكر).
+        """
+        try:
+            now = time.time()
+            if self._rules_cache is not None and now < self._rules_cache[0]:
+                rules = self._rules_cache[1]
+            else:
+                rules = await self.list_rules(limit=200)
+                rules = [r for r in rules if r.get("enabled")]
+                ttl = max(5.0, float(os.getenv("RULES_CACHE_TTL", "30")))
+                self._rules_cache = (now + ttl, rules)
+            return any(str(r.get("action") or "").lower() == "allow" for r in rules)
+        except Exception:
+            return True
+
     # ─── Allowlist ─────────────────────────────────────────────────────────
     def _invalidate_allowed_cache(self) -> None:
         self._allowed_cache = None
@@ -6172,12 +6263,12 @@ class EnhancedDatabase(LinkAccessMixin):
                 sender_id INTEGER NOT NULL DEFAULT 0,
                 state TEXT DEFAULT 'new',
                 claimed_by TEXT DEFAULT '',
-                claimed_by_id INTEGER DEFAULT 0,
+                claimed_by_id BIGINT DEFAULT 0,
                 classification TEXT DEFAULT '',
                 rating TEXT DEFAULT '',
                 advanced TEXT DEFAULT '',
-                admin_chat_id INTEGER DEFAULT 0,
-                admin_message_id INTEGER DEFAULT 0,
+                admin_chat_id BIGINT DEFAULT 0,
+                admin_message_id BIGINT DEFAULT 0,
                 msg_date_ts REAL DEFAULT 0,
                 created_at REAL,
                 updated_at REAL
@@ -6189,7 +6280,7 @@ class EnhancedDatabase(LinkAccessMixin):
                 task_id INTEGER NOT NULL,
                 action TEXT DEFAULT '',
                 actor TEXT DEFAULT '',
-                actor_id INTEGER DEFAULT 0,
+                actor_id BIGINT DEFAULT 0,
                 detail TEXT DEFAULT '',
                 created_at REAL
             )
@@ -6249,7 +6340,10 @@ class EnhancedDatabase(LinkAccessMixin):
             )
             await self._commit()
         except Exception as e:
-            logger.debug(f"supervisor task insert skipped: {type(e).__name__}: {str(e)[:120]}")
+            # v19.0.0: كان debug فاختفى السبب الجذري أسابيع — تحذير محدود التكرار
+            self._warn_limited(
+                "sv_task_insert",
+                f"supervisor task insert FAILED: {type(e).__name__}: {str(e)[:160]}")
         try:
             row = await self._fetchone(
                 "SELECT * FROM supervisor_tasks WHERE msg_hash = ?",
@@ -6393,7 +6487,7 @@ class EnhancedDatabase(LinkAccessMixin):
                 sender_id INTEGER PRIMARY KEY,
                 label TEXT DEFAULT '',
                 labeled_by TEXT DEFAULT '',
-                labeled_by_id INTEGER DEFAULT 0,
+                labeled_by_id BIGINT DEFAULT 0,
                 created_at REAL,
                 updated_at REAL
             )

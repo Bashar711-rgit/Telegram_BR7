@@ -18,8 +18,8 @@ import { requireService } from '../supabase';
 import { fetchJson } from '../http';
 import { listEnvVars } from '../render';
 import { mirrorList } from './env-mirror';
+import { RENDER_URL, healthFullHeaders } from './render-url';
 
-const RENDER_URL = () => process.env.RENDER_URL || 'https://telegram-br7-7oyu.onrender.com';
 
 export type PanelRowView = { id: number; phone_masked: string; monitoring_enabled: boolean; status: string | null };
 export type MonitorView = { name: string; row_id: number | null; phone_masked: string | null; source: string | null; connected: boolean; needs_relogin: boolean };
@@ -37,13 +37,15 @@ export type ReconcileReport = {
 
 function maskPhone(p: string | null | undefined): string | null {
   if (!p) return null;
+  // v19.0.0: المحرك يرسل الرقم مُخفى مسبقاً («••••1234») — يُمرَّر كما هو
+  if (p.startsWith('••••')) return p;
   const digits = p.replace(/\D/g, '');
   return digits.length > 4 ? `••••${digits.slice(-4)}` : '••••';
 }
 
 async function fetchMonitorDetail(): Promise<MonitorView[] | null> {
   try {
-    const r = await fetchJson<Record<string, unknown>>(`${RENDER_URL()}/health/full`, { timeoutMs: 10000 });
+    const r = await fetchJson<Record<string, unknown>>(`${RENDER_URL()}/health/full`, { timeoutMs: 10000, headers: healthFullHeaders() });
     if (r.status !== 200 || !r.data) return null;
     const detail = (r.data as { monitor_detail?: unknown }).monitor_detail;
     if (!Array.isArray(detail)) return null;

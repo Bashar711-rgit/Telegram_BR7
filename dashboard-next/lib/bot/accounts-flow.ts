@@ -11,8 +11,8 @@
  * - فشل-مغلق: بلا ENGINE_COMMAND_SECRET لا يُرسل أي نداء (service_disabled).
  */
 import { fetchJson } from '../http';
+import { RENDER_URL } from './render-url';
 
-const RENDER_URL = () => process.env.RENDER_URL || 'https://telegram-br7-7oyu.onrender.com';
 
 /** لقطة آمنة لعملية الربط تعود من المحرك — بلا عملاء ولا أسرار ولا hash. */
 export type LinkOpView = {

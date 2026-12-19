@@ -30,7 +30,7 @@ export default function OverviewPage() {
       lines: [
         { k: 'الخدمة', v: data?.render.name || '—' },
         { k: 'آخر نشر', v: <DeployStatus d={data?.render.latestDeploy} /> },
-        { k: 'الرابط', v: <a className="text-panel-accent underline" href="https://telegram-br7.onrender.com/health" target="_blank" rel="noreferrer">/health</a> },
+        { k: 'الرابط', v: <a className="text-panel-accent underline" href="https://telegram-br7-21kn.onrender.com/health" target="_blank" rel="noreferrer">/health</a> },
       ],
     },
     {

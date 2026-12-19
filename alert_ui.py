@@ -109,6 +109,10 @@ _BUTTON_RETRY_ERRORS = (
 )
 
 
+
+# v19.0.0 (R11): /start بكل أشكاله — المعالج العام يستثني ^/start\b أصلاً
+START_PATTERN = r"^/start(?:@\w+)?(?:\s+\S.*)?$"
+
 def _mk_url_button(text: str, url: str) -> Any:
     if _MODERN_TL:
         return KeyboardInlineButton(text, type=InlineButtonTypeUrl(url=url))
@@ -291,7 +295,8 @@ class AlertBotClient:
         # ══ v18.4.0 (بطاقة التنبيه): /start في خاص البوت ══
         # على كل مشرف أن يضغط Start أولاً (مواصفة حرفية) — الرد يوثّق
         # التفعيل ويخبر المشرف بحالته من ADMIN_USER_IDS.
-        @client.on(events.NewMessage(pattern=r"^/start$", incoming=True))
+        # v19.0.0 (R11): يقبل أيضاً /start@bot و/start <param> (روابط t.me/bot?start=…)
+        @client.on(events.NewMessage(pattern=START_PATTERN, incoming=True))
         async def _bot_start(ev: Any) -> None:  # pragma: no cover - wiring only
             await self._handle_bot_start(ev)
 

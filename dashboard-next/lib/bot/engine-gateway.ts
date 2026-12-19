@@ -11,8 +11,8 @@
  * لا تسريب تفاصيل، والنتيجة تعود كما هي من المحرك — لا نجاح وهمي أبداً.
  */
 import { fetchJson } from '../http';
+import { RENDER_URL } from './render-url';
 
-const RENDER_URL = () => process.env.RENDER_URL || 'https://telegram-br7-7oyu.onrender.com';
 
 export type EngineGatewayResult<T = Record<string, unknown>> = {
   ok: boolean;

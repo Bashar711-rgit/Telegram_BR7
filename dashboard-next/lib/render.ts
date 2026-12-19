@@ -1,7 +1,7 @@
 import { fetchJson } from './http';
+import { RENDER_URL } from './bot/render-url';
 
 const BASE = 'https://api.render.com/v1';
-const RENDER_URL = () => process.env.RENDER_URL || 'https://telegram-br7.onrender.com';
 
 function authHeaders(): Record<string, string> {
   return {

@@ -3,7 +3,7 @@
 # يشغّل البوت بإعدادات مينيمال ويفحص: الصحة، اللوحة، المصادقة+CSRF،
 # معالج الربط (تحقق الرقم/منع التكرار/استدعاء تيليجرام الفعلي)، وجدول panel_accounts.
 set -e
-cd /home/z/my-project/br7_bot
+cd "$(dirname "$0")/.."
 
 export DB_TYPE=sqlite
 export DB_FILE=/tmp/br7_smoke3.db
@@ -13,13 +13,14 @@ export KEEP_ALIVE_INTERVAL_SECONDS=0
 export TARGET_GROUP_ID=1
 export ADMIN_CHAT_ID=1
 export LOG_FILE=/tmp/br7_smoke3.log
-export PYTHONPATH=/home/z/my-project/br7_bot
+export PYTHONPATH="$PWD"
 export MAIN_API_ID=123456
-export MAIN_API_HASH=0123456789abcdef0123456789abcdef
+export MAIN_API_HASH="${SMOKE_API_HASH:-0123456789abcdef0123456789abcdef}"  # قيمة وهمية — لا اتصال حقيقي
 export MAIN_PHONE=+9999999999
 export MAIN_SESSION_NAME=smoke3
-export DASHBOARD_USERNAME=bashar
-export DASHBOARD_PASSWORD=bashar123r
+# v19.0.0 (R2): لا بيانات دخول مكتوبة في git — تُقرأ من البيئة أو تُولَّد عشوائياً للفحص المحلي
+export DASHBOARD_USERNAME="${SMOKE_DASH_USER:-smoke_admin}"
+export DASHBOARD_PASSWORD="${SMOKE_DASH_PASS:-$(python3 -c 'import secrets;print(secrets.token_urlsafe(18))')}"
 
 .venv/bin/python main.py > /tmp/br7_smoke3_boot.log 2>&1 &
 BOT_PID=$!
@@ -40,9 +41,9 @@ echo '=== 2) API محمي بلا جلسة → 401 ==='
 echo "accounts=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/admin/api/accounts)"
 echo "add_start=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18080/admin/api/accounts/add/start -H 'Content-Type: application/json' -d '{"phone":"+966501234567"}')"
 
-echo '=== 3) دخول bashar/bashar123r → كوكي جلسة ==='
+echo '=== 3) دخول (DASHBOARD_USERNAME/PASSWORD من البيئة) → كوكي جلسة ==='
 curl -s -c /tmp/br7_dash_cookies.txt -X POST http://127.0.0.1:18080/admin/api/login \
-  -H 'Content-Type: application/json' -d '{"username":"bashar","password":"bashar123r"}' | head -c 120; echo
+  -H 'Content-Type: application/json' -d "{\"username\":\"${DASHBOARD_USERNAME}\",\"password\":\"${DASHBOARD_PASSWORD}\"}" | head -c 120; echo
 TOKEN=$(grep br7dash /tmp/br7_dash_cookies.txt | awk '{print $7}')
 echo "cookie_len=${#TOKEN}"
 

@@ -7,7 +7,7 @@
     },
     {
       "source": "/admin/api/:path*",
-      "destination": "https://telegram-br7-7oyu.onrender.com/admin/api/:path*"
+      "destination": "https://telegram-br7-21kn.onrender.com/admin/api/:path*"
     },
     {
       "source": "/admin",
