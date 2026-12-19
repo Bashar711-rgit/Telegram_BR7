@@ -2748,7 +2748,7 @@ class EnhancedAccountMonitor:
     def _prefetch_facts(self, data: Dict[str, Any]) -> None:
         """v19.2.0: إطلاق _load_v176_facts خلفياً على نسخة بيانات منفصلة."""
         try:
-            if not data.get("has_text") or not data.get("_fast_lane"):
+            if not data.get("has_text") or data.get("_recovered"):
                 return
             key = (data.get("chat_id"), data.get("message_id"))
             store = self.__dict__.setdefault("_facts_prefetch", {})
@@ -2783,7 +2783,7 @@ class EnhancedAccountMonitor:
         except Exception:
             cap = 0.3
         if task is None:
-            if not data.get("_fast_lane"):
+            if data.get("_recovered"):
                 await self._load_v176_facts(data, sender_id=sender_id, chat_id=chat_id)
                 return
             holder: Dict[str, Any] = {"topic_id": data.get("topic_id"),
@@ -4429,7 +4429,7 @@ class EnhancedAccountMonitor:
                 return False
         _dd = get_deduplicator()
         _fast_claim = getattr(_dd, "check_and_claim_fast", None) \
-            if data.get("_fast_lane") and not data.get("_recovered") else None
+            if not data.get("_recovered") else None
         if _fast_claim is not None:
             # v19.2.0: حجز الذاكرة فوري والحجز الدائم في DB خلفي
             claimed = bool(_fast_claim(dedup_fp))
@@ -4553,7 +4553,7 @@ class EnhancedAccountMonitor:
                 monitor=self, data=data, chat_info=chat_info,
                 event_chat_username=chat_username, send_client=send_client,
             )
-            if data.get("_fast_lane"):
+            if not data.get("_recovered"):
                 # v19.2.0: سقف للإثراء الملاحي — المهلة تسقط إلى verify_navigation
                 nav_sender_username = await asyncio.wait_for(
                     _nav_coro,
