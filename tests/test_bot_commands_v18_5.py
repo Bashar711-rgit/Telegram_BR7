@@ -690,7 +690,7 @@ class TestReadOnlyHandlers:
         r = await bc.CommandRouter(make_ctx()).dispatch("/about")
         assert "عن البوت" in r and "Telegram_BR7" in r
         r2 = await bc.CommandRouter(make_ctx()).dispatch("/version")
-        assert "19.1.0" in r2
+        assert "19.2.0" in r2
 
     @pytest.mark.asyncio
     async def test_panel_summary(self):
@@ -997,7 +997,7 @@ class TestAlertUIWiring:
                 replies.append(text)
 
         await ui._handle_command_event(Ev())
-        assert replies and "19.1.0" in replies[0]
+        assert replies and "19.2.0" in replies[0]
 
     @pytest.mark.asyncio
     async def test_handle_command_event_min_ctx_created(self):

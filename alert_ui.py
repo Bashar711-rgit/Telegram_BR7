@@ -43,6 +43,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
+import asyncio
 import json
 
 from dataclasses import dataclass
@@ -66,6 +67,56 @@ from contact_target import (  # noqa: E402
 from unified_alerts.card import is_safe_button_url  # noqa: E402
 # v18.3.0 (بطاقة المشرفين): منطق خالص للتحليل/الصفوف/الصلاحية — بلا شبكة.
 import supervisor_card  # noqa: E402
+
+
+def _shift_card_entities(entities: Any, old_text: str, new_text: str) -> Optional[list]:
+    """v19.2.0: نقل كيانات التنسيق (روابط/غامق) بعد تغيير سطر الاسم.
+
+    بطاقة الأعضاء = سطر الاسم ثم الجسم؛ التعديل يغيّر السطر الأول فقط،
+    فكل كيان في الجسم يُزاح بفرق طول السطر (UTF-16 كما يعدّه تيليجرام)،
+    وأي كيان يمس السطر الأول يُسقط (السطر الجديد نص خام بلا تنسيق).
+    None = لا كيانات (تعديل نص خام كما سابقاً).
+    """
+    if not entities:
+        return None
+    try:
+        old_first = old_text.split("\n", 1)[0]
+        new_first = new_text.split("\n", 1)[0]
+        boundary = utf16_len(old_first)
+        delta = utf16_len(new_first) - boundary
+        out = []
+        for ent in entities:
+            off = int(getattr(ent, "offset", 0) or 0)
+            if off <= boundary:
+                continue
+            try:
+                ent.offset = off + delta
+            except Exception:
+                continue
+            out.append(ent)
+        return out or None
+    except Exception:
+        return None
+
+
+async def _edit_member_card(client: Any, chat: int, mid: int, msg: Any,
+                            old_text: str, new_text: str) -> None:
+    """v19.2.0: تعديل سطر الاسم مع الحفاظ على أزرار البطاقة وتنسيقها.
+
+    editMessage بلا reply_markup يُسقط لوحة الأزرار — فتُمرر كما هي.
+    """
+    markup = getattr(msg, "reply_markup", None) if msg is not None else None
+    ents = _shift_card_entities(
+        list(getattr(msg, "entities", None) or []) if msg is not None else None,
+        old_text, new_text)
+    kwargs: Dict[str, Any] = {"link_preview": False}
+    if markup is not None:
+        kwargs["buttons"] = markup
+    if ents:
+        kwargs["formatting_entities"] = ents
+    else:
+        kwargs["parse_mode"] = None
+    await client.edit_message(chat, mid, new_text, **kwargs)
 # v18.5.0 (نظام الأوامر): سجل الأوامر + الحوكمة + المفوّض — وحدة خالصة
 # بلا أي شبكة في الاستيراد (فشل استيرادها = الأوامر تعطّل بصدق بلا انهيار).
 try:
@@ -751,7 +802,7 @@ class AlertBotClient:
             name_line = supervisor_card.member_name_line(display, label_val, mode)
             new_text = supervisor_card.member_card_edit_text(old_text, name_line)
             if new_text != old_text:
-                await event.client.edit_message(tgt, mid, new_text, parse_mode=None)
+                await _edit_member_card(event.client, tgt, mid, msg, old_text, new_text)
             return True
         except Exception as e:
             logger.debug(f"member card sync skipped: {type(e).__name__}")
@@ -759,6 +810,7 @@ class AlertBotClient:
 
     def _spawn_member_sync_24h(
         self, event: Any, db: Any, sender_id: int, label_val: str,
+        skip_hash: str = "",
     ) -> None:
         """مزامنة بطاقات المرسل في آخر 24 ساعة (حتى 20) — مهمة خلفية."""
         async def _job() -> None:
@@ -773,6 +825,8 @@ class AlertBotClient:
                 mode = str(getattr(CFG, "MEMBERS_LABEL_DISPLAY", "full") or "full")
                 for r in rows or []:
                     try:
+                        if skip_hash and str(r.get("message_hash") or "") == skip_hash:
+                            continue  # عُدّلت لحظياً للتو
                         mid = int(r.get("bot_message_id") or 0)
                         if mid <= 0:
                             continue
@@ -787,8 +841,8 @@ class AlertBotClient:
                         new_text = supervisor_card.member_card_edit_text(
                             old_text, name_line)
                         if new_text != old_text:
-                            await event.client.edit_message(
-                                tgt, mid, new_text, parse_mode=None)
+                            await _edit_member_card(
+                                event.client, tgt, mid, msg, old_text, new_text)
                     except Exception as e:
                         logger.debug(
                             f"member 24h sync row skipped: {type(e).__name__}")
@@ -1022,7 +1076,15 @@ class AlertBotClient:
                 _gus().inc("supervisor_cb_errors")
                 await event.answer("الخدمة غير متاحة حالياً", alert=True)
                 return
-            task = await db.get_supervisor_task(parsed["task_id"])
+            # v19.2.0: القراءات الثلاث المستقلة متوازية (كانت متسلسلة —
+            # 3 رحلات DB/شبكة قبل أي استجابة للمشرف).
+            _task_r, _ctx_r, _actor_r = await asyncio.gather(
+                db.get_supervisor_task(parsed["task_id"]),
+                db.get_supervisor_card_context(parsed["task_id"]),
+                self._sv_actor_name(event),
+                return_exceptions=True,
+            )
+            task = _task_r if isinstance(_task_r, dict) else None
             if not task:
                 _gus().inc("supervisor_cb_errors")
                 await event.answer("المهمة غير موجودة", alert=True)
@@ -1030,7 +1092,10 @@ class AlertBotClient:
             tid = parsed["task_id"]
             action = parsed["action"]
             key = parsed["key"]
-            actor, actor_id = await self._sv_actor_name(event)
+            if isinstance(_actor_r, BaseException):
+                actor, actor_id = await self._sv_actor_name(event)
+            else:
+                actor, actor_id = _actor_r
 
             # ══ صلاحية الأزرار — 7 أيام من إنشاء البطاقة (مواصفة حرفية) ══
             if supervisor_card.is_expired(task):
@@ -1039,7 +1104,8 @@ class AlertBotClient:
                     "⏳ انتهت صلاحية أزرار هذه البطاقة (7 أيام)", alert=True)
                 return
 
-            ctx = await db.get_supervisor_card_context(tid) or {}
+            ctx = _ctx_r if isinstance(_ctx_r, dict) else (
+                await db.get_supervisor_card_context(tid) or {})
             links = self._sv_member_links_from_ctx(ctx)
 
             def _rows(t: Dict[str, Any], menu: str = ""):
@@ -1211,31 +1277,61 @@ class AlertBotClient:
                         "(حساب مخفي/قناة)", alert=True)
                     return
                 label_val = "" if key == "none" else key
-                ok_set = await db.set_sender_label(
-                    sid, label_val, labeled_by=actor, labeled_by_id=actor_id)
+                display = str(ctx.get("display") or "") or "مرسل غير محدد"
+                # ══ v19.2.0: التصنيف اللحظي ══
+                # الحفظ الدائم (sender_labels) وتعديل بطاقة الأعضاء يجريان
+                # في اللحظة نفسها (gather) — لا ينتظر القوسان أمام الاسم أي
+                # كتابة DB. فشل الحفظ → إعادة البطاقة لتصنيفها السابق (صدق).
+                from config import CFG as _CFG_L
+                _instant = bool(getattr(_CFG_L, "INSTANT_LABEL_SYNC", True))
+                if _instant:
+                    try:
+                        _prev_row = await db.get_sender_label(sid)
+                    except Exception:
+                        _prev_row = None
+                    _prev_label = str((_prev_row or {}).get("label") or "")
+                    ok_set, _synced = await asyncio.gather(
+                        db.set_sender_label(
+                            sid, label_val, labeled_by=actor, labeled_by_id=actor_id),
+                        self._sync_member_card_now(event, db, task, label_val, display),
+                        return_exceptions=True,
+                    )
+                    ok_set = ok_set is True
+                    if not ok_set and _synced is True and _prev_label != label_val:
+                        try:
+                            await self._sync_member_card_now(
+                                event, db, task, _prev_label, display)
+                        except Exception:
+                            pass
+                else:
+                    ok_set = await db.set_sender_label(
+                        sid, label_val, labeled_by=actor, labeled_by_id=actor_id)
                 if not ok_set:
                     _gus().inc("supervisor_cb_errors")
                     await event.answer("تعذر حفظ التصنيف", alert=True)
                     return
-                # لقطة على المهمة لعرضها في السطر الإداري
-                await db.set_supervisor_task(tid, classification=label_val)
-                await db.record_supervisor_event(
-                    tid, f"label:{key or 'none'}", actor=actor,
-                    actor_id=actor_id, detail=f"sender={sid}")
                 _gus().inc("supervisor_cb_ok")
                 _gus().inc("supervisor_classified")
-                fresh = await db.get_supervisor_task(tid) or task
-                await event.edit(buttons=self._convert_markup(_rows(fresh)))
                 lbl_ar = supervisor_card.LABEL_AR.get(label_val)
                 await event.answer(
                     f"التصنيف: {lbl_ar}" if lbl_ar else "تمت إزالة التصنيف",
                     alert=True)
-                # ══ مزامنة بطاقة الأعضاء — نفس الطلب خلال ثانيتين ══
-                display = str(ctx.get("display") or "") or "مرسل غير محدد"
-                await self._sync_member_card_now(
-                    event, db, task, label_val, display)
+                # لقطة على المهمة لعرضها في السطر الإداري (بعد رد المشرف)
+                await db.set_supervisor_task(tid, classification=label_val)
+                await db.record_supervisor_event(
+                    tid, f"label:{key or 'none'}", actor=actor,
+                    actor_id=actor_id, detail=f"sender={sid}")
+                fresh = await db.get_supervisor_task(tid) or dict(
+                    task, classification=label_val)
+                await event.edit(buttons=self._convert_markup(_rows(fresh)))
+                if not _instant:
+                    # ══ مزامنة بطاقة الأعضاء — نفس الطلب ══
+                    await self._sync_member_card_now(
+                        event, db, task, label_val, display)
                 # ثم بطاقاته في آخر 24 ساعة (حتى 20) — مهمة خلفية
-                self._spawn_member_sync_24h(event, db, sid, label_val)
+                self._spawn_member_sync_24h(
+                    event, db, sid, label_val,
+                    skip_hash=str(task.get("msg_hash") or ""))
                 # وتحديث كل النسخ الإدارية (سطر التصنيف يتغير)
                 await self._sync_admin_copies(
                     event, db, fresh, exclude_chat=int(dest))

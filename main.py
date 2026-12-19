@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-main.py – Enhanced Telegram Bot v19.1.0 (RENDER CLOUD EDITION, HARDENED)
+main.py – Enhanced Telegram Bot v19.2.0 (RENDER CLOUD EDITION, HARDENED)
 متوافق مع استضافة Render المجانية (Web Service) – تشغيل 24/7
-متوافق مع: monitors.py v15.6.0, config.py v19.1.0 (BOT_VERSION), filter_engine.py v14.5.1, database.py v14.5.1
+متوافق مع: monitors.py v15.6.0, config.py v19.2.0 (BOT_VERSION), filter_engine.py v14.5.1, database.py v14.5.1
 
 v14.5.1 — correction pass (main.py aligned with the v14.5.1 stack):
   * ACCOUNTS is used directly from config (the module-level list). The
@@ -160,7 +160,7 @@ from unified_alerts.activity import ActivityWatchdog  # v14.6.0 Activity Mainten
 from antispam import get_antispam, setup_antispam, get_antispam_snapshot
 from filter_engine import EnhancedFilter
 from monitors import (
-    EnhancedAccountMonitor, HealthMonitor, get_capture_snapshot, alert_latency,
+    EnhancedAccountMonitor, HealthMonitor, get_capture_snapshot, alert_latency, stage_latency,
     register_self_sender,  # v11.5.2 حاجز صدى التنبيهات
 )
 from alert_bot import AlertBot  # v10.8: إرسال التنبيهات عبر Bot API
@@ -570,6 +570,15 @@ class EnhancedTelegramBot:
     def __init__(self) -> None:
         self.db = EnhancedDatabase()
         self.filter = EnhancedFilter()
+        # ══ v19.2.0: حالة المسار السريع في الذاكرة (Fast Lane) ══
+        self._fast_lane_ready = False
+        self._fast_queue: Optional[asyncio.Queue] = None
+        self._fast_seen: Dict[str, float] = {}
+        self._fast_seq = 0
+        self._fast_persist: Dict[str, Any] = {}
+        self._fast_stats: Dict[str, int] = {
+            "dispatched": 0, "processed": 0, "dup": 0, "persist_errors": 0}
+        self._fast_lat: Deque[float] = deque(maxlen=500)
         # ══ v15.6.0: البوابة السرعة — رفض فوري مكافئ لـno_keyword ══
         # بناء الأتمتة من حالة المحرك الحية (مصادر القبول + متغيرات
         # fuzzy). فشل البناء = بوابة معطلة = كل شيء يتحلل كاملاً كما
@@ -741,6 +750,11 @@ class EnhancedTelegramBot:
         """
         logger.info("Consumer loop started")
         internal_queue: asyncio.Queue = asyncio.Queue(maxsize=CFG.MESSAGE_QUEUE_SIZE)
+        # v19.2.0: مخزن الاكات يُنشأ قبل أي عامل (المسار السريع يستخدمه أيضاً)
+        self._pending_acks = deque()  # type: Deque[int]
+        self._ack_wake = asyncio.Event()
+        self._fast_queue = asyncio.Queue(
+            maxsize=max(50, int(getattr(CFG, "FAST_LANE_MAX", 500) or 500)))
         # v15.7.1: مرجع على self لأجل حذف الطابور من لوحة التحكم — خط
         # واحد بلا أي تغيير سلوكي على المنتج/المستهلك.
         self._internal_queue = internal_queue
@@ -913,6 +927,59 @@ class EnhancedTelegramBot:
                             pass
                     await asyncio.sleep(1)
 
+        # ══ v19.2.0: المسار السريع في الذاكرة (Fast Lane) ══
+        # الرسالة الطازجة تدخل طابوراً في الذاكرة لحظة الالتقاط ويعالجها
+        # عمال مخصصون فوراً — بلا انتظار INSERT البعيد ثم سحبة المنتج
+        # (كانتا ~1-10 ثوانٍ على DB بعيد). الحفظ الدائم يجري بالتوازي
+        # (صف in_flight) كشبكة أمان للاسترداد بعد أي انهيار.
+        fast_queue = self._fast_queue
+
+        async def fast_worker(worker_id: int):
+            while self.is_running:
+                event_data = None
+                try:
+                    event_data = await asyncio.wait_for(fast_queue.get(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    continue
+                except asyncio.CancelledError:
+                    break
+                try:
+                    account_name = event_data.get("account_name", "")
+                    monitor = self._get_monitor(account_name)
+                    if monitor is None:
+                        event_data["_attributed_to"] = account_name or "unknown"
+                        for m in self.monitors:
+                            if m.is_connected:
+                                monitor = m
+                                break
+                    if monitor is not None:
+                        await monitor.process_event_from_queue(event_data)
+                        self._fast_lane_ack(event_data)
+                    else:
+                        # لا حساب متصل إطلاقاً — الصف الدائم (in_flight) يُسترد لاحقاً
+                        logger.warning(
+                            "fast lane: no connected monitor — event left for "
+                            "inflight recovery")
+                        self._fast_tokens_forget(event_data)
+                except asyncio.CancelledError:
+                    break
+                except Exception as e:
+                    logger.error(f"Fast worker {worker_id} error: {e}")
+                    # الصف الدائم in_flight يبقى للاسترداد (at-least-once)
+                    self._fast_tokens_forget(event_data)
+                finally:
+                    try:
+                        fast_queue.task_done()
+                    except Exception:
+                        pass
+
+        _fast_n = max(1, int(getattr(CFG, "FAST_LANE_WORKERS", 8) or 8))
+        fast_workers = [
+            asyncio.create_task(fast_worker(i), name=f"fast_worker_{i}")
+            for i in range(_fast_n)
+        ] if bool(getattr(CFG, "FAST_LANE_ENABLED", True)) else []
+        self._fast_lane_ready = bool(fast_workers)
+
         # v15.5.0: منتج واحد دفعي يكفي — PRODUCER_WORKERS × 1-row pops كان
         # سباق قفل بلا فائدة؛ الدفعة الواحدة تُغني عن التعديد. تُترك القيمة
         # للتوافق الخلفي لكن السحبة الدفعية هي المسار الفعلي الآن.
@@ -927,8 +994,6 @@ class EnhancedTelegramBot:
         # commit واحد لكل دفعة (≤512) بدل commit لكل حدث — الاختناق P0
         # المقاس (db_latency 913ms على SELECT 1 + P50 لاق 240 ثانية).
         # كل السياستَين في _ack_flush_ids — المهام ترسل معرفات فقط.
-        self._pending_acks = deque()  # type: Deque[int]
-        self._ack_wake = asyncio.Event()
 
         async def acker():
             while self.is_running:
@@ -950,7 +1015,7 @@ class EnhancedTelegramBot:
         acker_task = asyncio.create_task(acker(), name="ack_flusher")
 
         try:
-            await asyncio.gather(*producers, *workers, acker_task, return_exceptions=True)
+            await asyncio.gather(*producers, *workers, *fast_workers, acker_task, return_exceptions=True)
         except asyncio.CancelledError:
             pass
         finally:
@@ -964,6 +1029,120 @@ class EnhancedTelegramBot:
                     await self._ack_flush_ids(remaining)
             except Exception:
                 pass
+
+    # ══ v19.2.0: المسار السريع — واجهة الالتقاط ══
+    def fast_dispatch(self, event_data: Dict[str, Any], priority: int = 8) -> bool:
+        """تسليم حدث نصي طازج للمعالجة الفورية في الذاكرة.
+
+        True = الحدث صار مسؤولية المسار السريع (أو مكرر التقطه حساب آخر
+        قبل لحظات). False = المسار غير متاح/ممتلئ → المستدعي يكمل بالمسار
+        الدائم القديم (add_to_queue) بلا أي تغيير.
+        """
+        try:
+            if not self._fast_lane_ready or not self.is_running:
+                return False
+            fq = self._fast_queue
+            if fq is None or fq.full():
+                return False
+            now = time.time()
+            try:
+                key = self.db._queue_dedup_key(event_data)
+            except Exception:
+                key = None
+            seen = self._fast_seen
+            if key:
+                ts = seen.get(key)
+                if ts is not None and now - ts < 900:
+                    self._fast_stats["dup"] += 1
+                    return True
+                seen[key] = now
+                if len(seen) > 20000:
+                    cutoff = now - 900
+                    for k in [k for k, t in seen.items() if t < cutoff][:10000]:
+                        seen.pop(k, None)
+                    while len(seen) > 20000:
+                        seen.pop(next(iter(seen)), None)
+            token = f"f{self._fast_seq}"
+            self._fast_seq += 1
+            event_data["_fast_lane"] = True
+            event_data["_fast_token"] = token
+            event_data.setdefault("_t_dispatch", now)
+            snapshot = dict(event_data)
+            fq.put_nowait(event_data)
+            persist = asyncio.ensure_future(
+                self.db.add_to_queue(snapshot, priority=priority, inflight=True))
+            self._fast_persist[token] = persist
+            persist.add_done_callback(self._fast_persist_done)
+            self._fast_stats["dispatched"] += 1
+            return True
+        except Exception as e:
+            logger.debug(f"fast_dispatch fallback: {type(e).__name__}: {e}")
+            return False
+
+    def _fast_persist_done(self, fut: "asyncio.Future") -> None:
+        try:
+            if fut.cancelled():
+                return
+            if fut.exception() is not None or int(fut.result() or 0) <= 0:
+                self._fast_stats["persist_errors"] += 1
+        except Exception:
+            pass
+
+    def _fast_tokens_forget(self, event_data: Optional[Dict[str, Any]]) -> None:
+        try:
+            if event_data:
+                self._fast_persist.pop(str(event_data.get("_fast_token") or ""), None)
+        except Exception:
+            pass
+
+    def _fast_lane_ack(self, event_data: Dict[str, Any]) -> None:
+        """ack الصف الدائم بعد اكتمال المعالجة — فوراً إن انتهى الحفظ وإلا
+        عند انتهائه (callback) — بلا أي انتظار على مسار العامل."""
+        token = str(event_data.get("_fast_token") or "")
+        fut = self._fast_persist.pop(token, None)
+        self._fast_stats["processed"] += 1
+        try:
+            t0 = float(event_data.get("_t_dispatch") or 0)
+            if t0 > 0:
+                self._fast_lat.append((time.time() - t0) * 1000.0)
+        except Exception:
+            pass
+        if fut is None:
+            return
+
+        def _push(f: "asyncio.Future") -> None:
+            try:
+                if f.cancelled() or f.exception() is not None:
+                    return
+                rid = int(f.result() or 0)
+                if rid > 0:
+                    self._pending_acks.append(rid)
+                    self._ack_wake.set()
+            except Exception:
+                pass
+
+        if fut.done():
+            _push(fut)
+        else:
+            fut.add_done_callback(_push)
+
+    def fast_lane_stats(self) -> Dict[str, Any]:
+        lat = sorted(self._fast_lat)
+
+        def _pct(p: float) -> Optional[float]:
+            if not lat:
+                return None
+            return round(lat[min(len(lat) - 1, int(p * (len(lat) - 1)))], 1)
+
+        fq = self._fast_queue
+        return {
+            "enabled": bool(self._fast_lane_ready),
+            "depth": fq.qsize() if fq is not None else 0,
+            "pending_persist": len(self._fast_persist),
+            **dict(self._fast_stats),
+            "process_ms": {"p50": _pct(0.5), "p90": _pct(0.9), "p99": _pct(0.99),
+                           "samples": len(lat)},
+        }
 
     async def _ack_flush_ids(self, ids) -> int:
         """v15.8.0: تصفير دفعة اكات عبر ack_queue_events_batch — فشل-آمن
@@ -1595,6 +1774,9 @@ class EnhancedTelegramBot:
             "mention_intel": get_mention_intel_snapshot(),
             "sender_contact": get_contact_metrics_snapshot(),  # v11.2 مراسلة المرسل
             "alert_latency": alert_latency.snapshot(),
+            # v19.2.0: تفصيل زمن خط التنبيه بالمراحل + المسار السريع
+            "alert_stages": stage_latency.snapshot(),
+            "fast_lane": self.fast_lane_stats(),
             "dedup": get_dedup_snapshot(),
             "unified_gate": unified_snapshot(),  # v12.0 unified_alerts
             # v15.5.0: حالة تخفيف الحمل الحية للقراءة في /health/full

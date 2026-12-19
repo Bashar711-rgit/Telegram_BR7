@@ -65,7 +65,7 @@ import sqlite3
 import time
 import zlib
 from datetime import datetime, timedelta, timezone
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
@@ -372,6 +372,24 @@ class EnhancedDatabase(LinkAccessMixin):
         self._blocked_senders_cache: Dict[int, Tuple[bool, float]] = {}
         self._blocked_chats_cache: Dict[int, Tuple[bool, float]] = {}
         self._can_send_alert_cache: Dict[int, Tuple[bool, float]] = {}
+        # ══ v19.2.0: كاش تصنيف المرسلين في الذاكرة (write-through) ══
+        # sid → صف التصنيف (dict) أو None (لا تصنيف). يُحمَّل كاملاً عند
+        # الإقلاع (preload_sender_labels) فيصبح «لقطة كاملة»: غياب المفتاح =
+        # لا تصنيف بلا أي رحلة DB. كل كتابة عبر set_sender_label تحدّثه
+        # فوراً — فيظهر التصنيف على الرسالة التالية للمرسل في اللحظة نفسها.
+        # v19.2.0: سقف تزامن الكتابات الخلفية (تدقيق/سمعة) كي لا تستنزف
+        # مجمع الاتصالات على حساب المسار الحرج للتنبيه.
+        try:
+            _bgc = max(1, int(os.getenv("BG_DB_WRITE_CONCURRENCY", "3")))
+        except Exception:
+            _bgc = 3
+        self._bg_write_sem = asyncio.Semaphore(_bgc)
+        # v19.2.0: مواضع بطاقات الأعضاء في الذاكرة (msg_hash → bot_message_id)
+        # كي يُعدَّل القوسان فور التصنيف بلا انتظار قراءة/كتابة alerts.
+        self._member_cards: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._sender_label_cache: Dict[int, Optional[Dict[str, Any]]] = {}
+        self._sender_label_full: bool = False
+        self._sender_label_full_ts: float = 0.0
 
         self._queue_notify: Optional[asyncio.Event] = None
 
@@ -437,6 +455,12 @@ class EnhancedDatabase(LinkAccessMixin):
             await self._create_indexes()
             self.is_connected = True
             await self.start_writer()
+            # v19.2.0: كل تصنيفات المرسلين في الذاكرة (رحلة واحدة عند الإقلاع)
+            try:
+                _nl = await self.preload_sender_labels()
+                logger.info(f"sender labels preloaded: {_nl} (in-memory, write-through)")
+            except Exception as _pl_err:
+                logger.debug(f"sender labels preload skipped: {type(_pl_err).__name__}")
             try:
                 row = await self._fetchone("SELECT COUNT(*) AS cnt FROM processing_queue")
                 async with self._queue_lock:
@@ -1527,7 +1551,16 @@ class EnhancedDatabase(LinkAccessMixin):
         except Exception:
             pass
 
-    async def add_to_queue(self, event_data: dict, priority: int = 5) -> int:
+    async def add_to_queue(self, event_data: dict, priority: int = 5,
+                           inflight: bool = False) -> int:
+        """إدراج حدث في processing_queue.
+
+        v19.2.0 inflight=True (المسار السريع): الصف يُكتب مُطالَباً مسبقاً
+        (status='in_flight', claimed_at=الآن, attempts=1) لأن العامل يعالجه
+        من الذاكرة في اللحظة نفسها — المنتج لا يسحبه مرة ثانية، والصف يبقى
+        شبكة أمان: انهيار قبل الـack → recover_stale_inflight يعيده
+        (at-least-once كما هو، وطبقة dedup تمنع تنبيهاً ثانياً).
+        """
         if not self._db_healthy:
             logger.debug("add_to_queue: DB unhealthy, returning -2 (backpressure)")
             return -2
@@ -1538,10 +1571,24 @@ class EnhancedDatabase(LinkAccessMixin):
         # الرسالة من عدة حسابات مراقبة متزامنة (فهرس فريد جزئي).
         dedup_key = self._queue_dedup_key(event_data)
 
+        _claim_ts = time.time() if inflight else None
+        _status = "in_flight" if inflight else "pending"
+        _attempts = 1 if inflight else 0
         try:
+            reconcile_every = max(1, int(os.getenv("QUEUE_MIRROR_RECONCILE_EVERY", "64")))
+            _need_reconcile = self._queue_mirror_dirty or (
+                self.stats.get("queue_inserts", 0) % reconcile_every == 0)
+            if _need_reconcile and self.db_type != "sqlite":
+                # v19.2.0: COUNT البعيد خارج القفل (كان يحجز كل الالتقاطات)
+                try:
+                    row = await self._fetchone("SELECT COUNT(*) AS cnt FROM processing_queue")
+                    async with self._queue_lock:
+                        self._queue_size_mirror = int(row["cnt"]) if row else 0
+                        self._queue_mirror_dirty = False
+                except Exception as e:
+                    logger.debug(f"queue mirror reconcile failed: {e}")
             async with self._queue_lock:
-                reconcile_every = max(1, int(os.getenv("QUEUE_MIRROR_RECONCILE_EVERY", "64")))
-                if self._queue_mirror_dirty or (self.stats.get("queue_inserts", 0) % reconcile_every == 0):
+                if _need_reconcile and self.db_type == "sqlite":
                     try:
                         row = await self._fetchone("SELECT COUNT(*) AS cnt FROM processing_queue")
                         self._queue_size_mirror = int(row["cnt"]) if row else 0
@@ -1577,8 +1624,11 @@ class EnhancedDatabase(LinkAccessMixin):
                         )
 
                     cursor = await self._execute(
-                        "INSERT INTO processing_queue (event_data, priority, dedup_key) VALUES (?, ?, ?)",
-                        (json_dumps(event_data), priority, dedup_key),
+                        "INSERT INTO processing_queue "
+                        "(event_data, priority, dedup_key, status, claimed_at, attempts) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (json_dumps(event_data), priority, dedup_key,
+                         _status, _claim_ts, _attempts),
                     )
                     await self._commit()
                     self._queue_size_mirror += 1
@@ -1587,32 +1637,38 @@ class EnhancedDatabase(LinkAccessMixin):
                     self._notify_queue_wakeup()
                     return cursor.lastrowid
 
-                else:
-                    async with self._pool.acquire() as conn:
-                        async with conn.transaction():
-                            if current_size >= CFG.MESSAGE_QUEUE_SIZE:
-                                await conn.execute(
-                                    "DELETE FROM processing_queue WHERE id = ("
-                                    "  SELECT id FROM processing_queue"
-                                    "  ORDER BY priority ASC, created_at ASC LIMIT 1"
-                                    ")"
-                                )
-                                async with self._stats_lock:
-                                    self.stats["queue_evictions"] += 1
-                                logger.warning(
-                                    f"processing_queue at capacity ({CFG.MESSAGE_QUEUE_SIZE}), "
-                                    "evicted oldest/lowest-priority row"
-                                )
-                            result = await conn.fetchrow(
-                                "INSERT INTO processing_queue (event_data, priority, dedup_key) "
-                                "VALUES ($1, $2, $3) RETURNING id",
-                                json_dumps(event_data), priority, dedup_key,
-                            )
-                            self._queue_size_mirror += 1
-                            async with self._stats_lock:
-                                self.stats["queue_inserts"] = self.stats.get("queue_inserts", 0) + 1
-                            self._notify_queue_wakeup()
-                            return result["id"]
+            # ══ v19.2.0: مسار PostgreSQL — لا رحلة شبكة داخل القفل العام ══
+            # كان كل التقاط يحجز _queue_lock طوال INSERT بعيد (~570ms) فتصطف
+            # كل الحسابات خلفه (سقف ~2 رسالة/ث). الفهرس الفريد الجزئي يحمي
+            # الازدواج على مستوى DB فلا حاجة لتسلسل محلي.
+            async with self._pool.acquire() as conn:
+                async with conn.transaction():
+                    if current_size >= CFG.MESSAGE_QUEUE_SIZE:
+                        await conn.execute(
+                            "DELETE FROM processing_queue WHERE id = ("
+                            "  SELECT id FROM processing_queue"
+                            "  ORDER BY priority ASC, created_at ASC LIMIT 1"
+                            ")"
+                        )
+                        async with self._stats_lock:
+                            self.stats["queue_evictions"] += 1
+                        logger.warning(
+                            f"processing_queue at capacity ({CFG.MESSAGE_QUEUE_SIZE}), "
+                            "evicted oldest/lowest-priority row"
+                        )
+                    result = await conn.fetchrow(
+                        "INSERT INTO processing_queue "
+                        "(event_data, priority, dedup_key, status, claimed_at, attempts) "
+                        "VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+                        json_dumps(event_data), priority, dedup_key,
+                        _status, _claim_ts, _attempts,
+                    )
+            async with self._queue_lock:
+                self._queue_size_mirror += 1
+            async with self._stats_lock:
+                self.stats["queue_inserts"] = self.stats.get("queue_inserts", 0) + 1
+            self._notify_queue_wakeup()
+            return result["id"]
 
         except Exception as e:
             # ══ v14.2.0-dedup: سباق الفهرس الفريد ليس فشلاً — الخاسر في
@@ -2110,23 +2166,28 @@ class EnhancedDatabase(LinkAccessMixin):
                     out.append(self._claim_payload(r[0], r[1]))
                 return out
             else:
+                # v19.2.0: رحلة واحدة بدل 1+N — كان UPDATE لكل صف داخل
+                # المعاملة (16 صفاً × ~570ms = ~9 ثوانٍ لكل سحبة على DB بعيد).
+                # UPDATE … WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED)
+                # RETURNING = نفس دلالات claim تماماً بذرية كاملة.
                 async with self._pool.acquire() as conn:
-                    async with conn.transaction():
-                        rows = await conn.fetch(
-                            "SELECT id, event_data FROM processing_queue "
-                            "WHERE (status IS NULL OR status <> 'in_flight') "
-                            "ORDER BY priority DESC, created_at ASC "
-                            "LIMIT $1 FOR UPDATE SKIP LOCKED",
-                            limit,
-                        )
-                        if not rows:
-                            return []
-                        for r in rows:
-                            await conn.execute(
-                                "UPDATE processing_queue SET status = 'in_flight', "
-                                "claimed_at = $1, attempts = attempts + 1 WHERE id = $2",
-                                now_ts, r["id"],
-                            )
+                    rows = await conn.fetch(
+                        "WITH picked AS ("
+                        "  SELECT id FROM processing_queue "
+                        "  WHERE (status IS NULL OR status <> 'in_flight') "
+                        "  ORDER BY priority DESC, created_at ASC "
+                        "  LIMIT $1 FOR UPDATE SKIP LOCKED"
+                        ") "
+                        "UPDATE processing_queue q SET status = 'in_flight', "
+                        "claimed_at = $2, attempts = q.attempts + 1 "
+                        "FROM picked WHERE q.id = picked.id "
+                        "RETURNING q.id, q.event_data, q.priority, q.created_at",
+                        limit, now_ts,
+                    )
+                    if not rows:
+                        return []
+                    rows = sorted(
+                        rows, key=lambda r: (-(r["priority"] or 0), r["created_at"] or 0, r["id"]))
                 for r in rows:
                     out.append(self._claim_payload(r["id"], r["event_data"]))
                 return out
@@ -2610,12 +2671,40 @@ class EnhancedDatabase(LinkAccessMixin):
             return 0
 
     # ─── Messages ──────────────────────────────────────────────────────────
+    async def try_insert_message_bg(self, rec: MessageRecord) -> bool:
+        """v19.2.0 (المسار السريع): قرار «جديد؟» من ذاكرة العملية فوراً،
+        والكتابة الدائمة (messages + sender_stats) خلفية تحت سقف التزامن.
+
+        آمن لأن الحدث الطازج مرّ بحارس التكرار العابر للحسابات في الذاكرة
+        (fast_dispatch) ثم هذا الكاش؛ وأي تكرار نادر بعد إعادة تشغيل يُصد
+        عند الإرسال ببصمة claim_alert_fingerprint (لا تنبيه مزدوج).
+        """
+        async with self._hash_lock:
+            if rec.message_hash in self.message_cache:
+                return False
+            self.message_cache.append(rec.message_hash)
+        try:
+            from task_util import spawn_bg as _spawn_bg
+
+            async def _job() -> None:
+                try:
+                    await self.run_bg_write(self._insert_message_row(rec))
+                except Exception as e:
+                    logger.debug(f"bg message insert failed: {type(e).__name__}")
+            _spawn_bg(_job(), name="msg_insert_bg")
+            return True
+        except Exception:
+            return bool(await self._insert_message_row(rec))
+
     async def try_insert_message(self, rec: MessageRecord) -> bool:
         async with self._hash_lock:
             if rec.message_hash in self.message_cache:
                 return False
             self.message_cache.append(rec.message_hash)
+        return await self._insert_message_row(rec)
 
+    async def _insert_message_row(self, rec: MessageRecord) -> bool:
+        """كتابة صف messages (+sender_stats عند الجديد) — True = صف جديد."""
         try:
             changed = 0
             if self.db_type == "sqlite":
@@ -6571,11 +6660,66 @@ class EnhancedDatabase(LinkAccessMixin):
             return None
         if sid <= 0:
             return None
+        # v19.2.0: الكاش أولاً — صفر رحلات DB على المسار الحرج للتنبيه
+        if sid in self._sender_label_cache:
+            return self._sender_label_cache.get(sid)
+        if self._sender_label_full and (
+                time.time() - self._sender_label_full_ts) < self._label_snapshot_ttl():
+            return None
         try:
-            return await self._fetchone(
+            row = await self._fetchone(
                 "SELECT * FROM sender_labels WHERE sender_id = ?", (sid,))
         except Exception:
             return None
+        self._remember_sender_label(sid, row)
+        return row
+
+    @staticmethod
+    def _label_snapshot_ttl() -> float:
+        try:
+            return max(60.0, float(os.getenv("SENDER_LABEL_SNAPSHOT_TTL", "21600")))
+        except Exception:
+            return 21600.0
+
+    def _remember_sender_label(self, sid: int, row: Optional[Dict[str, Any]]) -> None:
+        try:
+            if row is not None and not str(row.get("label") or "").strip():
+                row = None  # «إزالة التصنيف» محفوظة بصف فارغ = لا تصنيف
+            if len(self._sender_label_cache) >= 200_000 and sid not in self._sender_label_cache:
+                return  # سقف ذاكرة صارم (لا يُتوقع بلوغه)
+            self._sender_label_cache[int(sid)] = dict(row) if row else None
+        except Exception:
+            pass
+
+    async def run_bg_write(self, coro: Any) -> Any:
+        """v19.2.0: تنفيذ كتابة خلفية تحت سقف تزامن (فشل-آمن)."""
+        async with self._bg_write_sem:
+            return await coro
+
+    async def preload_sender_labels(self) -> int:
+        """v19.2.0: تحميل كل التصنيفات في الذاكرة دفعة واحدة (رحلة واحدة).
+
+        بعدها get_sender_label لا يلمس DB إطلاقاً لمرسل غير مصنف أو مصنف.
+        فشل-آمن: عند الفشل يبقى المسار القديم (استعلام لكل مرسل + كاش).
+        """
+        try:
+            rows = await self._fetchall(
+                "SELECT * FROM sender_labels WHERE label IS NOT NULL AND label <> ''")
+        except Exception as e:
+            logger.debug(f"sender labels preload skipped: {type(e).__name__}")
+            return 0
+        fresh: Dict[int, Optional[Dict[str, Any]]] = {}
+        for r in rows or []:
+            try:
+                sid = int(r.get("sender_id") or 0)
+                if sid > 0 and str(r.get("label") or "").strip():
+                    fresh[sid] = dict(r)
+            except Exception:
+                continue
+        self._sender_label_cache = fresh
+        self._sender_label_full = True
+        self._sender_label_full_ts = time.time()
+        return len(fresh)
 
     async def set_sender_label(
         self, sender_id: int, label: str, labeled_by: str = "",
@@ -6608,6 +6752,13 @@ class EnhancedDatabase(LinkAccessMixin):
                  now, now),
             )
             await self._commit()
+            # v19.2.0: write-through — الرسالة التالية للمرسل تحمل التصنيف فوراً
+            self._remember_sender_label(sid, {
+                "sender_id": sid, "label": lbl,
+                "labeled_by": str(labeled_by or "")[:80],
+                "labeled_by_id": int(labeled_by_id or 0),
+                "created_at": now, "updated_at": now,
+            } if lbl else None)
             return True
         except Exception as e:
             logger.debug(f"sender label set failed: {type(e).__name__}")
@@ -6677,6 +6828,26 @@ class EnhancedDatabase(LinkAccessMixin):
         except Exception:
             return []
 
+    def remember_member_card(self, msg_hash: str, bot_message_id: Any,
+                             sender_id: Any = 0, sender_display: str = "") -> None:
+        """v19.2.0: تسجيل موضع بطاقة الأعضاء في الذاكرة لحظة الإرسال."""
+        try:
+            h = str(msg_hash or "").strip()
+            mid = int(bot_message_id or 0)
+            if not h or mid <= 0:
+                return
+            self._member_cards[h] = {
+                "message_hash": h, "bot_message_id": mid,
+                "sender_id": int(sender_id or 0),
+                "sender_display": str(sender_display or "")[:255],
+                "created_at": time.time(),
+            }
+            self._member_cards.move_to_end(h)
+            while len(self._member_cards) > 5000:
+                self._member_cards.popitem(last=False)
+        except Exception:
+            pass
+
     async def get_member_card_position(self, msg_hash: str) -> Dict[str, Any]:
         """موضع بطاقة الأعضاء لطلب (bot_message_id من جدول alerts القائم).
 
@@ -6687,6 +6858,9 @@ class EnhancedDatabase(LinkAccessMixin):
         h = str(msg_hash or "").strip()
         if not h:
             return out
+        _mem = self._member_cards.get(h)
+        if _mem and int(_mem.get("bot_message_id") or 0) > 0:
+            return {"bot_message_id": int(_mem["bot_message_id"])}
         try:
             row = await self._fetchone(
                 "SELECT bot_message_id FROM alerts WHERE message_hash = ?",
@@ -6709,16 +6883,25 @@ class EnhancedDatabase(LinkAccessMixin):
             return []
         if sid <= 0:
             return []
+        lim = max(1, min(int(limit or 20), 50))
+        # v19.2.0: بطاقات الذاكرة أولاً (تشمل ما لم تُكتب صفوفه بعد)
+        mem = [dict(r) for r in reversed(self._member_cards.values())
+               if r.get("sender_id") == sid
+               and float(r.get("created_at") or 0) >= float(since_ts or 0.0)][:lim]
         try:
-            lim = max(1, min(int(limit or 20), 50))
-            return await self._fetchall(
+            rows = await self._fetchall(
                 "SELECT message_hash, bot_message_id, created_at, "
                 "sender_display FROM alerts "
                 "WHERE sender_id = ? AND created_at >= ? "
                 "ORDER BY created_at DESC LIMIT ?",
                 (sid, float(since_ts or 0.0), lim)) or []
         except Exception:
-            return []
+            rows = []
+        seen = {str(r.get("message_hash") or "") for r in mem}
+        for r in rows:
+            if str(r.get("message_hash") or "") not in seen:
+                mem.append(r)
+        return mem[:lim]
 
     async def get_supervisor_task_log(
         self, task_id: int, limit: int = 12,

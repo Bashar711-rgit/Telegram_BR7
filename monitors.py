@@ -880,6 +880,66 @@ class AlertLatencyTracker:
 alert_latency = AlertLatencyTracker()
 
 
+def _lat_mark(data: Any, stage: str) -> None:
+    """v19.2.0: علامة زمنية لمرحلة من خط التنبيه (للقياس الحي فقط)."""
+    try:
+        if isinstance(data, dict):
+            marks = data.get("_lat")
+            if not isinstance(marks, dict):
+                marks = {}
+                data["_lat"] = marks
+            marks.setdefault(stage, time.time())
+    except Exception:
+        pass
+
+
+class StageLatency:
+    """v19.2.0: تفصيل زمن خط التنبيه بين المراحل (ms) — آخر 300 تنبيه."""
+
+    ORDER = ("capture", "dispatch", "pipeline", "validated", "analyzed",
+             "send_start", "facts", "resolved", "claimed", "chat_info",
+             "nav", "built", "wire_sent")
+
+    def __init__(self, maxlen: int = 300) -> None:
+        self._rows: "deque[Dict[str, float]]" = deque(maxlen=maxlen)
+
+    def record(self, data: Dict[str, Any]) -> Optional[Dict[str, float]]:
+        try:
+            marks = data.get("_lat") if isinstance(data, dict) else None
+            if not isinstance(marks, dict) or not marks:
+                return None
+            row: Dict[str, float] = {}
+            prev_name, prev_t = None, None
+            for name in self.ORDER:
+                t = marks.get(name)
+                if t is None:
+                    continue
+                if prev_t is not None:
+                    row[f"{prev_name}>{name}"] = round((float(t) - prev_t) * 1000.0, 1)
+                prev_name, prev_t = name, float(t)
+            first = min(float(v) for v in marks.values())
+            last = max(float(v) for v in marks.values())
+            row["total"] = round((last - first) * 1000.0, 1)
+            self._rows.append(row)
+            return row
+        except Exception:
+            return None
+
+    def snapshot(self) -> Dict[str, Any]:
+        keys: Dict[str, List[float]] = {}
+        for r in self._rows:
+            for k, v in r.items():
+                keys.setdefault(k, []).append(v)
+        out: Dict[str, Any] = {"samples": len(self._rows)}
+        for k, vals in keys.items():
+            vals.sort()
+            out[k] = {"p50": vals[len(vals) // 2], "max": vals[-1]}
+        return out
+
+
+stage_latency = StageLatency()
+
+
 def get_capture_snapshot() -> Dict[str, Any]:
     try:
         base = {
@@ -981,6 +1041,14 @@ class CircuitBreaker:
         if self._flood_wait_until is None:
             return 0.0
         return max(0.0, self._flood_wait_until - time.monotonic())
+
+
+async def _bg_db_write(db: Any, coro: Any) -> Any:
+    """v19.2.0: كتابة خلفية تحت سقف تزامن DB إن توفر (وإلا مباشرة)."""
+    runner = getattr(db, "run_bg_write", None)
+    if runner is not None and asyncio.iscoroutinefunction(runner):
+        return await runner(coro)
+    return await coro
 
 
 class DeadLetterQueue:
@@ -2118,7 +2186,29 @@ class EnhancedAccountMonitor:
                 # priority DESC تلتقطه فوراً بدل أن يموت انتظاراً خلف تراكم
                 # محكوم عليه. القديم المتبقي تنظيفه دوريّ بلا خسارة (v15.4.1).
                 priority = int(getattr(CFG, "QUEUE_FRESH_PRIORITY", 8) or 8) if event_data.get("has_text") else 3
-                queue_result = await self.db.add_to_queue(event_data, priority=priority)
+                # ══ v19.2.0: المسار السريع — معالجة فورية من الذاكرة ══
+                # النص الطازج يُسلَّم لعمال المسار السريع في اللحظة نفسها
+                # (الحفظ الدائم يجري بالتوازي كصف in_flight). أي تعذر
+                # (معطل/ممتلئ) → المسار الدائم القديم حرفياً.
+                _fast_ok = False
+                try:
+                    _lat_mark(event_data, "capture")
+                    event_data["_lat"]["capture"] = float(event_data.get("timestamp") or time.time())
+                except Exception:
+                    pass
+                _lat_mark(event_data, "dispatch")
+                if event_data.get("has_text"):
+                    try:
+                        _fd = getattr(self._bot_ref, "fast_dispatch", None)
+                        if _fd is not None:
+                            _fast_ok = bool(_fd(event_data, priority))
+                    except Exception as _fd_err:
+                        logger.debug(f"fast lane skipped [{self.account['name']}]: {type(_fd_err).__name__}")
+                        _fast_ok = False
+                if _fast_ok:
+                    queue_result = 1
+                else:
+                    queue_result = await self.db.add_to_queue(event_data, priority=priority)
                 _event_queued = queue_result > 0
                 if queue_result > 0:
                     await self._inc_stat("queue_processed")
@@ -2889,7 +2979,7 @@ class EnhancedAccountMonitor:
                     pass
                 return None
 
-            _to = max(0.5, float(getattr(CFG, "REALTIME_SENDER_RESOLVE_TIMEOUT_S", 3.0) or 3.0))
+            _to = max(0.5, float(getattr(CFG, "REALTIME_SENDER_RESOLVE_TIMEOUT_S", 1.2) or 1.2))
             try:
                 result = await asyncio.wait_for(
                     _si_rt.resolve_entity(
@@ -3323,6 +3413,7 @@ class EnhancedAccountMonitor:
 
     async def process_event_from_queue(self, event_data: Dict[str, Any], retry_count: int = 0) -> None:
         start_time = time.perf_counter()
+        _lat_mark(event_data, "pipeline")
         async with self._pipeline_sem:
             try:
                 await self._process_event_pipeline(event_data)
@@ -3369,6 +3460,7 @@ class EnhancedAccountMonitor:
             except Exception:
                 pass
         if not await self._validate_event(data): return
+        _lat_mark(data, "validated")
         msg_hash, validated_text, is_new = await self._store_message(data)
         if not is_new:
             if data.get("_recovered"):
@@ -3492,7 +3584,13 @@ class EnhancedAccountMonitor:
                     self._processed_hashes.pop(_k, None)
         rec = MessageRecord(message_hash=msg_hash, chat_id=chat_id, sender_id=data.get("sender_id", 0),
             message_text=validated_text or f"[{media_type}]", timestamp=timestamp)
-        is_new = await self.db.try_insert_message(rec)
+        # v19.2.0: المسار السريع — قرار الجِدة من الذاكرة والكتابة خلفية
+        _bg_ins = getattr(self.db, "try_insert_message_bg", None) \
+            if data.get("_fast_lane") and not data.get("_recovered") else None
+        if _bg_ins is not None and asyncio.iscoroutinefunction(_bg_ins):
+            is_new = await _bg_ins(rec)
+        else:
+            is_new = await self.db.try_insert_message(rec)
         return msg_hash, validated_text, is_new
 
     async def _analyze_and_alert(self, data: Dict[str, Any], msg_hash: str, validated_text: Optional[str]):
@@ -3630,11 +3728,13 @@ class EnhancedAccountMonitor:
             or (rule_result is not None and rule_result.get("action") == "allow")
         )
         if validated_text and analysis.get("keyword") is not None:
+            # v19.2.0: سجل التحليل كتابة تدقيق فقط — خلفية بلا حجب التنبيه
+            from task_util import spawn_bg as _spawn_bg_ma
             try:
                 _decision_v11 = analysis.get("decision", "ignore")
                 _reasons_v11 = analysis.get("reasons") or []
                 _kw_v11 = analysis.get("keyword")
-                await self.db.record_message_analysis({
+                _spawn_bg_ma(_bg_db_write(self.db, self.db.record_message_analysis({
                     "chat_id": chat_id_rule, "message_id": data.get("message_id"),
                     "user_id": sender_id, "msg_hash": msg_hash,
                     "intent": str(analysis.get("intent_verb") or "") or None,
@@ -3654,11 +3754,23 @@ class EnhancedAccountMonitor:
                     "processing_time_ms": round((time.perf_counter() - start_time) * 1000, 3),
                     "engine_version": str(BOT_VERSION),
                     "filter_version": f"intent-engine-v{FILTER_ENGINE_VERSION}",
-                })
+                })), name="msg_analysis")
             except Exception as _ma_err:
                 logger.debug(f"message_analysis log skipped [{self.account['name']}]: {type(_ma_err).__name__}")
-        try: await self.db.update_sender_reputation(sender_id, is_valid)
-        except Exception as e: logger.warning(f"update_sender_reputation failed [{self.account['name']}]: {e}")
+        # v19.2.0: تحديث السمعة خلفياً — لا يؤثر على قرار هذه الرسالة
+        # (can_send_alert يقرأ last_alert_time المكتوب بعد الإرسال لا السمعة
+        # اللحظية) — يوفّر رحلة DB كاملة على المسار الحرج لكل تنبيه.
+        try:
+            from task_util import spawn_bg as _spawn_bg_rep
+
+            async def _rep_job(_sid=sender_id, _ok=is_valid) -> None:
+                try:
+                    await _bg_db_write(self.db, self.db.update_sender_reputation(_sid, _ok))
+                except Exception as e:
+                    logger.warning(f"update_sender_reputation failed [{self.account['name']}]: {e}")
+            _spawn_bg_rep(_rep_job(), name="sender_rep")
+        except Exception as e:
+            logger.debug(f"sender reputation bg skipped: {type(e).__name__}")
         if is_valid and await self.db.can_send_alert(sender_id):
             if data.get("_recovered"):
                 try:
@@ -3687,6 +3799,7 @@ class EnhancedAccountMonitor:
                     getattr(CFG, "MEMBERS_LABEL_DISPLAY", "full") or "full")
             except Exception:
                 pass
+            _lat_mark(data, "analyzed")
             self._maybe_send_admin_alert(data, analysis=analysis, msg_hash=msg_hash)
             _delivered = await self._send_alert(data, keyword=analysis.get("keyword") or "طلب", text=validated_text or "",
                                    msg_hash=msg_hash, analysis=analysis)
@@ -4200,6 +4313,7 @@ class EnhancedAccountMonitor:
                 return False
         except Exception as _send_gate_err:
             logger.debug(f"unified gate send skipped: {type(_send_gate_err).__name__}")
+        _lat_mark(data, "send_start")
         account_name = data.get("account_name", self.account["name"])
         chat_id = data["chat_id"]; message_id = data["message_id"]; sender_id = data["sender_id"]
         sender_username = data.get("sender_username"); sender_first_name = data.get("sender_first_name")
@@ -4213,6 +4327,7 @@ class EnhancedAccountMonitor:
         # ══ v18.8.0: القراءتان متوازيتان (asyncio.gather) بدل تسلسلهما —
         # خصم صافٍ من زمن التقاط ← تنبيه بلا أي تغيير في الدلالات.
         await self._load_v176_facts(data, sender_id=sender_id, chat_id=chat_id)
+        _lat_mark(data, "facts")
 
         # ══ v17.7 (طلب المالك): الحل اللحظي للهوية — مرسل بلا يوزرنيم
         # يُحلّ حيًا عبر MTProto لحظة البناء ويُكتب في DB ثم تُعاد قراءة
@@ -4222,6 +4337,7 @@ class EnhancedAccountMonitor:
             await self._v177_realtime_resolve(data)
         except Exception as _rr_err:
             logger.debug(f"v177 realtime resolve wrapper skipped [{self.account['name']}]: {type(_rr_err).__name__}")
+        _lat_mark(data, "resolved")
         chat_access_hash = data.get("chat_access_hash"); chat_username = data.get("chat_username")
         display_name = f"{sender_first_name or ''} {sender_last_name or ''}".strip()
         send_clients = await self._resolve_send_clients(data)
@@ -4279,6 +4395,7 @@ class EnhancedAccountMonitor:
                     f"Recovered duplicate blocked on FRESH claim [{account_name}] "
                     f"| msg_hash={msg_hash} (active worker is sending — no duplicate)"
                 )
+        _lat_mark(data, "claimed")
         if not claimed:
             await self._inc_stat("duplicates")
             logger.info(
@@ -4341,6 +4458,7 @@ class EnhancedAccountMonitor:
         chat_info["id"] = chat_id
         chat_info["message_id"] = message_id
         chat_info["username"] = chat_username
+        _lat_mark(data, "chat_info")
         # ══ v17.5 (أ3): رابط دعوة للمصادر الخاصة — خلف ALERT_INVITE_EXPORT_ENABLED
         # (افتراضي false) — خارج المسار الساخن فعلياً: مرة لكل مصدر، النتيجة
         # على sources، والفشل سلبي 24 ساعة. لا تصدير للعامة إطلاقاً.
@@ -4404,6 +4522,7 @@ class EnhancedAccountMonitor:
                                 f"(wait_cap={_sw_s:.2f}s)")
                 except Exception as _sw_err:
                     logger.debug(f"sender wait skipped [{account_name}]: {type(_sw_err).__name__}")
+        _lat_mark(data, "nav")
         sender_target = _resolve_contact_target(
             sender_id=sender_id,
             username=nav_sender_username or sender_username or data.get("sender_username"),
@@ -4444,6 +4563,7 @@ class EnhancedAccountMonitor:
             _ctx = None
         alert_text, buttons = self._build_alert(sender, chat_info, keyword, text, analysis,
                                                 contact_target=sender_target, context=_ctx)
+        _lat_mark(data, "built")
         try:
             _card = validate_and_repair_card(alert_text, buttons)
             if not _card.ok:
@@ -5242,6 +5362,17 @@ class EnhancedAccountMonitor:
             _capture.mark_alerted(data.get("chat_id"), data.get("message_id"))
         try:
             alert_latency.record(data.get("receive_lag_ms"), data.get("msg_date_ts"))
+            _lat_mark(data, "wire_sent")
+            _row = stage_latency.record(data)
+            if _row:
+                logger.info(f"⏱️ [LATENCY] {_row}")
+        except Exception:
+            pass
+        # v19.2.0: موضع بطاقة الأعضاء في الذاكرة — تصنيف المشرف يعدّلها فوراً
+        try:
+            _rm = getattr(self.db, "remember_member_card", None)
+            if _rm is not None and bot_message_id:
+                _rm(msg_hash, bot_message_id, sender_id, display_name)
         except Exception:
             pass
         if sent_msg is not None and self._bot_ref is not None:

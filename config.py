@@ -672,6 +672,14 @@ class _ConfigData:
     # (ضمان الفتح)، وإلا يبقى tg://user عبر MTProto-first + callback.
     REALTIME_SENDER_RESOLVE_ENABLED: bool
     REALTIME_SENDER_RESOLVE_TIMEOUT_S: float
+    # ══ v19.2.0 المسار السريع في الذاكرة (طلب المالك: تنبيه لحظي) ══
+    # FAST_LANE_ENABLED: الالتقاط النصي يُعالج فوراً من الذاكرة بعمال مخصصين
+    # والحفظ الدائم (in_flight) بالتوازي. false = المسار القديم حرفياً.
+    FAST_LANE_ENABLED: bool
+    FAST_LANE_WORKERS: int
+    FAST_LANE_MAX: int
+    # تحديث بطاقة الأعضاء فور تصنيف المشرف (قبل كتابات DB الإدارية)
+    INSTANT_LABEL_SYNC: bool
     # ══ v17.8 توحيد تصميم التنبيهات — اتجاه RTL (طلب المالك) ══
     # تثبيت الاتجاه الأساسي لكل سطر عربي بمحرف RLM غير المرئي (U+200F)
     # فيبدأ النص العربي من اليمين وتحاذى الفقاعة يميناً قدر إمكانات المنصة.
@@ -1334,7 +1342,11 @@ class Config:
             PIPELINE_ENRICH_TIMEOUT_S=SecretManager.get_float("PIPELINE_ENRICH_TIMEOUT_S", 1.5, required=False),
             # ══ v17.7 الحل اللحظي للهوية (طلب المالك) ══
             REALTIME_SENDER_RESOLVE_ENABLED=SecretManager.get_bool("REALTIME_SENDER_RESOLVE_ENABLED", True),
-            REALTIME_SENDER_RESOLVE_TIMEOUT_S=SecretManager.get_float("REALTIME_SENDER_RESOLVE_TIMEOUT_S", 3.0, required=False),
+            REALTIME_SENDER_RESOLVE_TIMEOUT_S=SecretManager.get_float("REALTIME_SENDER_RESOLVE_TIMEOUT_S", 1.2, required=False),
+            FAST_LANE_ENABLED=SecretManager.get_bool("FAST_LANE_ENABLED", True),
+            FAST_LANE_WORKERS=max(1, min(32, SecretManager.get_int("FAST_LANE_WORKERS", 8, required=False))),
+            FAST_LANE_MAX=max(50, SecretManager.get_int("FAST_LANE_MAX", 500, required=False)),
+            INSTANT_LABEL_SYNC=SecretManager.get_bool("INSTANT_LABEL_SYNC", True),
             ALERT_RTL_FORMAT=SecretManager.get_bool("ALERT_RTL_FORMAT", True),
             ALERT_TG_USER_BLOCK_TTL_PRIVACY_S=SecretManager.get_int("ALERT_TG_USER_BLOCK_TTL_PRIVACY_S", 21600, required=False),
             ALERT_TG_USER_BLOCK_TTL_TRANSIENT_S=SecretManager.get_int("ALERT_TG_USER_BLOCK_TTL_TRANSIENT_S", 300, required=False),
@@ -1629,7 +1641,7 @@ class Config:
 #     الحدث الطازج يُسلّم متأخراً بدل إسقاطه (قتل نمط stale_dropped_
 #     queue_wait=285 أسقاط من بوت حي). فوق التشبع يبقى صمام القبول
 #     عند الالتقاط هو الحارس (تكلفة صفر كما v15.4.1).
-BOT_VERSION: Final = "19.1.0"
+BOT_VERSION: Final = "19.2.0"
 BOT_CODENAME: Final = "الدفعة الثانية (v19.1.0): أوامر قناة المشرفين باسم القناة + معرّف المالك من مصدر واحد + تذكير تيليجرام بالحسابات المتوقفة + بلاغات /report بنص نظيف + اختبارات التشفير وTOTP على قاعدة إصلاح شامل أمني وأداء (v19.0.0): /health/full منقّح بلا أرقام هواتف + إزالة كلمة مرور اللوحة الافتراضية المسرّبة + أوامر المستوى الأعلى للمالك فقط + رفض FastGate المبكر قبل طابور DB + إصلاح جذري لأعمدة int4 التي عطّلت بطاقة المشرفين على PostgreSQL على قاعدة ربط الحساب بتطبيق API مخصص (v18.9.0): معالج ربط الحسابات يقبل api_id/api_hash صريحة لكل حساب (توصية تيليجرام: تطبيق لكل حساب) عبر اللوحة الداخلية وبوابة الخدمة معاً — فحص شكل مسبق قبل أي اتصال بشبكة تيليجرام (API_ID رقم موجب وAPI_HASH 32 حرفاً سداسي عشري) وخطأ عربي واضح api_creds_invalid بلا تسجيل كبداية فاشلة — الحفظ والتفعيل آليان (الصف يخزن اعتماديات التطبيق مشفرة Fernet) — توافق خلفي حرفي: بلا حقول صريحة يُستخدم PANEL_API_* ثم أول حساب env كما v18.8.0 على قاعدة زمن وصول Telegram الحقيقي (v18.8.0): بطاقة المشرفين تعرض «قبل X» و«🕐 الوصول بتوقيت الرياض» من msg_date_ts بدل وقت معالجة البوت + فلترة أسرع: قراءة حقائق الوصول بالتوازي (gather)، منع محاولة الحل الشبكية المكررة (_v177_resolve_attempted)، وسقف إثراء المرسل في الـpipeline (PIPELINE_ENRICH_TIMEOUT_S=1.5s) على قاعدة بطاقة المشرفين (v18.3.0): المرحلة ب من التوزيع المزدوج — كل بطاقة إدارية تحمل أزرار العمل التفاعلية (استلام/تصنيف/تقييم/متقدم) بآلة حالات supervisor_tasks + callbacks خلف ADMIN_TASKS_ENABLED (فشل-آمن لا يمس مسار الأعضاء ولا المرحلة أ) على قاعدة المرحلة أ (v18.2.0): كل بطاقة طلب تُرسل لوجهتين مستقلتين (الأعضاء عبر المسار القائم حرفياً + الإدارة عبر بوت إداري مستقل خلف DUAL_ALERTS_ENABLED/ADMIN_CARD_ENABLED بفشل-آمن لا يمس مسار الأعضاء) على قاعدة النسخة المكتملة الموحّدة (v18.1.0): أزرار 100% بإيصالات كاملة + محرك تسليم V2 حي (deliver_alert/outbox ذرّي) + وصول المرسل من جذوره (link-access v17.6) + الحل اللحظي للهوية (v17.7) + اتجاه عربي RTL موحّد (v17.8) + صيغة openmessage الحصرية للمراسلة (v17.9) + حارس ذاكرة ذكي بعتبة موحّدة (v18.0.0) + إصلاحات إنتاج الجذرية الستة (v18.0.1) + خط أساس اختباري مصفّر (1552/1552 صفر فشل)"
 
 # =============================================================================
