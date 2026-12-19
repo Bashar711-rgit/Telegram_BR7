@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-main.py – Enhanced Telegram Bot v19.0.0 (RENDER CLOUD EDITION, HARDENED)
+main.py – Enhanced Telegram Bot v19.1.0 (RENDER CLOUD EDITION, HARDENED)
 متوافق مع استضافة Render المجانية (Web Service) – تشغيل 24/7
-متوافق مع: monitors.py v15.6.0, config.py v19.0.0 (BOT_VERSION), filter_engine.py v14.5.1, database.py v14.5.1
+متوافق مع: monitors.py v15.6.0, config.py v19.1.0 (BOT_VERSION), filter_engine.py v14.5.1, database.py v14.5.1
 
 v14.5.1 — correction pass (main.py aligned with the v14.5.1 stack):
   * ACCOUNTS is used directly from config (the module-level list). The
@@ -2255,6 +2255,59 @@ class EnhancedTelegramBot:
                 except asyncio.CancelledError:
                     break
 
+    # ══ v19.1.0 (R20): تذكير تيليجرام بالحسابات التي تحتاج إعادة دخول ══
+    # قبلها كان الإشعار يُسجّل في جدول اللوحة فقط، فبقي حسابان ميتين أياماً
+    # (تغطية 6/8) بلا علم المالك. الآن: رسالة لـ ADMIN_CHAT_ID عند تغيّر
+    # المجموعة أو مرة كل RELOGIN_REMINDER_HOURS ما دامت المشكلة قائمة.
+    # أسماء الحسابات وسبب الخطأ فقط — لا أرقام هواتف.
+    def _relogin_reminder_text(self, now: float) -> Optional[str]:
+        names = []
+        for m in getattr(self, "monitors", []) or []:
+            err = getattr(m, "_terminal_error", None)
+            if err is None:
+                continue
+            acct = getattr(m, "account", None)
+            name = acct.get("name", "?") if isinstance(acct, dict) else "?"
+            names.append((str(name), str(err)[:60]))
+        key = tuple(sorted(n for n, _ in names))
+        last_key, last_ts = getattr(self, "_relogin_reminder_state", ((), 0.0))
+        if not key:
+            self._relogin_reminder_state = ((), 0.0)
+            return None
+        every = max(1.0, float(getattr(CFG, "RELOGIN_REMINDER_HOURS", 24) or 24)) * 3600
+        if key == last_key and (now - last_ts) < every:
+            return None
+        self._relogin_reminder_state = (key, now)
+        total = len(getattr(self, "monitors", []) or [])
+        lines = [
+            f"🔐 {len(names)} من {total} حسابات المراقبة متوقفة وتحتاج إعادة دخول",
+            "",
+        ]
+        for n, e in sorted(names):
+            lines.append(f"• {n} — {e}")  # send_plain نص خام بلا parse_mode
+        lines += [
+            "",
+            "التغطية ناقصة حتى تُعاد: لوحة التحكم ← الحسابات ← إعادة الربط "
+            "(يتطلب رمز التحقق المرسل إلى هاتف الحساب).",
+        ]
+        return "\n".join(lines)
+
+    async def _relogin_reminder_loop(self) -> None:
+        try:
+            await asyncio.sleep(600)  # بعد استقرار الإقلاع والاتصالات
+            while self.is_running:
+                try:
+                    text = self._relogin_reminder_text(time.time())
+                    if text:
+                        await self._alertbot_admin_notify(text)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.debug(f"relogin reminder skipped: {type(e).__name__}")
+                await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            pass
+
     async def _v176_prune_loop(self) -> None:
         """v17.6 (المرحلة 3-د): صيانة يومية لطبقة «الوصول للمرسل وللرسالة».
 
@@ -3367,6 +3420,9 @@ class EnhancedTelegramBot:
         # v17.6 (المرحلة 3-د): صيانة يومية لطبقة الوصول — حذف صفوف
         # sender_route_health القديمة غير المحظورة (أكبر من 30 يوماً).
         self._v176_prune_task = self._track_task(self._v176_prune_loop(), "v176_link_access_prune")
+        # v19.1.0 (R20): تذكير الحسابات المتوقفة عبر تيليجرام
+        if getattr(CFG, "RELOGIN_REMINDER_ENABLED", True):
+            self._track_task(self._relogin_reminder_loop(), "relogin_reminder")
         self._health_task = self._track_task(self._health_check_loop(), "health")
         self._memory_task = self._track_task(self._memory_monitor_loop(), "memory")
         self._main_client_watchdog_task = self._track_task(
@@ -3950,7 +4006,7 @@ class EnhancedTelegramBot:
             data = {
                 "chat_id": int(getattr(CFG, "TARGET_GROUP_ID", 0) or 0),
                 "message_id": 0,
-                "sender_id": 8131176720,
+                "sender_id": int(getattr(__import__("config"), "OWNER_USER_ID", 0) or 0),  # v19.1.0 (R14)
                 "sender_username": None,
                 "sender_first_name": "اختبار النظام",
                 "sender_last_name": "",

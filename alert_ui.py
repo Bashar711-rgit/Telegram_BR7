@@ -913,7 +913,16 @@ class AlertBotClient:
                 # سياق مصغر فشل-آمن — يُستبدل بالسياق الكامل من main.initialize
                 ctx = bot_commands.CommandContext(db=self.db, alert_ui=self)
                 self.commands_ctx = ctx
-            handled, reply = await bot_commands.handle_bot_command(ctx, sid, raw)
+            # v19.1.0 (R12): منشور قناة البث يحمل هوية القناة لا هوية المشرف —
+            # وفي قناة البث (أو باسم المجموعة كمشرف مجهول) لا ينشر إلا المشرفون،
+            # فيُعامل كمشرف مصرح للأوامر العادية (لا لأوامر المستوى الأعلى).
+            channel_post = bool(
+                not getattr(event, "is_private", False)
+                and sid is not None
+                and self._same_chat(sid, getattr(event, "chat_id", None))
+            )
+            handled, reply = await bot_commands.handle_bot_command(
+                ctx, sid, raw, channel_post=channel_post)
             if handled and reply:
                 try:
                     await event.respond(reply, parse_mode="html",

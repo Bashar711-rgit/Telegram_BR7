@@ -825,3 +825,10 @@ services:
         value: "true"
       - key: EARLY_FAST_REJECT_ENABLED  # رفض FastGate المبكر قبل طابور DB
         value: "true"
+      # ── v19.1.0 ──────────────────────────────────────────────────
+      - key: RELOGIN_REMINDER_ENABLED   # تذكير تيليجرام بالحسابات المتوقفة
+        value: "true"
+      - key: RELOGIN_REMINDER_HOURS     # تكرار التذكير ما دامت المشكلة قائمة
+        value: "24"
+      - key: OWNER_USER_ID              # اختياري — الافتراضي في config.py
+        sync: false

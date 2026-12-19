@@ -250,6 +250,23 @@ def _dashboard_env_password() -> str:
     return raw
 
 
+# ══ v19.1.0 (R14): معرّف المالك — مصدر واحد لكل الوحدات ══
+# كان مكتوباً في ثلاثة مواضع (config/bot_commands/main) فتغييره يتطلب تعديلها
+# كلها ونشراً. OWNER_USER_ID من env يتجاوزه (قيمة رقمية موجبة فقط).
+def _owner_user_id() -> int:
+    raw = str(os.getenv("OWNER_USER_ID", "") or "").strip()
+    try:
+        v = int(raw)
+        if v > 0:
+            return v
+    except ValueError:
+        pass
+    return 8131176720
+
+
+OWNER_USER_ID: int = _owner_user_id()
+
+
 class SecretManager:
     _cache: Dict[str, Any] = {}
     _fernet: Optional[Fernet] = None
@@ -459,6 +476,9 @@ class _ConfigData:
     QUEUE_ADMISSION_MAX: int
     # v19.0.0 (R17/R18): رفض FastGate المبكر قبل طابور DB (بضمانات allowlist/allow rules)
     EARLY_FAST_REJECT_ENABLED: bool
+    # v19.1.0 (R20): تذكير تيليجرام بالحسابات التي تحتاج إعادة دخول
+    RELOGIN_REMINDER_ENABLED: bool
+    RELOGIN_REMINDER_HOURS: int
     # تخفيف الحمل التلقائي (drain mode): عمق الطابور ≥ هذا الحد → fuzzy
     # يُعطّل مؤقتاً (exact/regex فقط) وإثراء المرسل عبر تيليجرام يتوقف —
     # الطاقة كلها للتنبيهات. يعود كل شيء تلقائياً تحت حد التعافي (hysteresis).
@@ -943,7 +963,7 @@ class Config:
                     continue
                 if _v > 0 and _v not in _admin_ids:
                     _admin_ids.append(_v)
-        _OWNER_ADMIN_ID = 8131176720
+        _OWNER_ADMIN_ID = OWNER_USER_ID  # v19.1.0 (R14): مصدر واحد
         if _OWNER_ADMIN_ID not in _admin_ids:
             _admin_ids.append(_OWNER_ADMIN_ID)
         admin_user_ids = tuple(_admin_ids)
@@ -1200,6 +1220,8 @@ class Config:
             QUEUE_FRESH_PRIORITY=SecretManager.get_int("QUEUE_FRESH_PRIORITY", 8, required=False),
             QUEUE_ADMISSION_MAX=SecretManager.get_int("QUEUE_ADMISSION_MAX", 400, required=False),
             EARLY_FAST_REJECT_ENABLED=SecretManager.get_bool("EARLY_FAST_REJECT_ENABLED", True),
+            RELOGIN_REMINDER_ENABLED=SecretManager.get_bool("RELOGIN_REMINDER_ENABLED", True),
+            RELOGIN_REMINDER_HOURS=SecretManager.get_int("RELOGIN_REMINDER_HOURS", 24, required=False),
             FUZZY_DEGRADE_QUEUE_DEPTH=SecretManager.get_int("FUZZY_DEGRADE_QUEUE_DEPTH", 200, required=False),
             FUZZY_RECOVER_QUEUE_DEPTH=SecretManager.get_int("FUZZY_RECOVER_QUEUE_DEPTH", 100, required=False),
             PRODUCER_POP_BATCH=SecretManager.get_int("PRODUCER_POP_BATCH", 16, required=False),
@@ -1607,8 +1629,8 @@ class Config:
 #     الحدث الطازج يُسلّم متأخراً بدل إسقاطه (قتل نمط stale_dropped_
 #     queue_wait=285 أسقاط من بوت حي). فوق التشبع يبقى صمام القبول
 #     عند الالتقاط هو الحارس (تكلفة صفر كما v15.4.1).
-BOT_VERSION: Final = "19.0.0"
-BOT_CODENAME: Final = "إصلاح شامل أمني وأداء (v19.0.0): /health/full منقّح بلا أرقام هواتف + إزالة كلمة مرور اللوحة الافتراضية المسرّبة + أوامر المستوى الأعلى للمالك فقط + رفض FastGate المبكر قبل طابور DB + إصلاح جذري لأعمدة int4 التي عطّلت بطاقة المشرفين على PostgreSQL على قاعدة ربط الحساب بتطبيق API مخصص (v18.9.0): معالج ربط الحسابات يقبل api_id/api_hash صريحة لكل حساب (توصية تيليجرام: تطبيق لكل حساب) عبر اللوحة الداخلية وبوابة الخدمة معاً — فحص شكل مسبق قبل أي اتصال بشبكة تيليجرام (API_ID رقم موجب وAPI_HASH 32 حرفاً سداسي عشري) وخطأ عربي واضح api_creds_invalid بلا تسجيل كبداية فاشلة — الحفظ والتفعيل آليان (الصف يخزن اعتماديات التطبيق مشفرة Fernet) — توافق خلفي حرفي: بلا حقول صريحة يُستخدم PANEL_API_* ثم أول حساب env كما v18.8.0 على قاعدة زمن وصول Telegram الحقيقي (v18.8.0): بطاقة المشرفين تعرض «قبل X» و«🕐 الوصول بتوقيت الرياض» من msg_date_ts بدل وقت معالجة البوت + فلترة أسرع: قراءة حقائق الوصول بالتوازي (gather)، منع محاولة الحل الشبكية المكررة (_v177_resolve_attempted)، وسقف إثراء المرسل في الـpipeline (PIPELINE_ENRICH_TIMEOUT_S=1.5s) على قاعدة بطاقة المشرفين (v18.3.0): المرحلة ب من التوزيع المزدوج — كل بطاقة إدارية تحمل أزرار العمل التفاعلية (استلام/تصنيف/تقييم/متقدم) بآلة حالات supervisor_tasks + callbacks خلف ADMIN_TASKS_ENABLED (فشل-آمن لا يمس مسار الأعضاء ولا المرحلة أ) على قاعدة المرحلة أ (v18.2.0): كل بطاقة طلب تُرسل لوجهتين مستقلتين (الأعضاء عبر المسار القائم حرفياً + الإدارة عبر بوت إداري مستقل خلف DUAL_ALERTS_ENABLED/ADMIN_CARD_ENABLED بفشل-آمن لا يمس مسار الأعضاء) على قاعدة النسخة المكتملة الموحّدة (v18.1.0): أزرار 100% بإيصالات كاملة + محرك تسليم V2 حي (deliver_alert/outbox ذرّي) + وصول المرسل من جذوره (link-access v17.6) + الحل اللحظي للهوية (v17.7) + اتجاه عربي RTL موحّد (v17.8) + صيغة openmessage الحصرية للمراسلة (v17.9) + حارس ذاكرة ذكي بعتبة موحّدة (v18.0.0) + إصلاحات إنتاج الجذرية الستة (v18.0.1) + خط أساس اختباري مصفّر (1552/1552 صفر فشل)"
+BOT_VERSION: Final = "19.1.0"
+BOT_CODENAME: Final = "الدفعة الثانية (v19.1.0): أوامر قناة المشرفين باسم القناة + معرّف المالك من مصدر واحد + تذكير تيليجرام بالحسابات المتوقفة + بلاغات /report بنص نظيف + اختبارات التشفير وTOTP على قاعدة إصلاح شامل أمني وأداء (v19.0.0): /health/full منقّح بلا أرقام هواتف + إزالة كلمة مرور اللوحة الافتراضية المسرّبة + أوامر المستوى الأعلى للمالك فقط + رفض FastGate المبكر قبل طابور DB + إصلاح جذري لأعمدة int4 التي عطّلت بطاقة المشرفين على PostgreSQL على قاعدة ربط الحساب بتطبيق API مخصص (v18.9.0): معالج ربط الحسابات يقبل api_id/api_hash صريحة لكل حساب (توصية تيليجرام: تطبيق لكل حساب) عبر اللوحة الداخلية وبوابة الخدمة معاً — فحص شكل مسبق قبل أي اتصال بشبكة تيليجرام (API_ID رقم موجب وAPI_HASH 32 حرفاً سداسي عشري) وخطأ عربي واضح api_creds_invalid بلا تسجيل كبداية فاشلة — الحفظ والتفعيل آليان (الصف يخزن اعتماديات التطبيق مشفرة Fernet) — توافق خلفي حرفي: بلا حقول صريحة يُستخدم PANEL_API_* ثم أول حساب env كما v18.8.0 على قاعدة زمن وصول Telegram الحقيقي (v18.8.0): بطاقة المشرفين تعرض «قبل X» و«🕐 الوصول بتوقيت الرياض» من msg_date_ts بدل وقت معالجة البوت + فلترة أسرع: قراءة حقائق الوصول بالتوازي (gather)، منع محاولة الحل الشبكية المكررة (_v177_resolve_attempted)، وسقف إثراء المرسل في الـpipeline (PIPELINE_ENRICH_TIMEOUT_S=1.5s) على قاعدة بطاقة المشرفين (v18.3.0): المرحلة ب من التوزيع المزدوج — كل بطاقة إدارية تحمل أزرار العمل التفاعلية (استلام/تصنيف/تقييم/متقدم) بآلة حالات supervisor_tasks + callbacks خلف ADMIN_TASKS_ENABLED (فشل-آمن لا يمس مسار الأعضاء ولا المرحلة أ) على قاعدة المرحلة أ (v18.2.0): كل بطاقة طلب تُرسل لوجهتين مستقلتين (الأعضاء عبر المسار القائم حرفياً + الإدارة عبر بوت إداري مستقل خلف DUAL_ALERTS_ENABLED/ADMIN_CARD_ENABLED بفشل-آمن لا يمس مسار الأعضاء) على قاعدة النسخة المكتملة الموحّدة (v18.1.0): أزرار 100% بإيصالات كاملة + محرك تسليم V2 حي (deliver_alert/outbox ذرّي) + وصول المرسل من جذوره (link-access v17.6) + الحل اللحظي للهوية (v17.7) + اتجاه عربي RTL موحّد (v17.8) + صيغة openmessage الحصرية للمراسلة (v17.9) + حارس ذاكرة ذكي بعتبة موحّدة (v18.0.0) + إصلاحات إنتاج الجذرية الستة (v18.0.1) + خط أساس اختباري مصفّر (1552/1552 صفر فشل)"
 
 # =============================================================================
 # Pre-built config instance

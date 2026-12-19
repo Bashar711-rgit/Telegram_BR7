@@ -126,7 +126,10 @@ PUBLIC_COMMANDS = frozenset({"start", "help", "about", "version", "report"})
 # التفويض في DB حتى بعد مغادرته القناة (تصعيد صلاحيات دائم).
 OWNER_TIER_COMMANDS = frozenset({"addadmin", "removeadmin", "restart", "backup"})
 
-OWNER_USER_ID = 8131176720  # نفس ثابت config.py — المالك دائماً
+try:  # v19.1.0 (R14): مصدر واحد في config
+    from config import OWNER_USER_ID
+except Exception:  # pragma: no cover - config غير متاح
+    OWNER_USER_ID = 8131176720
 _EXTRA_ADMINS_KEY = "bot_extra_admin_ids"
 _CURRENT_SENDER: "contextvars.ContextVar[Any]" = contextvars.ContextVar(
     "br7_cmd_sender", default=None)
@@ -370,7 +373,7 @@ def _cfg(name: str, default: Any = None) -> Any:
 
 
 def _bot_version() -> str:
-    return str(_cfg("BOT_VERSION", "19.0.0"))  # v19.0.0: مواءمة الاحتياطي
+    return str(_cfg("BOT_VERSION", "19.1.0"))  # v19.1.0: مواءمة الاحتياطي
 
 
 def _monitors(ctx: CommandContext) -> List[Any]:
@@ -1455,9 +1458,10 @@ class CommandRouter:
         except Exception:
             dest = 0
         if ab is not None and dest < 0:
-            body = (f"📮 <b>بلاغ مشكلة</b>\n"
-                    f"من: <code>{esc(_CURRENT_SENDER.get() or getattr(self.ctx, 'reporter_id', 0) or 'مستخدم')}</code>\n"
-                    f"{esc(text[:400])}")
+            # v19.1.0: send_plain نص خام بلا parse_mode — الوسوم كانت تظهر حرفياً
+            body = (f"📮 بلاغ مشكلة\n"
+                    f"من: {_CURRENT_SENDER.get() or getattr(self.ctx, 'reporter_id', 0) or 'مستخدم'}\n"
+                    f"{text[:400]}")
             try:
                 ok, _ = await ab.send_plain(body, chat_id=dest, silent=False)
                 forwarded = bool(ok)
@@ -1747,6 +1751,7 @@ async def remove_dynamic_admin(db: Any, admin_id: int) -> bool:
 
 async def handle_bot_command(
     ctx: CommandContext, sender_id: Any, text: Any,
+    channel_post: bool = False,
 ) -> Tuple[bool, str]:
     """معالجة أمر كامل مع الحوكمة — يعيد (مُعالج؟, الرد).
 
@@ -1768,7 +1773,10 @@ async def handle_bot_command(
             "🔒 هذا الأمر للمالك ومشرفي البيئة (<code>ADMIN_USER_IDS</code>) فقط.\n"
             "إدارة المشرفين وإعادة التشغيل والنسخ الاحتياطي لا تُتاح لأعضاء القناة."
         )
-    if not is_public:
+    if not is_public and channel_post:
+        # v19.1.0 (R12): منشور باسم قناة المشرفين نفسها = مشرف القناة
+        await _audit(ctx, "cmd_channel_post", f"/{cmd} as channel {sender_id}")
+    elif not is_public:
         ok, reason = await ctx.auth.authorize_with_reason(
             sender_id, ctx.db, ctx.alert_ui)
         if not ok:
