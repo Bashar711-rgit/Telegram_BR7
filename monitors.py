@@ -2550,6 +2550,76 @@ class EnhancedAccountMonitor:
         except Exception as e:
             logger.debug(f"sender_resolver_enrich [{self.account['name']}]: {type(e).__name__}: {e}")
 
+    async def _enrich_sender_bounded(
+        self, data: Dict[str, Any], *, draining: bool = False,
+    ) -> None:
+        """v18.8.0: إثراء المرسل في الـpipeline بسقف زمني صادق.
+
+        PIPELINE_ENRICH_TIMEOUT_S (افتراضي 1.5s) — حل كيان بارد كان بلا
+        سقف (إعادة محاولات داخلية + FloodWait حتى 5s) يضرب سلالة العمال
+        بلا مقابل؛ السقف يُبقي الفلترة سريعة والبناء بما توفر، والحل اللحظي
+        في مسار الإرسال (v17.7) يبقى محاولة الجودة الكاملة. تجاوز السقف =
+        متابعة عادية (فشل-آمن) — والقيمة 0 تعطل السقف كلياً (سلوك قديم
+        حرفي). حالة التفريغ (drain) تتخطى الحل الحي كما في v15.5.0."""
+        if not draining:
+            _cap = max(0.0, float(
+                getattr(CFG, "PIPELINE_ENRICH_TIMEOUT_S", 1.5) or 1.5))
+            try:
+                if _cap > 0:
+                    await asyncio.wait_for(
+                        self._enrich_sender_via_resolver(data), timeout=_cap)
+                else:
+                    await self._enrich_sender_via_resolver(data)
+            except asyncio.TimeoutError:
+                logger.debug(
+                    f"pipeline sender enrich cap exceeded "
+                    f"[{self.account['name']}] cap={_cap:.2f}s — متابعة بما توفر")
+            except Exception as e:
+                logger.debug(
+                    f"deferred sender enrich skipped [{self.account['name']}]: {e}")
+        try:
+            await self._enrich_sender_from_db(data)
+        except Exception:
+            pass
+
+    async def _load_v176_facts(
+        self, data: Dict[str, Any], *, sender_id: int, chat_id: int,
+    ) -> None:
+        """v18.8.0: قراءة حقائق الوصول (v17.6) بالتوازي — gather بدل تسلسل.
+
+        نفس دلالات المسار المتسلسل القديم حرفياً: كل قراءة مستقلة فشل-آمنة
+        (فشل/غياب أحد الفصين لا يمس الآخر ولا الإرسال إطلاقاً) — التغيير
+        زمني حصراً: خصم عرض شبكة DB التسلسلي من المسار الحرج للإرسال."""
+        try:
+            _facts = await asyncio.gather(
+                self.db.get_contact_facts(int(sender_id or 0)),
+                self.db.get_message_link_facts(
+                    int(chat_id or 0),
+                    topic_id=data.get("topic_id"),
+                    message_id=int(data.get("message_id") or 0) or None,
+                ),
+                return_exceptions=True,
+            )
+        except Exception as _g_err:
+            logger.debug(
+                f"v176 facts gather skipped [{self.account['name']}]: "
+                f"{type(_g_err).__name__}")
+            return
+        _cf = _facts[0] if len(_facts) > 0 else None
+        _lf = _facts[1] if len(_facts) > 1 else None
+        if isinstance(_cf, dict):
+            data["_v176_contact_facts"] = _cf
+        elif isinstance(_cf, Exception):
+            logger.debug(
+                f"v176 contact_facts skipped [{self.account['name']}]: "
+                f"{type(_cf).__name__}")
+        if isinstance(_lf, dict):
+            data["_v176_link_facts"] = _lf
+        elif isinstance(_lf, Exception):
+            logger.debug(
+                f"v176 link_facts skipped [{self.account['name']}]: "
+                f"{type(_lf).__name__}")
+
     def _recover_captured_text(self, data: Dict[str, Any]) -> Optional[str]:
         if not _capture.enabled:
             return None
@@ -2733,6 +2803,9 @@ class EnhancedAccountMonitor:
 
             _acc = str(self.account.get("name") or "")
             _contact_metric("realtime_resolve_runs")
+            # v18.8.0: علماً صادقًا — محاولة حل حي حصلت فعلًا لهذا الحدث؛
+            # كي لا يُكرر مسار الإرسال محاولة شبكية ثانية عبثًا (خصم من الكمون).
+            data["_v177_resolve_attempted"] = True
 
             async def _db_lookup():
                 try:
@@ -2991,12 +3064,16 @@ class EnhancedAccountMonitor:
             _tasks_on = bool(getattr(CFG, "ADMIN_TASKS_ENABLED", False))
             if msg_hash and _tasks_on and _db is not None:
                 try:
+                    # v18.8.0: زمن وصول Telegram الحقيقي يُخزّن مع صف المهمة
+                    # (msg_date_ts من كائن الرسالة) — البطاقة وأي إعادة بناء
+                    # لاحقة تقرأ اللحظة الحقيقية لا وقت معالجة البوت.
                     task = await _db.get_or_create_supervisor_task(
                         msg_hash,
                         chat_id=int(data.get("chat_id") or 0),
                         message_id=int(data.get("message_id") or 0),
                         sender_id=int(data.get("sender_id") or 0),
                         admin_chat_id=int(getattr(admin_bot, "chat_id", 0) or 0),
+                        msg_date_ts=float(data.get("msg_date_ts") or 0),
                     )
                     if task and int(task.get("task_id") or 0) > 0:
                         from supervisor_card import supervisor_rows as _sv_rows
@@ -3016,6 +3093,11 @@ class EnhancedAccountMonitor:
                 try:
                     _ctx = await _db.get_supervisor_card_context(
                         int(task["task_id"])) or {}
+                    # v18.8.0: الأولوية للزمن الحي من الحدث نفسه (msg_date_ts)،
+                    # ثم المخزن في صف المهمة (اتساق إعادة البناء لاحقاً).
+                    _arrival_live = float(data.get("msg_date_ts") or 0)
+                    if _arrival_live > 0:
+                        _ctx["arrival_ts"] = _arrival_live
                     card_html = _supervisor_card_html_from_ctx(_ctx, analysis)
                 except Exception as _card_err:
                     card_html = None
@@ -3053,6 +3135,11 @@ class EnhancedAccountMonitor:
                             "task_id": _code_id,
                             "state": _fb_state,
                             "age_s": max(0, int(_now - _ts)),
+                            # v18.8.0: الزمن الحقيقي من alerts.msg_date_ts إن
+                            # وُجد، وإلا من الحدث الحي؛ غيابهما = السلوك القديم.
+                            "arrival_ts": (float(_arow.get("msg_date_ts") or 0)
+                                           or float(data.get("msg_date_ts") or 0))
+                                           or None,
                             "display": str(_arow.get("sender_display") or ""),
                             "username": str(_arow.get("sender_username") or ""),
                             "sender_id": int(_arow.get("sender_id") or 0),
@@ -3201,15 +3288,8 @@ class EnhancedAccountMonitor:
         # success=0) — انتظار كيان بارد يضرب سلالة العمال بلا مقابل.
         _draining = bool(getattr(getattr(self, "_bot_ref", None), "drain_mode", False))
         if data.get("_sender_needs_enrichment"):
-            if not _draining:
-                try:
-                    await self._enrich_sender_via_resolver(data)
-                except Exception as e:
-                    logger.debug(f"deferred sender enrich skipped [{self.account['name']}]: {e}")
-            try:
-                await self._enrich_sender_from_db(data)
-            except Exception:
-                pass
+            # v18.8.0: إثراء مقيّد بسقف (كان بلا سقف) + fallback DB كما هو
+            await self._enrich_sender_bounded(data, draining=_draining)
         elif data.get("sender_id") and not data.get("sender_username"):
             try:
                 await self._enrich_sender_from_db(data)
@@ -4057,22 +4137,9 @@ class EnhancedAccountMonitor:
         # chat_profiles/chat_topics): سلّم المسارات الصالحة والمحظورة،
         # الأسماء النشطة، ويوزرنيم المحادثة المُحلول عند فشل الحل الحي.
         # غياب facts = السلوك القديم حرفياً — لا يؤثر على الإرسال إطلاقاً.
-        try:
-            _cf = await self.db.get_contact_facts(int(sender_id or 0))
-            if isinstance(_cf, dict):
-                data["_v176_contact_facts"] = _cf
-        except Exception as _cf_err:
-            logger.debug(f"v176 contact_facts skipped [{self.account['name']}]: {type(_cf_err).__name__}")
-        try:
-            _lf = await self.db.get_message_link_facts(
-                int(chat_id or 0),
-                topic_id=data.get("topic_id"),
-                message_id=int(message_id or 0) or None,
-            )
-            if isinstance(_lf, dict):
-                data["_v176_link_facts"] = _lf
-        except Exception as _lf_err:
-            logger.debug(f"v176 link_facts skipped [{self.account['name']}]: {type(_lf_err).__name__}")
+        # ══ v18.8.0: القراءتان متوازيتان (asyncio.gather) بدل تسلسلهما —
+        # خصم صافٍ من زمن التقاط ← تنبيه بلا أي تغيير في الدلالات.
+        await self._load_v176_facts(data, sender_id=sender_id, chat_id=chat_id)
 
         # ══ v17.7 (طلب المالك): الحل اللحظي للهوية — مرسل بلا يوزرنيم
         # يُحلّ حيًا عبر MTProto لحظة البناء ويُكتب في DB ثم تُعاد قراءة
@@ -4238,7 +4305,11 @@ class EnhancedAccountMonitor:
         # ALERT_SENDER_WAIT_MS (افتراضي 600ms) — إن غاب المرسل عن الحدث
         # ولم يُكمل الإثراء في الـpipeline، محاولة أخيرة بسقف قصير عبر
         # sender_resolver ثم البناء بما توفر (لا حجب طويل، فشل-آمن).
+        # ══ v18.8.0: تُتخطى كلياً إذا كانت _v177_realtime_resolve قد جرّبت
+        # الحل الحي فعلاً لهذا الحدث (_v177_resolve_attempted) — محاولة
+        # شبكية واحدة مقيدة لكل تنبيه بدل اثنتين متتاليتين بلا قيمة.
         if (getattr(CFG, "ALERT_LINK_FIXES_ENABLED", False)
+                and not data.get("_v177_resolve_attempted")
                 and int(sender_id or 0) > 0
                 and not (sender_username or data.get("sender_username")
                          or data.get("sender_usernames"))
@@ -4560,6 +4631,7 @@ class EnhancedAccountMonitor:
                         keyword=str(keyword or ""),
                         alert_text=alert_text or "",
                         timestamp=time.time(),
+                        msg_date_ts=float(data.get("msg_date_ts") or 0),  # v18.8.0
                         contact_method=(sender_target.target_type or "")[:20],
                         sender_username=_rec_u,
                         sender_display=str(display_name or "")[:255],
@@ -5171,6 +5243,7 @@ class EnhancedAccountMonitor:
         try:
             await self.db.add_alert_immediate(AlertRecord(message_hash=msg_hash, chat_id=chat_id, sender_id=sender_id,
                 account_name=account_name, keyword=safe_keyword, alert_text=alert_text, timestamp=time.time(),
+                msg_date_ts=float(data.get("msg_date_ts") or 0),  # v18.8.0 زمن وصول Telegram الحقيقي
                 contact_method=(contact_method or "")[:20],
                 sender_username=_rec_username,
                 sender_display=str(display_name or "")[:255],

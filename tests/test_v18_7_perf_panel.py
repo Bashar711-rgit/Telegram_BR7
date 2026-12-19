@@ -163,8 +163,8 @@ def test_supervisor_rows_existing_buttons_intact(monkeypatch):
 # عقود الإصدار
 # ═══════════════════════════════════════════════════════════════════
 
-def test_versions_unified_18_7_0():
+def test_versions_unified_18_8_0():
     from config import BOT_VERSION
     from dashboard import DASHBOARD_VERSION
-    assert BOT_VERSION == "18.7.0"
-    assert DASHBOARD_VERSION == "18.7.0"
+    assert BOT_VERSION == "18.8.0"
+    assert DASHBOARD_VERSION == "18.8.0"

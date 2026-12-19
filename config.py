@@ -630,6 +630,9 @@ class _ConfigData:
     ALERT_INVITE_EXPORT_ENABLED: bool
     # سقف انتظار إثراء المرسل قبل بناء زر «مراسلة» (ملّي ثانية) في مسار الإرسال.
     ALERT_SENDER_WAIT_MS: int
+    # v18.8.0: سقف إثراء المرسل في الـpipeline (ثوانٍ) — كان بلا سقف فيضرب
+    # سلالة العمال؛ 0 يعطل السقف (السلوك القديم حرفياً).
+    PIPELINE_ENRICH_TIMEOUT_S: float
     # ذاكرة رفض tg://user?id: خصوصية 6 ساعات / عابرة 5 دقائق.
     ALERT_TG_USER_BLOCK_TTL_PRIVACY_S: int
     ALERT_TG_USER_BLOCK_TTL_TRANSIENT_S: int
@@ -1269,6 +1272,11 @@ class Config:
             ALERT_VIEW_BUTTON_MODE=str(SecretManager.get("ALERT_VIEW_BUTTON_MODE", "fallback", required=False) or "fallback").strip().lower(),
             ALERT_INVITE_EXPORT_ENABLED=SecretManager.get_bool("ALERT_INVITE_EXPORT_ENABLED", False),
             ALERT_SENDER_WAIT_MS=SecretManager.get_int("ALERT_SENDER_WAIT_MS", 600, required=False),
+            # ══ v18.8.0 سقف إثراء المرسل في الـpipeline (فلترة أسرع) ══
+            # كان بلا سقف (إعادة محاولات + FloodWait حتى 5s يضرب سلالة العمال)؛
+            # السقف يبقي زمن التقاط ← تنبيه ضيقاً والحل اللحظي في مسار الإرسال
+            # (v17.7) يبقى محاولة الجودة الكاملة. 0 = تعطيل السقف (سلوك قديم).
+            PIPELINE_ENRICH_TIMEOUT_S=SecretManager.get_float("PIPELINE_ENRICH_TIMEOUT_S", 1.5, required=False),
             # ══ v17.7 الحل اللحظي للهوية (طلب المالك) ══
             REALTIME_SENDER_RESOLVE_ENABLED=SecretManager.get_bool("REALTIME_SENDER_RESOLVE_ENABLED", True),
             REALTIME_SENDER_RESOLVE_TIMEOUT_S=SecretManager.get_float("REALTIME_SENDER_RESOLVE_TIMEOUT_S", 3.0, required=False),
@@ -1566,8 +1574,8 @@ class Config:
 #     الحدث الطازج يُسلّم متأخراً بدل إسقاطه (قتل نمط stale_dropped_
 #     queue_wait=285 أسقاط من بوت حي). فوق التشبع يبقى صمام القبول
 #     عند الالتقاط هو الحارس (تكلفة صفر كما v15.4.1).
-BOT_VERSION: Final = "18.7.0"
-BOT_CODENAME: Final = "محوّل تنبيهات بوتات الطلبات الثلاثة (v18.6.0): S-bot/Engazz/طلبات تُراقب مباشرة — أي رسالة من أحدها تُنقل لحظة الوصول إلى قناة التنبيهات خارج طابور الفلترة (مطابقة بالمعرّف/اليوزر/اسم العرض + كتم التكرار العابر للحسابات + بطاقة HTML بتوقيت الرياض وزر محادثة البوت) على قاعدة بطاقة المشرفين (v18.3.0): المرحلة ب من التوزيع المزدوج — كل بطاقة إدارية تحمل أزرار العمل التفاعلية (استلام/تصنيف/تقييم/متقدم) بآلة حالات supervisor_tasks + callbacks خلف ADMIN_TASKS_ENABLED (فشل-آمن لا يمس مسار الأعضاء ولا المرحلة أ) على قاعدة المرحلة أ (v18.2.0): كل بطاقة طلب تُرسل لوجهتين مستقلتين (الأعضاء عبر المسار القائم حرفياً + الإدارة عبر بوت إداري مستقل خلف DUAL_ALERTS_ENABLED/ADMIN_CARD_ENABLED بفشل-آمن لا يمس مسار الأعضاء) على قاعدة النسخة المكتملة الموحّدة (v18.1.0): أزرار 100% بإيصالات كاملة + محرك تسليم V2 حي (deliver_alert/outbox ذرّي) + وصول المرسل من جذوره (link-access v17.6) + الحل اللحظي للهوية (v17.7) + اتجاه عربي RTL موحّد (v17.8) + صيغة openmessage الحصرية للمراسلة (v17.9) + حارس ذاكرة ذكي بعتبة موحّدة (v18.0.0) + إصلاحات إنتاج الجذرية الستة (v18.0.1) + خط أساس اختباري مصفّر (1552/1552 صفر فشل)"
+BOT_VERSION: Final = "18.8.0"
+BOT_CODENAME: Final = "زمن وصول Telegram الحقيقي (v18.8.0): بطاقة المشرفين تعرض «قبل X» و«🕐 الوصول بتوقيت الرياض» من msg_date_ts — اللحظة التي وصلت فيها الرسالة إلى Telegram فعلاً (تُخزن في supervisor_tasks/alerts بترحيل يدوي إضافي) بدل وقت معالجة البوت + فلترة أسرع: قراءة حقائق الوصول بالتوازي (gather)، منع محاولة الحل الشبكية المكررة (_v177_resolve_attempted)، وسقف إثراء المرسل في الـpipeline (PIPELINE_ENRICH_TIMEOUT_S=1.5s) على قاعدة بطاقة المشرفين (v18.3.0): المرحلة ب من التوزيع المزدوج — كل بطاقة إدارية تحمل أزرار العمل التفاعلية (استلام/تصنيف/تقييم/متقدم) بآلة حالات supervisor_tasks + callbacks خلف ADMIN_TASKS_ENABLED (فشل-آمن لا يمس مسار الأعضاء ولا المرحلة أ) على قاعدة المرحلة أ (v18.2.0): كل بطاقة طلب تُرسل لوجهتين مستقلتين (الأعضاء عبر المسار القائم حرفياً + الإدارة عبر بوت إداري مستقل خلف DUAL_ALERTS_ENABLED/ADMIN_CARD_ENABLED بفشل-آمن لا يمس مسار الأعضاء) على قاعدة النسخة المكتملة الموحّدة (v18.1.0): أزرار 100% بإيصالات كاملة + محرك تسليم V2 حي (deliver_alert/outbox ذرّي) + وصول المرسل من جذوره (link-access v17.6) + الحل اللحظي للهوية (v17.7) + اتجاه عربي RTL موحّد (v17.8) + صيغة openmessage الحصرية للمراسلة (v17.9) + حارس ذاكرة ذكي بعتبة موحّدة (v18.0.0) + إصلاحات إنتاج الجذرية الستة (v18.0.1) + خط أساس اختباري مصفّر (1552/1552 صفر فشل)"
 
 # =============================================================================
 # Pre-built config instance

@@ -25,7 +25,7 @@ supervisor_card.py — بطاقتا التنبيه (v18.4.0 — التوزيع �
       📂 واجب/محاسبة · ثقة 92%
       📍 المصدر: «اسم القروب» · حساب #3
       ⚡ الأداء: وسيط 123ms · p90 456ms (التقاط ← تنبيه)   [v18.7.0 — اختياري]
-      🕐 الوصول: 2026-12-17 16:03 بتوقيت الرياض            [v18.7.0 — اختياري]
+      🕐 الوصول: 2026-12-17 16:03 بتوقيت الرياض            [v18.8.0 — arrival_ts الحقيقي، وإلا مشتق من age_s]
       ━━━━━━━━━━━━━━━
       💬 نص الرسالة…
       🔑 كلمات: …   🎯 النية: …
@@ -446,7 +446,7 @@ def admin_card_html(ctx: Dict[str, Any]) -> str:
     """بطاقة المشرفين الكاملة (HTML) — مواصفة بطاقة التنبيه حرفياً.
 
     ctx (كلها اختيارية — غياب = «—» أو حذف السطر، لا قيم مُختلقة):
-      code, state, age_s, quality,
+      code, state, age_s, arrival_ts, quality,
       display, username, sender_id,
       label, label_by, label_ago_s,
       reputation(0-100), total_requests, blocked_count,
@@ -457,9 +457,20 @@ def admin_card_html(ctx: Dict[str, Any]) -> str:
       note, claimed_by, claimed_at_ts
     """
     c = ctx or {}
+    # ══ v18.8.0: زمن وصول Telegram الحقيقي (arrival_ts = msg_date_ts من
+    # كائن الرسالة نفسه) — تفضيلاً على وقت معالجة البوت. الصادق: «قبل X»
+    # و«🕐 الوصول» يشيران إلى لحظة وصول الرسالة إلى Telegram فعلاً؛
+    # غياب arrival_ts يعيد السلوك السابق حرفياً (age_s من معالجة البوت).
+    try:
+        _arrival = float(c.get("arrival_ts") or 0)
+    except Exception:
+        _arrival = 0.0
     code = str(c.get("code") or request_code(c.get("task_id")))
     badge = state_badge(c.get("state") or STATE_NEW)
-    age = time_ago(c.get("age_s")) if c.get("age_s") is not None else _MISSING
+    if _arrival > 0:
+        age = time_ago(max(0.0, time.time() - _arrival))
+    else:
+        age = time_ago(c.get("age_s")) if c.get("age_s") is not None else _MISSING
     head = f"🛡 طلب <b>#{_esc(code)}</b> · {badge} · {age}"
     quality = QUALITY_LABELS.get(str(c.get("quality") or ""))
     if quality:
@@ -553,15 +564,19 @@ def admin_card_html(ctx: Dict[str, Any]) -> str:
     line_perf = ("⚡ الأداء: " + " · ".join(parts_perf) + " (التقاط ← تنبيه)") \
         if parts_perf else ""
 
-    # 🕐 الوصول (v18.7.0): الوقت المطلق لاستلام الرسالة بتوقيت الرياض —
-    # مشتق صدقاً من عمر الطلب (age_s)؛ غياب age_s يحذف السطر.
-    line_arrival = ""
-    try:
-        _age = float(c.get("age_s"))
-        if _age >= 0:
-            line_arrival = f"🕐 الوصول: {riyadh_dt(time.time() - _age)} بتوقيت الرياض"
-    except Exception:
-        pass
+    # 🕐 الوصول (v18.8.0): الوقت المطلق لاستلام الرسالة بتوقيت الرياض —
+    # مصدره الحقيقيarrival_ts (msg_date_ts من Telegram) عند توفره؛
+    # وإلا مشتق من عمر الطلب (age_s) كما في v18.7.0؛ غيابهما يحذف السطر.
+    if _arrival > 0:
+        line_arrival = f"🕐 الوصول: {riyadh_dt(_arrival)} بتوقيت الرياض"
+    else:
+        line_arrival = ""
+        try:
+            _age = float(c.get("age_s"))
+            if _age >= 0:
+                line_arrival = f"🕐 الوصول: {riyadh_dt(time.time() - _age)} بتوقيت الرياض"
+        except Exception:
+            pass
 
     # 📍 المصدر
     parts_src: List[str] = []

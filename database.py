@@ -203,6 +203,9 @@ class AlertRecord:
     chat_username: str = ""
     topic_id: int = 0
     buttons_json: str = ""
+    # v18.8.0: زمن وصول الرسالة الحقيقي من Telegram (msg.date) — البطاقة
+    # والسجل يعرضان اللحظة الفعلية للوصول لا وقت معالجة البوت. 0 = غير متوفر.
+    msg_date_ts: float = 0.0
 
 
 @dataclass(slots=True)
@@ -428,6 +431,7 @@ class EnhancedDatabase(LinkAccessMixin):
             await self._migrate_link_access_v176()  # v17.6
             await self._migrate_supervisor_tasks_v183()  # v18.3.0: بطاقة المشرفين
             await self._migrate_dual_alert_channels_v184()  # v18.4.0: بطاقة التنبيه
+            await self._migrate_arrival_ts_v188()  # v18.8.0: زمن وصول Telegram الحقيقي
             await self._ensure_queue_dedup_index()
             await self._create_indexes()
             self.is_connected = True
@@ -1878,6 +1882,56 @@ class EnhancedDatabase(LinkAccessMixin):
         if added:
             logger.info(
                 f"Database migration v18.0.1: panel accounts management columns "
+                f"(+{added} columns)"
+            )
+
+    async def _migrate_arrival_ts_v188(self) -> None:
+        """v18.8.0: عمودا زمن وصول Telegram الحقيقي (msg_date_ts REAL).
+
+        supervisor_tasks.msg_date_ts — البطاقة الإدارية وإعادة بناؤها تقرأ
+        اللحظة الحقيقية لوصول الرسالة إلى Telegram بدل وقت معالجة البوت.
+        alerts.msg_date_ts — الاحتياطي (بطاقة بلا صف مهمة) يقرأ الزمن نفسه
+        من صف التنبيه. إضافي بحت: يفحص وجود العمود على المحركين ثم يضيف
+        الناقص — فشل الترحيل لا يوقف الإقلاع (السلوك القديم يحذف السطر).
+        """
+        targets = (
+            ("supervisor_tasks", "msg_date_ts", "REAL DEFAULT 0"),
+            ("alerts", "msg_date_ts", "REAL DEFAULT 0"),
+        )
+        added = 0
+        for table, col, decl in targets:
+            existing: set = set()
+            try:
+                if self.db_type == "postgresql":
+                    rows = await self._fetchall(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_name = $1", (table,))
+                    existing = {str((r or {}).get("column_name") or "")
+                                for r in rows or []}
+                else:
+                    rows = await self._fetchall(
+                        f"PRAGMA table_info({table})", ())
+                    existing = {str((r or {}).get("name") or "")
+                                for r in rows or []}
+            except Exception as e:
+                logger.debug(
+                    f"arrival_ts v188 introspect {table} skipped: "
+                    f"{type(e).__name__}: {str(e)[:120]}")
+                continue
+            if col in existing:
+                continue
+            try:
+                await self._execute(
+                    f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+                added += 1
+            except Exception as e:
+                logger.warning(
+                    f"arrival_ts v188 migration: {table}.{col} skipped: "
+                    f"{type(e).__name__}: {str(e)[:120]}")
+        await self._commit()
+        if added:
+            logger.info(
+                f"Database migration v18.8.0: real-arrival timestamp columns "
                 f"(+{added} columns)"
             )
 
@@ -3482,7 +3536,8 @@ class EnhancedDatabase(LinkAccessMixin):
                 "SELECT id, message_hash, chat_id, sender_id, account_name, "
                 "keyword, alert_text, timestamp, decision, confidence, "
                 "intent_verb, academic_object, sender_username, sender_display, "
-                "sender_contact_url, msg_link, group_link, chat_username "
+                "sender_contact_url, msg_link, group_link, chat_username, "
+                "msg_date_ts "
                 "FROM alerts WHERE message_hash = ? LIMIT 1",
                 (msg_hash,),
             )
@@ -4256,6 +4311,7 @@ class EnhancedDatabase(LinkAccessMixin):
                 (rec.chat_username or "")[:255],
                 int(rec.topic_id or 0),
                 (rec.buttons_json or "")[:2000],
+                float(rec.msg_date_ts or 0),  # v18.8.0 زمن وصول Telegram الحقيقي
             )
             changed = 0
             if self.db_type == "sqlite":
@@ -4264,8 +4320,8 @@ class EnhancedDatabase(LinkAccessMixin):
                     "(message_hash, chat_id, sender_id, account_name, keyword, alert_text, timestamp, "
                     " decision, confidence, reasons, intent_verb, academic_object, negation_detected, advert_score, "
                     " contact_method, sender_username, sender_display, sender_contact_url, message_id, "
-                    " msg_link, group_link, chat_username, topic_id, buttons_json) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " msg_link, group_link, chat_username, topic_id, buttons_json, msg_date_ts) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params,
                 )
                 changed = cursor.rowcount or 0
@@ -4275,9 +4331,9 @@ class EnhancedDatabase(LinkAccessMixin):
                     "(message_hash, chat_id, sender_id, account_name, keyword, alert_text, timestamp, "
                     " decision, confidence, reasons, intent_verb, academic_object, negation_detected, advert_score, "
                     " contact_method, sender_username, sender_display, sender_contact_url, message_id, "
-                    " msg_link, group_link, chat_username, topic_id, buttons_json) "
+                    " msg_link, group_link, chat_username, topic_id, buttons_json, msg_date_ts) "
                     "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, "
-                    "$16, $17, $18, $19, $20, $21, $22, $23, $24) "
+                    "$16, $17, $18, $19, $20, $21, $22, $23, $24, $25) "
                     "ON CONFLICT (message_hash) DO NOTHING",
                     *params,
                 )
@@ -4478,6 +4534,7 @@ class EnhancedDatabase(LinkAccessMixin):
                 (rec.chat_username or "")[:255],
                 int(rec.topic_id or 0),
                 (rec.buttons_json or "")[:2000],
+                float(rec.msg_date_ts or 0),  # v18.8.0 زمن وصول Telegram الحقيقي
                 spec_json or None,
                 "PLANNED",
             )
@@ -4488,8 +4545,8 @@ class EnhancedDatabase(LinkAccessMixin):
                     "(message_hash, chat_id, sender_id, account_name, keyword, alert_text, timestamp, "
                     " decision, confidence, reasons, intent_verb, academic_object, negation_detected, advert_score, "
                     " contact_method, sender_username, sender_display, sender_contact_url, message_id, "
-                    " msg_link, group_link, chat_username, topic_id, buttons_json, spec_json, delivery_state) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " msg_link, group_link, chat_username, topic_id, buttons_json, msg_date_ts, spec_json, delivery_state) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params,
                 )
                 changed = cursor.rowcount or 0
@@ -4499,9 +4556,9 @@ class EnhancedDatabase(LinkAccessMixin):
                     "(message_hash, chat_id, sender_id, account_name, keyword, alert_text, timestamp, "
                     " decision, confidence, reasons, intent_verb, academic_object, negation_detected, advert_score, "
                     " contact_method, sender_username, sender_display, sender_contact_url, message_id, "
-                    " msg_link, group_link, chat_username, topic_id, buttons_json, spec_json, delivery_state) "
+                    " msg_link, group_link, chat_username, topic_id, buttons_json, msg_date_ts, spec_json, delivery_state) "
                     "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, "
-                    "$16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) "
+                    "$16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27) "
                     "ON CONFLICT (message_hash) DO NOTHING",
                     *params,
                 )
@@ -6121,6 +6178,7 @@ class EnhancedDatabase(LinkAccessMixin):
                 advanced TEXT DEFAULT '',
                 admin_chat_id INTEGER DEFAULT 0,
                 admin_message_id INTEGER DEFAULT 0,
+                msg_date_ts REAL DEFAULT 0,
                 created_at REAL,
                 updated_at REAL
             )
@@ -6164,11 +6222,14 @@ class EnhancedDatabase(LinkAccessMixin):
         message_id: int = 0,
         sender_id: int = 0,
         admin_chat_id: int = 0,
+        msg_date_ts: float = 0,
     ) -> Optional[Dict[str, Any]]:
         """إرجاع صف المهمة لمقعد التنبيه (msg_hash) — إنشاؤه إن غاب.
 
         Upsert idempotent بآلية محايدتين: INSERT DO NOTHING ثم SELECT —
         يعمل على المحركين بلا تعارض سباق (الفائز ينشئ، الباقي يقرأ).
+        msg_date_ts (v18.8.0): زمن وصول الرسالة الحقيقي من Telegram —
+        يُخزّن مع الصف ليبني كل إعادة عرض للبطاقة من اللحظة الحقيقية.
         أي فشل = None (المستدعي يرسل البطاقة بلا صفوف إدارية — فشل-آمن).
         """
         if not msg_hash or self.db_type not in ("sqlite", "postgresql"):
@@ -6179,11 +6240,12 @@ class EnhancedDatabase(LinkAccessMixin):
             await self._execute(
                 "INSERT INTO supervisor_tasks "
                 "(msg_hash, chat_id, message_id, sender_id, admin_chat_id, "
-                "state, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, 'new', ?, ?) "
+                "state, msg_date_ts, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, 'new', ?, ?, ?) "
                 "ON CONFLICT (msg_hash) DO NOTHING",
                 (str(msg_hash), int(chat_id or 0), int(message_id or 0),
-                 int(sender_id or 0), int(admin_chat_id or 0), now, now),
+                 int(sender_id or 0), int(admin_chat_id or 0),
+                 float(msg_date_ts or 0), now, now),
             )
             await self._commit()
         except Exception as e:
@@ -6632,6 +6694,9 @@ class EnhancedDatabase(LinkAccessMixin):
             "created_at": float(task.get("created_at") or 0) or None,
             "age_s": (now - float(task.get("created_at") or now))
             if task.get("created_at") else None,
+            # v18.8.0: زمن وصول Telegram الحقيقي من صف المهمة (0/غياب = None
+            # والبطاقة تهبط لمشتق age_s كما في v18.7.0 — لا قيم مُختلقة).
+            "arrival_ts": float(task.get("msg_date_ts") or 0) or None,
             "quality": str(task.get("quality") or ""),
             "note": str(task.get("note") or ""),
             "claimed_by": str(task.get("claimed_by") or ""),
@@ -6644,12 +6709,16 @@ class EnhancedDatabase(LinkAccessMixin):
             alert = await self._fetchone(
                 "SELECT id, sender_id, sender_username, sender_display, keyword, "
                 "confidence, account_name, chat_id, message_id, msg_link, "
-                "sender_contact_url, created_at, bot_message_id "
+                "sender_contact_url, created_at, bot_message_id, msg_date_ts "
                 "FROM alerts WHERE message_hash = ?", (msg_hash,))
         except Exception:
             alert = None
         if alert:
             sender_id = int(alert.get("sender_id") or 0)
+            # v18.8.0: صف المهمة أولاً ثم صف التنبيه — الأولوية للحل الحي في
+            # مسار البناء، وهذا للقراءات اللاحقة (السجل/إعادة بناء البطاقة).
+            if not ctx.get("arrival_ts"):
+                ctx["arrival_ts"] = float(alert.get("msg_date_ts") or 0) or None
             ctx.update({
                 "alert_id": int(alert.get("id") or 0) or None,
                 "msg_hash": msg_hash,
