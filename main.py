@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-main.py – Enhanced Telegram Bot v19.2.0 (RENDER CLOUD EDITION, HARDENED)
+main.py – Enhanced Telegram Bot v19.3.0 (RENDER CLOUD EDITION, HARDENED)
 متوافق مع استضافة Render المجانية (Web Service) – تشغيل 24/7
-متوافق مع: monitors.py v15.6.0, config.py v19.2.0 (BOT_VERSION), filter_engine.py v14.5.1, database.py v14.5.1
+متوافق مع: monitors.py v15.6.0, config.py v19.3.0 (BOT_VERSION), filter_engine.py v14.5.1, database.py v14.5.1
 
 v14.5.1 — correction pass (main.py aligned with the v14.5.1 stack):
   * ACCOUNTS is used directly from config (the module-level list). The
@@ -1794,6 +1794,8 @@ class EnhancedTelegramBot:
             # v19.2.0: تفصيل زمن خط التنبيه بالمراحل + المسار السريع
             "alert_stages": stage_latency.snapshot(),
             "fast_lane": self.fast_lane_stats(),
+            "db_migration": {k: v for k, v in (getattr(self, "_db_migration", None) or {}).items()
+                             if k in ("active", "reason")},
             "dedup": get_dedup_snapshot(),
             "unified_gate": unified_snapshot(),  # v12.0 unified_alerts
             # v15.5.0: حالة تخفيف الحمل الحية للقراءة في /health/full
@@ -3257,6 +3259,42 @@ class EnhancedTelegramBot:
                 pass
 
     # ─── Initialization ────────────────────────────────────────────────────────
+    async def _maybe_migrate_database(self) -> None:
+        if not (os.getenv("NEW_DATABASE_URL") or "").strip():
+            return
+        import db_migrate
+        from database import EnhancedDatabase, _build_ssl_context
+        ssl_ctx = _build_ssl_context(getattr(CFG, "DATABASE_SSL", None) or "require")
+
+        async def _build_schema() -> bool:
+            tmp = EnhancedDatabase()
+            try:
+                return bool(await tmp.connect())
+            finally:
+                try:
+                    await tmp.close()
+                except Exception:
+                    pass
+
+        result = await db_migrate.maybe_migrate(_build_schema, ssl_ctx)
+        self._db_migration = result
+        if result.get("active") == "new":
+            logger.info(f"[DB-MIGRATE] primary DB = Supabase Ohio ({result.get('reason')})")
+        else:
+            logger.warning(f"[DB-MIGRATE] primary DB unchanged ({result.get('reason')})")
+        if result.get("reason") == "migrated":
+            try:
+                rep = result.get("report") or {}
+                total = sum(int(v or 0) for v in (rep.get("tables") or {}).values())
+                self._pending_admin_notices = getattr(self, "_pending_admin_notices", [])
+                self._pending_admin_notices.append(
+                    f"✅ نُقلت قاعدة البيانات إلى Supabase أوهايو: "
+                    f"{len(rep.get('tables') or {})} جدولاً، {total} صفاً، "
+                    f"خلال {rep.get('seconds')} ثانية. "
+                    f"أخطاء: {', '.join(rep.get('errors') or {}) or 'لا شيء'}")
+            except Exception:
+                pass
+
     async def initialize(self) -> bool:
         logger.info("=" * 60)
         logger.info(f"Enhanced Telegram Bot v{BOT_VERSION} (RENDER EDITION, HARDENED) – Initializing...")
@@ -3280,6 +3318,15 @@ class EnhancedTelegramBot:
             self._health_snapshot_loop(), "health_snapshot"
         )
         logger.info("Health server task started EARLY (thread + snapshot; /health starting→ok on $PORT)")
+
+        # ══ v19.3.0: نقل القاعدة إلى Supabase أوهايو (NEW_DATABASE_URL) ══
+        # قبل أي اتصال أساسي: بناء المخطط في الجديدة + نسخ كل البيانات مرة
+        # واحدة، ثم العمل عليها. أي فشل = البقاء على القديمة بلا تغيير.
+        try:
+            await self._maybe_migrate_database()
+        except Exception as _mig_err:
+            logger.error(f"[DB-MIGRATE] skipped (staying on current DB): "
+                         f"{type(_mig_err).__name__}: {str(_mig_err)[:160]}")
 
         if not await self.db.connect():
             logger.error("Database connection failed - aborting")
@@ -3622,6 +3669,17 @@ class EnhancedTelegramBot:
         # v19.1.0 (R20): تذكير الحسابات المتوقفة عبر تيليجرام
         if getattr(CFG, "RELOGIN_REMINDER_ENABLED", True):
             self._track_task(self._relogin_reminder_loop(), "relogin_reminder")
+        # v19.3.0: إشعار المالك بنتيجة نقل القاعدة (مرة واحدة)
+        if getattr(self, "_pending_admin_notices", None):
+            async def _flush_notices() -> None:
+                await asyncio.sleep(30)
+                for _t in list(self._pending_admin_notices):
+                    try:
+                        await self._alertbot_admin_notify(_t)
+                    except Exception:
+                        pass
+                self._pending_admin_notices = []
+            self._track_task(_flush_notices(), "db_migrate_notice")
         self._health_task = self._track_task(self._health_check_loop(), "health")
         self._memory_task = self._track_task(self._memory_monitor_loop(), "memory")
         self._main_client_watchdog_task = self._track_task(

@@ -166,5 +166,5 @@ def test_supervisor_rows_existing_buttons_intact(monkeypatch):
 def test_versions_unified_18_8_0():
     from config import BOT_VERSION
     from dashboard import DASHBOARD_VERSION
-    assert BOT_VERSION == "19.2.0"
-    assert DASHBOARD_VERSION == "19.2.0"
+    assert BOT_VERSION == "19.3.0"
+    assert DASHBOARD_VERSION == "19.3.0"

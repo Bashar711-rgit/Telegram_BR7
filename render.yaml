@@ -830,6 +830,12 @@ services:
         value: "false"
       - key: FAST_LANE_WORKERS
         value: "8"
+      # ── v19.3.0: نقل القاعدة إلى Supabase أوهايو ─────────────────────
+      # رابط Session pooler لمشروع telegram-br7-ohio (بكلمة السر) — يُضبط
+      # يدوياً في لوحة Render. وجوده = نقل تلقائي كامل عند الإقلاع ثم العمل
+      # عليها؛ حذفه = الرجوع للقاعدة القديمة (تبقى بلا تعديل).
+      - key: NEW_DATABASE_URL
+        sync: false
       - key: INSTANT_LABEL_SYNC  # قوسا التصنيف على بطاقة الأعضاء فور ضغط المشرف
         value: "true"
       - key: REALTIME_SENDER_RESOLVE_TIMEOUT_S  # سقف حل هوية المرسل على مسار الإرسال

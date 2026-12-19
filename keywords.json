@@ -6,7 +6,7 @@
     "dialect": "saudi_arabic_multilingual",
     "intent": "student_help_requests",
     "updated": "2026-12-17",
-    "engine_compatibility": "filter_engine.py v14.5.1+clause_rescore / config.py v19.2.0+BOT_VERSION / database.py v14.5.1 / monitors.py v15.6.0 / main.py v18.6.0+digest",
+    "engine_compatibility": "filter_engine.py v14.5.1+clause_rescore / config.py v19.3.0+BOT_VERSION / database.py v14.5.1 / monitors.py v15.6.0 / main.py v18.6.0+digest",
     "architecture": "NLP Pipeline — Tokenization → Entity Extraction → Negation Analysis → Dependency Analysis → Distance Scoring → Ad Detection → Confidence Engine → Explainability → v10.0: + Clause Re-scoring (clauses.py) + Similarity Gate (similarity.py) + Deadline/Priority (classifier)",
     "pipeline_stages": [
       "1. pre_processing",
