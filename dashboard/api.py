@@ -2807,6 +2807,54 @@ async def asyncio_wait_for(fut: Any, timeout: float) -> Any:
 # ═════════════════════════════════════════════════════════════════════════
 # الترطيب عند الإقلاع — مفاتيح الإيقاف + الكلمات المخصصة
 # ═════════════════════════════════════════════════════════════════════════
+def _ver_tuple(v: Any) -> tuple:
+    try:
+        return tuple(int(x) for x in str(v or "0").split(".")[:3])
+    except Exception:
+        return (0,)
+
+
+def merge_base_keywords(custom: Dict[str, Any], base: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """v19.4.0: نسخة اللوحة المحفوظة كانت تستبدل keywords.json كاملاً عند الإقلاع،
+    فلا تصل مصطلحات الإصدارات الأحدث للإنتاج. إن كانت نسخة الأساس أحدث
+    (_meta.version) تُضاف لـ academic_objects المجموعات والمصطلحات الجديدة فقط
+    (اتحاد بلا تكرار) مع إبقاء تعديلات اللوحة، ثم يُحدَّث رقم الإصدار — فلا
+    يتكرر الدمج إلا عند ترقية لاحقة للأساس.
+    """
+    import copy as _copy
+
+    if base is None:
+        from config import KEYWORDS as base  # type: ignore
+    base = base or {}
+    bver = (base.get("_meta") or {}).get("version")
+    cmeta = custom.get("_meta") if isinstance(custom.get("_meta"), dict) else {}
+    if _ver_tuple(bver) <= _ver_tuple(cmeta.get("version")):
+        return custom
+    out = _copy.deepcopy(custom)
+    b_ao = base.get("academic_objects") or {}
+    c_ao = out.setdefault("academic_objects", {})
+    added = 0
+    for grp, bdata in b_ao.items():
+        if not isinstance(bdata, dict) or "terms" not in bdata:
+            continue
+        cdata = c_ao.get(grp)
+        if not isinstance(cdata, dict) or not isinstance(cdata.get("terms"), list):
+            c_ao[grp] = _copy.deepcopy(bdata)
+            added += len(bdata.get("terms") or [])
+            continue
+        have = {str(t).strip().lower() for t in cdata["terms"]}
+        for t in bdata.get("terms") or []:
+            if str(t).strip().lower() not in have:
+                cdata["terms"].append(t)
+                have.add(str(t).strip().lower())
+                added += 1
+    out.setdefault("_meta", {})
+    if isinstance(out["_meta"], dict):
+        out["_meta"]["version"] = bver
+        out["_meta"]["merged_from_base"] = added
+    return out
+
+
 async def hydrate_dashboard(bot: Any) -> None:
     """يُستدعى مرة واحدة من initialize() بعد db.connect — فشل-آمن دائماً.
 
@@ -2838,6 +2886,10 @@ async def hydrate_dashboard(bot: Any) -> None:
         if val:
             data = _json.loads(val)
             if isinstance(data, dict):
+                try:
+                    data = merge_base_keywords(data)
+                except Exception:
+                    pass
                 KW_FILE.write_text(_json.dumps(data, ensure_ascii=False), encoding="utf-8")
                 reload = getattr(getattr(bot, "filter", None), "reload_keywords", None)
                 if reload is not None:

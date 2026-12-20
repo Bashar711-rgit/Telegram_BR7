@@ -93,6 +93,44 @@ from cachetools import LRUCache, TTLCache
 from config import CFG
 from dedup import normalize_for_fingerprint
 
+
+def _ignore_ttl_seconds() -> int:
+    """v19.4.0: مدة التجاهل التلقائي (0 = دائم — السلوك القديم)."""
+    try:
+        days = int(getattr(CFG, "ANTISPAM_IGNORE_TTL_DAYS", 0) or 0)
+    except Exception:
+        days = 0
+    return max(0, days) * 86400
+
+
+def _ts_of(value: Any) -> Optional[float]:
+    """created_at (datetime من PG أو نص SQLite بتوقيت UTC) → epoch، أو None."""
+    if value is None:
+        return None
+    try:
+        import calendar
+        if hasattr(value, "timestamp"):
+            if getattr(value, "tzinfo", None) is None:
+                return float(calendar.timegm(value.timetuple()))
+            return float(value.timestamp())
+        txt = str(value).strip().replace("T", " ")[:19]
+        return float(calendar.timegm(time.strptime(txt, "%Y-%m-%d %H:%M:%S")))
+    except Exception:
+        return None
+
+
+def _ignore_value_for(created_at: Any, now: Optional[float] = None) -> Any:
+    """قيمة إدخال التجاهل: True (دائم) أو وقت الانتهاء، أو None (منتهٍ)."""
+    ttl = _ignore_ttl_seconds()
+    if ttl <= 0:
+        return True
+    now = now or time.time()
+    ts = _ts_of(created_at)
+    if ts is None:
+        return now + ttl
+    exp = ts + ttl
+    return exp if exp > now else None
+
 __version__ = "14.5.1"
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -235,7 +273,11 @@ class AntiSpamEngine:
                         # مستخدماً حقيقياً — لا يُحمل الصف 0 في الذاكرة إطلاقاً.
                         if _rid == 0:
                             continue
-                        self._ignored[_rid] = True
+                        _v = _ignore_value_for(r.get("created_at"))
+                        if _v is None:
+                            self.stats["ignore_expired"] = self.stats.get("ignore_expired", 0) + 1
+                            continue
+                        self._ignored[_rid] = _v
             logger.info(
                 f"AntiSpam engine ready: {len(self._ignored)} permanently-ignored "
                 f"sender(s) loaded into LRU | enabled={CFG.ANTISPAM_ENABLED} | "
@@ -246,6 +288,22 @@ class AntiSpamEngine:
             logger.debug(f"AntiSpam setup: ignore-list load deferred ({e})")
 
     # ── التجاهل الدائم (فحص متزامن سريع — يُستدعى لكل رسالة واردة) ─────────
+    def _ignored_live(self, sid: int) -> bool:
+        """v19.4.0: عضوية التجاهل مع انتهاء الصلاحية (True = دائم)."""
+        v = self._ignored.get(sid)
+        if v is None:
+            return False
+        if v is True:
+            return True
+        try:
+            if float(v) > time.time():
+                return True
+        except Exception:
+            return True
+        self._ignored.pop(sid, None)
+        self.stats["ignore_expired"] = self.stats.get("ignore_expired", 0) + 1
+        return False
+
     def is_ignored(self, sender_id: Any) -> bool:
         """Fast hot-path ignore check (called for every incoming message).
 
@@ -261,7 +319,7 @@ class AntiSpamEngine:
             sid = int(sender_id or 0)
             if not sid:
                 return False
-            if sid in self._ignored:
+            if self._ignored_live(sid):
                 return True
             # Negative cache: we recently confirmed this sender is NOT
             # in the DB. Avoids re-querying for the same unignored sender.
@@ -296,7 +354,7 @@ class AntiSpamEngine:
             sid = int(sender_id or 0)
             if not sid:
                 return False
-            if sid in self._ignored:
+            if self._ignored_live(sid):
                 return True
             if sid in self._ignored_negative_cache:
                 return False
@@ -323,8 +381,11 @@ class AntiSpamEngine:
                 logger.debug(f"AntiSpam is_ignored_async DB lookup error: {e}")
                 row = None
             if row:
-                self._ignored[sid] = True
-                return True
+                _v = _ignore_value_for(row.get("created_at") if isinstance(row, dict) else None)
+                if _v is not None:
+                    self._ignored[sid] = _v
+                    return True
+                self.stats["ignore_expired"] = self.stats.get("ignore_expired", 0) + 1
             self._ignored_negative_cache[sid] = True
             self.stats["ignored_db_misses"] += 1
             return False
@@ -347,7 +408,8 @@ class AntiSpamEngine:
                 "(قناة/مجهول/حدث بلا مرسل) — لا صف دائم ولا حظر وهمي"
             )
             return
-        self._ignored[sid] = True
+        _ttl = _ignore_ttl_seconds()
+        self._ignored[sid] = (time.time() + _ttl) if _ttl > 0 else True
         # Remove from the negative cache in case we previously cached a
         # "not ignored" decision for this sender.
         self._ignored_negative_cache.pop(sid, None)
@@ -403,7 +465,7 @@ class AntiSpamEngine:
                 self.stats["no_identity_skipped"] += 1
                 info["reasons"] = ["بلا هوية مرسل (sender_id=0) — بلا مراقبة"]
                 return "allow", info
-            if sid and sid in self._ignored:
+            if sid and self._ignored_live(sid):
                 self.stats["ignored_skipped"] += 1
                 # مصنّف مسبقاً — لا معالجة ولا تنبيه (تجاهل دائم قائم)
                 info["reasons"] = ["مستخدم مصنّف مسبقاً كمزعج — تجاهل دائم قائم"]

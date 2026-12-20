@@ -177,8 +177,8 @@ services:
       # صمام قبول الالتقاط: فوق 400 صف → الحدث الجديد يسقط فوراً عند
       # الالتقاط (بلا صف DB بلا ذاكرة) — يمنع انفجار 456MB وحلقة الإسقاط
       # الشاملة. 0 = معطّل.
-      - key: QUEUE_ADMISSION_MAX
-        value: "400"
+      - key: QUEUE_ADMISSION_MAX   # v19.4.0: 400 → 2000 (أسقط 23,518 رسالة/19.5h حياً)
+        value: "2000"
 
       # تخفيف حمل تلقائي (drain mode): عمق ≥ 200 → fuzzy OFF + إثراء
       # المرسل عبر تيليجرام متوقف مؤقتاً؛ التعافي تحت 100 تلقائياً.
@@ -554,8 +554,11 @@ services:
       # v11.8 (F-03): unified with config.py v11.5 central spec 6..65 —
       # the previous 10/5000 drift meant any Blueprint re-apply would kill
       # short high-signal requests («أبي حل», 6 chars) before the engine.
+      # v19.4.0: 65 → 400 — 20,025 رسالة فيها مصطلح قبول رُفضت للطول قبل
+      # التحليل (REQUEST_CAPTURE_ENGINE_AUDIT §7.3). المحرك يقبل الطلبات
+      # الطويلة المعنونة دون إيجابيات كاذبة إضافية (قياس محلي).
       - key: MAX_MESSAGE_LENGTH
-        value: "65"
+        value: "400"
 
       - key: MIN_MESSAGE_LENGTH
         value: "6"
@@ -830,6 +833,25 @@ services:
         value: "false"
       - key: FAST_LANE_WORKERS
         value: "8"
+      # ── v19.4.0: محرك الالتقاط الموثوق (REQUEST_CAPTURE_ENGINE_AUDIT) ──
+      - key: LATE_EVENTS_ENABLED          # المتأخر يمر موسوماً بدل الإسقاط
+        value: "true"
+      - key: LATE_EVENT_MAX_AGE_SECONDS   # سقف التأخر (6 ساعات)
+        value: "21600"
+      - key: SENDER_COOLDOWN_ENABLED      # التهدئة 10s/مرسل → dedup المحتوى + التشابه
+        value: "false"
+      - key: REVIEW_TO_SUPERVISORS        # حزام MEDIUM → قناة المشرفين بزر ترقية
+        value: "true"
+      - key: CAPTURE_EDITED_ENABLED       # التقاط الرسائل المعدّلة
+        value: "true"
+      - key: UPDATE_STATE_PERSIST         # حفظ pts/qts — catch_up بعد إعادة التشغيل
+        value: "true"
+      - key: BACKFILL_ON_BOOT             # استرجاع السجل المحدود عند الإقلاع
+        value: "true"
+      - key: ANTISPAM_IGNORE_TTL_DAYS     # التجاهل التلقائي 7 أيام بدل الدائم
+        value: "7"
+      - key: ANTISPAM_CONFIRM_SPAM_INDICATOR_REQUIRED  # لا تأكيد سبام بلا مؤشر
+        value: "true"
       # ── v19.3.0: نقل القاعدة إلى Supabase أوهايو ─────────────────────
       # رابط Session pooler لمشروع telegram-br7-ohio (بكلمة السر) — يُضبط
       # يدوياً في لوحة Render. وجوده = نقل تلقائي كامل عند الإقلاع ثم العمل

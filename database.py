@@ -2687,15 +2687,10 @@ class EnhancedDatabase(LinkAccessMixin):
                 return False
             self.message_cache.append(rec.message_hash)
         try:
-            from task_util import spawn_bg as _spawn_bg
-
-            async def _job() -> None:
-                try:
-                    await self.run_bg_write(self._insert_message_row(rec))
-                except Exception as e:
-                    logger.debug(f"bg message insert failed: {type(e).__name__}")
-            _spawn_bg(_job(), name="msg_insert_bg")
-            return True
+            # v19.4.0: عبر الكاتب الخلفي المحدود (سقف معلّق) بدل مهمة لكل رسالة
+            if self.submit_bg_write(lambda _r=rec: self._insert_message_row(_r), kind="msg_insert"):
+                return True
+            return True  # القرار من الذاكرة؛ الصف تحليلي — إسقاطه مُحصى
         except Exception:
             return bool(await self._insert_message_row(rec))
 
@@ -3921,7 +3916,8 @@ class EnhancedDatabase(LinkAccessMixin):
                 "INSERT INTO spam_ignore (sender_id, reason, evidence, classified) "
                 "VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(sender_id) DO UPDATE SET "
-                "reason = excluded.reason, evidence = excluded.evidence, classified = excluded.classified",
+                "reason = excluded.reason, evidence = excluded.evidence, classified = excluded.classified, "
+                "created_at = CURRENT_TIMESTAMP",
                 (int(sender_id), reason or "cross_group_spam", ev, classified),
             )
             await self._commit()
@@ -6777,6 +6773,47 @@ class EnhancedDatabase(LinkAccessMixin):
         """v19.2.0: تنفيذ كتابة خلفية تحت سقف تزامن (فشل-آمن)."""
         async with self._bg_write_sem:
             return await coro
+
+    def submit_bg_write(self, factory: Any, *, kind: str = "bg") -> bool:
+        """v19.4.0: جدولة كتابة خلفية غير حرجة بسقف للمعلَّق.
+
+        factory: دالة بلا وسائط تعيد coroutine (لا تُنشأ إلا عند القبول —
+        فلا coroutine يتيم عند الإسقاط). فوق BG_WRITE_MAX_PENDING تُسقط
+        الكتابة (إثراء/تحليلات فقط — لا تمس قرار التنبيه) ويُحصى ذلك في
+        bg_write_dropped. True = جُدولت.
+        """
+        try:
+            from config import CFG as _CFG
+            cap = int(getattr(_CFG, "BG_WRITE_MAX_PENDING", 2000) or 2000)
+        except Exception:
+            cap = 2000
+        st = self.__dict__.setdefault("_bg_write_stats", {"pending": 0, "done": 0, "dropped": 0, "failed": 0})
+        if st["pending"] >= cap:
+            st["dropped"] += 1
+            return False
+        st["pending"] += 1
+
+        async def _job() -> None:
+            try:
+                await self.run_bg_write(factory())
+                st["done"] += 1
+            except Exception as e:
+                st["failed"] += 1
+                logger.debug(f"bg write [{kind}] failed: {type(e).__name__}: {str(e)[:120]}")
+            finally:
+                st["pending"] = max(0, st["pending"] - 1)
+
+        try:
+            from task_util import spawn_bg as _spawn_bg
+            _spawn_bg(_job(), name=f"bgw_{kind}")
+            return True
+        except Exception:
+            st["pending"] = max(0, st["pending"] - 1)
+            st["dropped"] += 1
+            return False
+
+    def bg_write_stats(self) -> Dict[str, int]:
+        return dict(self.__dict__.get("_bg_write_stats") or {"pending": 0, "done": 0, "dropped": 0, "failed": 0})
 
     async def preload_sender_labels(self) -> int:
         """v19.2.0: تحميل كل التصنيفات في الذاكرة دفعة واحدة (رحلة واحدة).

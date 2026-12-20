@@ -199,6 +199,7 @@ from database import EnhancedDatabase, MessageRecord, AlertRecord, DeadLetterRec
 from filter_engine import EnhancedFilter
 from dedup import content_fingerprint, get_deduplicator, normalize_for_fingerprint
 from similarity import get_similarity_gate
+from unified_alerts.decision_trace import trace as _dtrace
 from antispam import get_antispam
 from unified_alerts import get_alert_gate, validate_and_repair_card
 # v15.1.0: مفاتيح التشغيل الجارية للوحة (فحص ذاكرة صفرية التكلفة في المسار
@@ -820,6 +821,9 @@ try:
 except Exception:
     _EARLY_DELIVERY_DEDUP_SIZE = 8000
 _early_delivery_dedup: LRUCache = LRUCache(maxsize=_EARLY_DELIVERY_DEDUP_SIZE)
+# v19.4.0: (chat_id, message_id) لكل رسالة نُبِّه عليها — يمنع تنبيهاً ثانياً
+# عند تعديل رسالة سبق التنبيه عليها (قاعدة «لا تكرار»).
+_alerted_messages: LRUCache = LRUCache(maxsize=20000)
 
 
 _RECENT_INPUT_SENDERS_MAX = 500
@@ -1153,9 +1157,15 @@ class DeadLetterQueue:
             return
 
         try:
-            await self._reprocess(event_data, retry_count)
+            _res = await self._reprocess(event_data, retry_count)
+            if _res is False:
+                # v19.4.0: المعالجة فشلت مجدداً — process_event_from_queue
+                # أعاد جدولتها بنفسه (أو حفظها dead-letter) — ليست نجاحاً.
+                self._stats["retry_failed"] += 1
+                return
             self._stats["retry_succeeded"] += 1
             logger.info(f"DLQ[{self._account_name}]: retry succeeded for event {key}")
+            await self._ack_source_row(event_data)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -1166,6 +1176,21 @@ class DeadLetterQueue:
             )
             if retry_count >= self.max_retries:
                 await self._persist_dead_letter(event_data, e, retry_count)
+
+    async def _ack_source_row(self, event_data: Dict[str, Any]) -> None:
+        """v19.4.0: حذف صف processing_queue المصدر بعد بلوغ حالة نهائية.
+
+        العامل لا يُقِرّ (ack) الحدث الفاشل بعد الآن — الصف يبقى in_flight
+        (شبكة أمان دائمة عبر recover_stale_inflight إن أعيد التشغيل) حتى
+        تنجح إعادة المحاولة أو يُحفظ في dead_letters.
+        """
+        qid = event_data.get("_queue_id") if isinstance(event_data, dict) else None
+        if qid is None:
+            return
+        try:
+            await self.db.ack_queue_event(qid)
+        except Exception as e:
+            logger.debug(f"DLQ[{self._account_name}]: source row ack failed: {type(e).__name__}")
 
     async def _persist_dead_letter(self, event_data: Dict[str, Any], error: Exception, retry_count: int) -> None:
         try:
@@ -1183,6 +1208,8 @@ class DeadLetterQueue:
                 f"DLQ[{self._account_name}]: event {self._event_key(event_data)} "
                 f"moved to dead-letter storage after {retry_count} attempt(s)"
             )
+            _dtrace("dlq", "dead_letter", event_data, error=str(error)[:120])
+            await self._ack_source_row(event_data)
         except Exception as e:
             logger.critical(
                 f"DLQ[{self._account_name}]: FAILED to persist dead letter "
@@ -1474,6 +1501,12 @@ class EnhancedAccountMonitor:
         self._entity_cb = CircuitBreaker(f"entity_{account['name']}", failure_threshold=3, recovery_timeout=30.0)
         self._bot_ref: Any = None; self._handler_func = None
         self._deleted_handler_func: Optional[Callable] = None
+        # v19.4.0: الرسائل المعدّلة + حفظ حالة التحديثات + مؤشرات المحادثات
+        self._edited_handler_func: Optional[Callable] = None
+        self._state_task: Optional[asyncio.Task] = None
+        self._backfill_done = False
+        self._chat_cursors: "OrderedDict[int, Tuple[int, float]]" = OrderedDict()
+        self._cursors_dirty = False
         self._stats: Dict[str, Any] = {
             "messages_processed": 0, "alerts_sent": 0, "errors": 0, "duplicates": 0, "rate_limited": 0,
             "echo_skipped": 0,
@@ -1857,7 +1890,7 @@ class EnhancedAccountMonitor:
                         from config import SecretManager; SecretManager.decrypt_session(secure_path, plain_path)
                     client_kwargs = self._client_kwargs()
                     if session_string:
-                        client = TelegramClient(StringSession(session_string), **client_kwargs)
+                        client = TelegramClient(await self._make_session(session_string), **client_kwargs)
                     elif os.path.exists(plain_path) or os.path.exists(f"{session_name}.session"):
                         session_ref = plain_path if os.path.exists(plain_path) else session_name
                         client = TelegramClient(session=session_ref, **client_kwargs)
@@ -1898,6 +1931,7 @@ class EnhancedAccountMonitor:
                     self.client = client; self.is_connected = True; self.started_at = time.time()
                     self._last_connect_error = None; self._stats["last_error"] = None
                     await self._register_handler()
+                    self._start_state_services()
                     await self._reconnect.start()
                     self._start_session_rotation()
                     if getattr(CFG, "TARGET_MEMBERSHIP_CHECK", True):
@@ -1973,293 +2007,527 @@ class EnhancedAccountMonitor:
 
         @self.client.on(events.NewMessage())
         async def _handler(event: events.NewMessage.Event):
-            start_time = time.perf_counter()
-            try:
-                if event.out: return
-                if event.chat_id == CFG.ADMIN_CHAT_ID: return
-                # ══ v15.0 (طلب المالك — «الالتقاط حتى من البوتات») ══
-                # الحارس القديم كان يهمل كل رسائل البوتات كلياً. الآن:
-                # البوتات تُلتقط مثل أي مرسل، وحماية حلقة الصدى الذاتية
-                # عبر is_self_sender (بوت التنبيهات + حسابات المراقبة
-                # المسجلة عند الاتصال) قبل أي عدّ أو التقاط — والحارس
-                # الثاني باقٍ في _validate_event (echo guard البطاقات).
-                if event_sender_gate(
-                    getattr(event, "sender_id", 0), event.sender,
-                    chat_id=getattr(event, "chat_id", None),
-                ):
-                    return
-                # ══ v15.6.0: عدّاد التقاط البوتات — صدق الرصد في /health/full ══
-                # رسائل البوتات الخارجية تُلتقط منذ v15.0 (CAPTURE_FROM_BOTS=true
-                # افتراضي) — العدّاد يجعل الميزة مرئية قابلة للتحقق لا افتراضية.
-                try:
-                    if event.sender is not None and bool(getattr(event.sender, "bot", False)):
-                        self._stats["bot_messages_captured"] = self._stats.get("bot_messages_captured", 0) + 1
-                except Exception:
-                    pass
-                # ══ v18.6 (طلب المالك — «يحول تنبيهات البوتات الثلاثة فور وصولها») ══
-                # محوّل فوري خارج الطابور: رسائل S-bot/Engazz/طلبات تُبنى بطاقتها
-                # وتُرسل إلى قناة التنبيهات لحظة الوصول عبر AlertBot — بلا انتظار
-                # طابور ولا كلمات مفتاحية. يعمل حتى مع CAPTURE_FROM_BOTS=false
-                # (ميزة مستقلة)، والرسالة المحوَّلة لا تدخل الطابور (منع تكرار
-                # البطاقة نفسها في القناة). الطوارئ الجديدة (catch_up) لا تُحوَّل.
-                try:
-                    _relay_label = bots_relay_match(
-                        event.sender, getattr(event, "sender_id", 0)
-                    )
-                except Exception:
-                    _relay_label = None
-                if _relay_label:
-                    _relay_msg = event.message
-                    _relay_date = getattr(_relay_msg, "date", None)
-                    _relay_fresh = (
-                        not _relay_date
-                        or self.started_at <= 0
-                        or _relay_date.timestamp() >= self.started_at - 5
-                    )
-                    if _relay_fresh:
-                        spawn_bg(
-                            self._relay_bot_message(_relay_label, event),
-                            name=f"bots_relay_{self.account['name']}_{getattr(_relay_msg, 'id', 0)}",
-                        )
-                        if bool(getattr(CFG, "BOTS_RELAY_SKIP_PIPELINE", True)):
-                            processing_time = (time.perf_counter() - start_time) * 1000
-                            await self._update_avg_time(processing_time)
-                            await self._inc_stat("messages_processed")
-                            return
-                if not bool(getattr(CFG, "CAPTURE_FROM_BOTS", True)):
-                    # بديل التبديل اليدوي: استعادة سلوك التجاهل القديم
-                    # بلا نشر جديد (CAPTURE_FROM_BOTS=false).
-                    if event.sender and getattr(event.sender, "bot", False): return
-                msg_date = event.message.date
-                if msg_date and self.started_at > 0:
-                    if msg_date.timestamp() < self.started_at - 5: return
-                if _capture.enabled:
-                    self._fast_capture(event)
-                early_key = (event.chat_id, event.message.id)
-                if early_key in _early_delivery_dedup:
-                    await self._inc_stat("duplicates")
-                    return
-                # ═══ v14.6.0: رسالة النشاط الدورية — استثناء مبكر قبل أي عدّ ═══
-                # (لا تُحسب طلباً، ولا مكرراً، ولا تدخل الطابور أصلاً)
-                try:
-                    if is_activity_message(event.message.message if event.message else ""):
-                        await self._inc_stat("activity_echo_skipped")
-                        return
-                except Exception:
-                    pass
-                # ═══ v14.6.0 Activity Maintenance: تسجيل النشاط الحقيقي فور قبول الحدث ═══
-                # قبل أي فلترة دلالية — أي رسالة جديدة من مجموعة مراقَبة تعني أن الاستقبال حي.
-                # تعيينات ذرّية بلا I/O — لا تحجب event loop ولا تعيد ترتيب المسار الساخن.
-                self.last_event_ts = time.time()
-                self.last_event_chat_id = int(event.chat_id or 0)
-                self.last_event_sender_id = int(getattr(event, "sender_id", 0) or 0)
-                self.events_received += 1
-                try:
-                    br = getattr(self, "_bot_ref", None)
-                    if br is not None and getattr(br, "note_real_activity", None):
-                        br.note_real_activity(
-                            self.account["name"], self.last_event_chat_id, self.last_event_sender_id
-                        )
-                except Exception:
-                    pass
-                _early_delivery_dedup[early_key] = True
-                if CFG.SENDER_MENTION_FIX_ENABLED:
-                    try:
-                        _snd = getattr(event, "sender", None)
-                        _sid = getattr(event, "sender_id", None)
-                        if _snd is not None and _sid and not bool(getattr(_snd, "min", False)):
-                            _ah = getattr(_snd, "access_hash", None)
-                            if isinstance(_ah, int) and _ah != 0:
-                                if account_hash_store.record(self.account["name"], int(_sid), _ah):
-                                    spawn_bg(
-                                        self._persist_account_hash(int(_sid), _ah),
-                                        name=f"persist_hash_{self.account['name']}_{_sid}",
-                                    )
-                    except Exception as cap_err:
-                        logger.debug(f"account_hash capture [{self.account['name']}]: {type(cap_err).__name__}")
-                    try:
-                        _fid = getattr(event.message, "from_id", None)
-                        if isinstance(_fid, (InputPeerUser, InputPeerUserFromMessage)):
-                            # ══ v15.0: التقاط input_sender خلفياً — صفر انتظار
-                            # في المسار الحرج للالتقاط. كان await بسقف 0.5s
-                            # على كيان بارد يؤخر دخول الرسالة للطابور ويعطّل
-                            # استقبال أحداث الحسابات الأخرى. سلّم الذكر عند
-                            # الإرسال يملك بدائل جاهزة إذا لم يصل الالتقاط
-                            # الخلفي بعد (InputUserFromMessage/own_view/
-                            # hash-store) — فلا فقدان وظيفة إطلاقاً.
-                            spawn_bg(
-                                self._capture_recent_input_sender(event),
-                                name=f"input_sender_cap_{self.account['name']}_{getattr(event.message, 'id', 0)}",
-                            )
-                    except Exception as ins_err:
-                        logger.debug(f"input_sender capture [{self.account['name']}]: {type(ins_err).__name__}")
-                event_data = await self._event_to_dict(event)
-                # ══ v17.6: مرصد «الوصول للمرسل وللرسالة» — spawn_bg خارج
-                # المسار الحرج: بروفايل المحادثة (أول رسالة ثم ≤6 ساعات)،
-                # موضوع المنتدى عند أول ظهور، عضوية الحساب، تفاصيل
-                # access_hash للمرسل. فشل-آمن بالكامل — لا يؤثر على
-                # الالتقاط ولا على التنبيه إطلاقاً.
-                spawn_bg(
-                    self._v176_chat_observability(event, event_data),
-                    name=f"v176_obs_{self.account['name']}_{event_data.get('message_id')}",
-                )
-                # ══ v15.4.1: بوابة الندرة عند لحظة الوصول — القديم لا يدخل
-                # الطابور أصلاً (بلا صف DB ولا إخلاء ولا هدر عمال). فيض
-                # catch_up يحذف هنا بتكلفة صفر بدل تشبع الطابور. ما وصل
-                # طازجاً يُختم "_fresh_at_capture" ولا يُعاقب لاحقاً على
-                # انتظار الطابور (إصلاح حلقة الموت: صفر تنبيهات دائم).
-                _cap_gate_dec = get_alert_gate().evaluate_event(event_data, stage="capture")
-                if not _cap_gate_dec.allowed:
-                    self._stale_log_seq += 1
-                    if self._stale_log_seq <= 3 or self._stale_log_seq % 100 == 0:
-                        _cm = _cap_gate_dec.meta or {}
-                        logger.info(
-                            f"⏳ stale event dropped [capture] | chat={_cm.get('chat_id')} "
-                            f"msg={_cm.get('message_id')} | age={_cm.get('age_seconds')}s "
-                            f"> limit={_cm.get('limit_seconds')}s (v15.4.1 arrival-freshness, "
-                            f"never queued, dropped#{self._stale_log_seq})"
-                        )
-                    await self._inc_stat("stale_capture_dropped")
-                    processing_time = (time.perf_counter() - start_time) * 1000
-                    await self._update_avg_time(processing_time)
-                    return
-                # ══ v19.0.0 (R17/R18): الرفض المبكر قبل الطابور ══
-                # كانت كل رسالة تمر بطابور DB بعيد (~400ms لكل رحلة) قبل أن
-                # تُرفض بالبوابة السريعة في العامل — فيمتلئ الطابور بما سيُرفض
-                # حتماً ويُسقط صمام القبول رسائل حقيقية. الآن: نفس قرار
-                # FastGate (مكافئ no_keyword) يُطبق هنا أولاً، بضمانات تمنع
-                # فقدان أي تنبيه (allowlist وقواعد allow تُعطّله).
-                try:
-                    if await self._early_fast_reject(event_data):
-                        await self._inc_stat("early_fast_rejected")
-                        try:
-                            from unified_alerts.stats import get_unified_stats as _gus
-                            _gus().inc("capture_early_fast_rejected")
-                        except Exception:
-                            pass
-                        processing_time = (time.perf_counter() - start_time) * 1000
-                        await self._update_avg_time(processing_time)
-                        await self._inc_stat("messages_processed")
-                        return
-                except Exception as _er_err:
-                    logger.debug(f"early reject skipped [{self.account['name']}]: {type(_er_err).__name__}")
-                # ══ v15.5.0: صمام قبول عند الالتقاط — لا إطعام طابور محكوم عليه ══
-                # عمق الطابور ≥ QUEUE_ADMISSION_MAX → الرسالة لن تُعالج ضمن
-                # سقف انتظار 600s أبداً (المعدل التاريخي أثبت ذلك: 15266
-                # stale_dropped_queue_wait) — تسقط هنا بتكلفة صفر (بلا صف
-                # DB بلا ذاكرة بلا عمال) بدل أن تتضخم الطابور وتنفجر الذاكرة
-                # (hard_reset ×3). القراءة سريعة (mirror بلا DB hit).
-                try:
-                    _adm_max = int(getattr(CFG, "QUEUE_ADMISSION_MAX", 400) or 0)
-                    # الوسائط مستثناة: مسارها (_spawn_media_task) لا يغذي
-                    # processing_queue أصلاً — الصمام للنص/الطابور فقط.
-                    if _adm_max > 0 and not event_data.get("has_media") and int(await self.db.queue_size()) >= _adm_max:
-                        from unified_alerts.stats import get_unified_stats as _gus
-                        _gus().inc("capture_rejected_queue_full")
-                        self._stale_log_seq += 1
-                        if self._stale_log_seq <= 3 or self._stale_log_seq % 100 == 0:
-                            logger.warning(
-                                f"🚦 admission valve [{self.account['name']}] | "
-                                f"chat={event_data.get('chat_id')} msg={event_data.get('message_id')} | "
-                                f"queue>={_adm_max} — dropped at capture (never queued, "
-                                f"dropped#{self._stale_log_seq})"
-                            )
-                        processing_time = (time.perf_counter() - start_time) * 1000
-                        await self._update_avg_time(processing_time)
-                        await self._inc_stat("messages_processed")
-                        return
-                except Exception:
-                    pass  # فشل-آمن: فشل قياس العمق لا يمنع الالتقاط
-                _event_queued = False
-                if event_data.get("has_media"):
-                    media = event.message.media
-                    event_data["media_object"] = media if event_data["media_type"] in ("photo", "document") else None
-                    await self._spawn_media_task(event_data)
-                    if _capture.enabled:
-                        _capture.mark_queued(event_data.get("chat_id"), event_data.get("message_id"))
-                    processing_time = (time.perf_counter() - start_time) * 1000
-                    await self._update_avg_time(processing_time)
-                    await self._inc_stat("media_processed"); await self._inc_stat("messages_processed")
-                    return
-                # v15.5.0 Fresh-First: الطازج بأولوية أعلى من كل التراكم القديم
-                # (5 افتراضي / 7 نص قديم / 9 إعادة إدراج نظامية) — السحبة
-                # priority DESC تلتقطه فوراً بدل أن يموت انتظاراً خلف تراكم
-                # محكوم عليه. القديم المتبقي تنظيفه دوريّ بلا خسارة (v15.4.1).
-                priority = int(getattr(CFG, "QUEUE_FRESH_PRIORITY", 8) or 8) if event_data.get("has_text") else 3
-                # ══ v19.2.0: المسار السريع — معالجة فورية من الذاكرة ══
-                # النص الطازج يُسلَّم لعمال المسار السريع في اللحظة نفسها
-                # (الحفظ الدائم يجري بالتوازي كصف in_flight). أي تعذر
-                # (معطل/ممتلئ) → المسار الدائم القديم حرفياً.
-                _fast_ok = False
-                try:
-                    _lat_mark(event_data, "capture")
-                    event_data["_lat"]["capture"] = float(event_data.get("timestamp") or time.time())
-                except Exception:
-                    pass
-                _lat_mark(event_data, "dispatch")
-                if event_data.get("has_text"):
-                    try:
-                        _fd = getattr(self._bot_ref, "fast_dispatch", None)
-                        if _fd is not None:
-                            _fast_ok = bool(_fd(event_data, priority))
-                    except Exception as _fd_err:
-                        logger.debug(f"fast lane skipped [{self.account['name']}]: {type(_fd_err).__name__}")
-                        _fast_ok = False
-                if _fast_ok:
-                    queue_result = 1
-                else:
-                    queue_result = await self.db.add_to_queue(event_data, priority=priority)
-                _event_queued = queue_result > 0
-                if queue_result > 0:
-                    await self._inc_stat("queue_processed")
-                elif queue_result == -2:
-                    logger.warning(
-                        f"add_to_queue backpressure [{self.account['name']}] "
-                        f"chat={event_data.get('chat_id')} msg={event_data.get('message_id')} "
-                        f"— DB unhealthy, routing to DLQ"
-                    )
-                    await self._inc_stat("queue_backpressure")
-                    await self._dlq.push(
-                        event_data,
-                        RuntimeError("add_to_queue: db_unhealthy (backpressure)"),
-                        retry_count=0,
-                    )
-                else:
-                    logger.error(
-                        f"add_to_queue failed [{self.account['name']}] "
-                        f"chat={event_data.get('chat_id')} msg={event_data.get('message_id')} "
-                        f"result={queue_result} — routing to DLQ"
-                    )
-                    await self._inc_stat("queue_insert_failed")
-                    await self._dlq.push(
-                        event_data,
-                        RuntimeError(f"add_to_queue: insert failed (result={queue_result})"),
-                        retry_count=0,
-                    )
-                if _capture.enabled:
-                    _capture.mark_queued(event_data.get("chat_id"), event_data.get("message_id"))
-                processing_time = (time.perf_counter() - start_time) * 1000
-                await self._update_avg_time(processing_time)
-                await self._inc_stat("messages_processed")
-            except Exception as e:
-                logger.error(f"Handler error [{self.account['name']}]: {e}")
-                await self._inc_stat("errors"); self._stats["last_error"] = str(e)
-                try:
-                    if (not _event_queued) and event_data:
-                        await self._dlq.push(
-                            event_data,
-                            RuntimeError(f"handler_crash: {type(e).__name__}: {str(e)[:150]}"),
-                            retry_count=0,
-                        )
-                except Exception as dlq_e:
-                    logger.debug(f"DLQ push after handler crash failed: {dlq_e}")
+            await self._ingest_event(event)
         self._handler_func = _handler
 
         @self.client.on(events.MessageDeleted())
         async def _deleted_handler(event: events.MessageDeleted.Event):
             await self._handle_deleted_event(event)
         self._deleted_handler_func = _deleted_handler
+
+        # ══ v19.4.0: الرسائل المعدّلة (كانت لا تُلتقط إطلاقاً) ══
+        if self._edited_handler_func is not None:
+            try: self.client.remove_event_handler(self._edited_handler_func)
+            except Exception: pass
+            self._edited_handler_func = None
+        if bool(getattr(CFG, "CAPTURE_EDITED_ENABLED", False)):
+            @self.client.on(events.MessageEdited())
+            async def _edited_handler(event: events.MessageEdited.Event):
+                await self._handle_edited_event(event)
+            self._edited_handler_func = _edited_handler
         logger.info(f"Event handler registered for {self.account['name']}")
+
+    async def _ingest_event(self, event: Any, *, source: str = "live") -> None:
+        """v19.4.0: جسم معالج الالتقاط (كان مضمَّناً في _handler).
+
+        source: "live" (NewMessage) أو "edited" (MessageEdited) أو
+        "backfill" (استرجاع السجل عند الإقلاع) — المسار واحد للجميع.
+        """
+        start_time = time.perf_counter()
+        # v19.4.0 (B3): تهيئة مبكرة — كان معالج الاستثناء يقرأ هذين
+        # الاسمين قبل تعريفهما فيرفع NameError ويضيع الحدث بصمت.
+        _event_queued = False
+        event_data: Optional[Dict[str, Any]] = None
+        try:
+            if event.out: return
+            if event.chat_id == CFG.ADMIN_CHAT_ID: return
+            # ══ v15.0 (طلب المالك — «الالتقاط حتى من البوتات») ══
+            # الحارس القديم كان يهمل كل رسائل البوتات كلياً. الآن:
+            # البوتات تُلتقط مثل أي مرسل، وحماية حلقة الصدى الذاتية
+            # عبر is_self_sender (بوت التنبيهات + حسابات المراقبة
+            # المسجلة عند الاتصال) قبل أي عدّ أو التقاط — والحارس
+            # الثاني باقٍ في _validate_event (echo guard البطاقات).
+            if event_sender_gate(
+                getattr(event, "sender_id", 0), event.sender,
+                chat_id=getattr(event, "chat_id", None),
+            ):
+                return
+            # ══ v15.6.0: عدّاد التقاط البوتات — صدق الرصد في /health/full ══
+            # رسائل البوتات الخارجية تُلتقط منذ v15.0 (CAPTURE_FROM_BOTS=true
+            # افتراضي) — العدّاد يجعل الميزة مرئية قابلة للتحقق لا افتراضية.
+            try:
+                if event.sender is not None and bool(getattr(event.sender, "bot", False)):
+                    self._stats["bot_messages_captured"] = self._stats.get("bot_messages_captured", 0) + 1
+            except Exception:
+                pass
+            # ══ v18.6 (طلب المالك — «يحول تنبيهات البوتات الثلاثة فور وصولها») ══
+            # محوّل فوري خارج الطابور: رسائل S-bot/Engazz/طلبات تُبنى بطاقتها
+            # وتُرسل إلى قناة التنبيهات لحظة الوصول عبر AlertBot — بلا انتظار
+            # طابور ولا كلمات مفتاحية. يعمل حتى مع CAPTURE_FROM_BOTS=false
+            # (ميزة مستقلة)، والرسالة المحوَّلة لا تدخل الطابور (منع تكرار
+            # البطاقة نفسها في القناة). الطوارئ الجديدة (catch_up) لا تُحوَّل.
+            try:
+                _relay_label = bots_relay_match(
+                    event.sender, getattr(event, "sender_id", 0)
+                )
+            except Exception:
+                _relay_label = None
+            if _relay_label:
+                _relay_msg = event.message
+                _relay_date = getattr(_relay_msg, "date", None)
+                _relay_fresh = (
+                    not _relay_date
+                    or self.started_at <= 0
+                    or _relay_date.timestamp() >= self.started_at - 5
+                )
+                if _relay_fresh:
+                    spawn_bg(
+                        self._relay_bot_message(_relay_label, event),
+                        name=f"bots_relay_{self.account['name']}_{getattr(_relay_msg, 'id', 0)}",
+                    )
+                    if bool(getattr(CFG, "BOTS_RELAY_SKIP_PIPELINE", True)):
+                        processing_time = (time.perf_counter() - start_time) * 1000
+                        await self._update_avg_time(processing_time)
+                        await self._inc_stat("messages_processed")
+                        return
+            if not bool(getattr(CFG, "CAPTURE_FROM_BOTS", True)):
+                # بديل التبديل اليدوي: استعادة سلوك التجاهل القديم
+                # بلا نشر جديد (CAPTURE_FROM_BOTS=false).
+                if event.sender and getattr(event.sender, "bot", False): return
+            msg_date = event.message.date
+            _pre_late = False
+            if source == "edited":
+                # الرسالة المعدّلة تُقاس بلحظة التعديل لا بتاريخها الأصلي
+                msg_date = getattr(event.message, "edit_date", None) or msg_date
+            if msg_date and self.started_at > 0:
+                if msg_date.timestamp() < self.started_at - 5:
+                    # v19.4.0: كانت كل رسالة أقدم من لحظة الاتصال تُرمى بلا
+                    # أي أثر (فقد كامل بعد إعادة التشغيل/الاتصال). مع
+                    # LATE_EVENTS_ENABLED تمر موسومة متأخرة وتحكمها بوابة
+                    # العمر الموحدة (سقف LATE_EVENT_MAX_AGE_SECONDS).
+                    if not bool(getattr(CFG, "LATE_EVENTS_ENABLED", False)):
+                        _dtrace("capture", "before_connect", {
+                            "chat_id": event.chat_id,
+                            "message_id": getattr(event.message, "id", None)}, ring=False)
+                        return
+                    _pre_late = True
+            if _capture.enabled and source != "edited":
+                self._fast_capture(event)
+            early_key = (event.chat_id, event.message.id)
+            if source == "edited":
+                early_key = (event.chat_id, event.message.id, "e",
+                             fast_hash(str(getattr(event.message, "message", "") or "")))
+            if early_key in _early_delivery_dedup:
+                await self._inc_stat("duplicates")
+                return
+            # ═══ v14.6.0: رسالة النشاط الدورية — استثناء مبكر قبل أي عدّ ═══
+            # (لا تُحسب طلباً، ولا مكرراً، ولا تدخل الطابور أصلاً)
+            try:
+                if is_activity_message(event.message.message if event.message else ""):
+                    await self._inc_stat("activity_echo_skipped")
+                    return
+            except Exception:
+                pass
+            # ═══ v14.6.0 Activity Maintenance: تسجيل النشاط الحقيقي فور قبول الحدث ═══
+            # قبل أي فلترة دلالية — أي رسالة جديدة من مجموعة مراقَبة تعني أن الاستقبال حي.
+            # تعيينات ذرّية بلا I/O — لا تحجب event loop ولا تعيد ترتيب المسار الساخن.
+            self.last_event_ts = time.time()
+            self.last_event_chat_id = int(event.chat_id or 0)
+            self.last_event_sender_id = int(getattr(event, "sender_id", 0) or 0)
+            self.events_received += 1
+            try:
+                br = getattr(self, "_bot_ref", None)
+                if br is not None and getattr(br, "note_real_activity", None):
+                    br.note_real_activity(
+                        self.account["name"], self.last_event_chat_id, self.last_event_sender_id
+                    )
+            except Exception:
+                pass
+            _early_delivery_dedup[early_key] = True
+            if CFG.SENDER_MENTION_FIX_ENABLED:
+                try:
+                    _snd = getattr(event, "sender", None)
+                    _sid = getattr(event, "sender_id", None)
+                    if _snd is not None and _sid and not bool(getattr(_snd, "min", False)):
+                        _ah = getattr(_snd, "access_hash", None)
+                        if isinstance(_ah, int) and _ah != 0:
+                            if account_hash_store.record(self.account["name"], int(_sid), _ah):
+                                spawn_bg(
+                                    self._persist_account_hash(int(_sid), _ah),
+                                    name=f"persist_hash_{self.account['name']}_{_sid}",
+                                )
+                except Exception as cap_err:
+                    logger.debug(f"account_hash capture [{self.account['name']}]: {type(cap_err).__name__}")
+                try:
+                    _fid = getattr(event.message, "from_id", None)
+                    if isinstance(_fid, (InputPeerUser, InputPeerUserFromMessage)):
+                        # ══ v15.0: التقاط input_sender خلفياً — صفر انتظار
+                        # في المسار الحرج للالتقاط. كان await بسقف 0.5s
+                        # على كيان بارد يؤخر دخول الرسالة للطابور ويعطّل
+                        # استقبال أحداث الحسابات الأخرى. سلّم الذكر عند
+                        # الإرسال يملك بدائل جاهزة إذا لم يصل الالتقاط
+                        # الخلفي بعد (InputUserFromMessage/own_view/
+                        # hash-store) — فلا فقدان وظيفة إطلاقاً.
+                        spawn_bg(
+                            self._capture_recent_input_sender(event),
+                            name=f"input_sender_cap_{self.account['name']}_{getattr(event.message, 'id', 0)}",
+                        )
+                except Exception as ins_err:
+                    logger.debug(f"input_sender capture [{self.account['name']}]: {type(ins_err).__name__}")
+            event_data = await self._event_to_dict(event)
+            if source != "live":
+                event_data["_source"] = source
+            if source == "edited":
+                try:
+                    _ed = getattr(event.message, "edit_date", None)
+                    if _ed is not None:
+                        event_data["msg_date_ts"] = float(_ed.timestamp())
+                    event_data["_edited"] = True
+                except Exception:
+                    pass
+            if _pre_late:
+                event_data["_late"] = True
+                await self._inc_stat("late_captured")
+            if source != "edited":
+                self._note_cursor(event_data.get("chat_id"), event_data.get("message_id"),
+                                  event_data.get("msg_date_ts"))
+            # ══ v17.6: مرصد «الوصول للمرسل وللرسالة» — spawn_bg خارج
+            # المسار الحرج: بروفايل المحادثة (أول رسالة ثم ≤6 ساعات)،
+            # موضوع المنتدى عند أول ظهور، عضوية الحساب، تفاصيل
+            # access_hash للمرسل. فشل-آمن بالكامل — لا يؤثر على
+            # الالتقاط ولا على التنبيه إطلاقاً.
+            spawn_bg(
+                self._v176_chat_observability(event, event_data),
+                name=f"v176_obs_{self.account['name']}_{event_data.get('message_id')}",
+            )
+            # ══ v15.4.1: بوابة الندرة عند لحظة الوصول — القديم لا يدخل
+            # الطابور أصلاً (بلا صف DB ولا إخلاء ولا هدر عمال). فيض
+            # catch_up يحذف هنا بتكلفة صفر بدل تشبع الطابور. ما وصل
+            # طازجاً يُختم "_fresh_at_capture" ولا يُعاقب لاحقاً على
+            # انتظار الطابور (إصلاح حلقة الموت: صفر تنبيهات دائم).
+            _cap_gate_dec = get_alert_gate().evaluate_event(event_data, stage="capture")
+            if not _cap_gate_dec.allowed:
+                self._stale_log_seq += 1
+                if self._stale_log_seq <= 3 or self._stale_log_seq % 100 == 0:
+                    _cm = _cap_gate_dec.meta or {}
+                    logger.info(
+                        f"⏳ stale event dropped [capture] | chat={_cm.get('chat_id')} "
+                        f"msg={_cm.get('message_id')} | age={_cm.get('age_seconds')}s "
+                        f"> limit={_cm.get('limit_seconds')}s (v15.4.1 arrival-freshness, "
+                        f"never queued, dropped#{self._stale_log_seq})"
+                    )
+                await self._inc_stat("stale_capture_dropped")
+                _dtrace("capture", "stale", event_data,
+                        age_s=(_cap_gate_dec.meta or {}).get("age_seconds"))
+                processing_time = (time.perf_counter() - start_time) * 1000
+                await self._update_avg_time(processing_time)
+                return
+            # ══ v19.0.0 (R17/R18): الرفض المبكر قبل الطابور ══
+            # كانت كل رسالة تمر بطابور DB بعيد (~400ms لكل رحلة) قبل أن
+            # تُرفض بالبوابة السريعة في العامل — فيمتلئ الطابور بما سيُرفض
+            # حتماً ويُسقط صمام القبول رسائل حقيقية. الآن: نفس قرار
+            # FastGate (مكافئ no_keyword) يُطبق هنا أولاً، بضمانات تمنع
+            # فقدان أي تنبيه (allowlist وقواعد allow تُعطّله).
+            try:
+                if await self._early_fast_reject(event_data):
+                    await self._inc_stat("early_fast_rejected")
+                    _dtrace("capture", "no_acceptance_term", event_data, ring=False)
+                    try:
+                        from unified_alerts.stats import get_unified_stats as _gus
+                        _gus().inc("capture_early_fast_rejected")
+                    except Exception:
+                        pass
+                    processing_time = (time.perf_counter() - start_time) * 1000
+                    await self._update_avg_time(processing_time)
+                    await self._inc_stat("messages_processed")
+                    return
+            except Exception as _er_err:
+                logger.debug(f"early reject skipped [{self.account['name']}]: {type(_er_err).__name__}")
+            # ══ v15.5.0: صمام قبول عند الالتقاط — لا إطعام طابور محكوم عليه ══
+            # عمق الطابور ≥ QUEUE_ADMISSION_MAX → الرسالة لن تُعالج ضمن
+            # سقف انتظار 600s أبداً (المعدل التاريخي أثبت ذلك: 15266
+            # stale_dropped_queue_wait) — تسقط هنا بتكلفة صفر (بلا صف
+            # DB بلا ذاكرة بلا عمال) بدل أن تتضخم الطابور وتنفجر الذاكرة
+            # (hard_reset ×3). القراءة سريعة (mirror بلا DB hit).
+            try:
+                _adm_max = int(getattr(CFG, "QUEUE_ADMISSION_MAX", 400) or 0)
+                # الوسائط مستثناة: مسارها (_spawn_media_task) لا يغذي
+                # processing_queue أصلاً — الصمام للنص/الطابور فقط.
+                if _adm_max > 0 and not event_data.get("has_media") and int(await self.db.queue_size()) >= _adm_max:
+                    from unified_alerts.stats import get_unified_stats as _gus
+                    _gus().inc("capture_rejected_queue_full")
+                    _dtrace("capture", "queue_full", event_data)
+                    self._stale_log_seq += 1
+                    if self._stale_log_seq <= 3 or self._stale_log_seq % 100 == 0:
+                        logger.warning(
+                            f"🚦 admission valve [{self.account['name']}] | "
+                            f"chat={event_data.get('chat_id')} msg={event_data.get('message_id')} | "
+                            f"queue>={_adm_max} — dropped at capture (never queued, "
+                            f"dropped#{self._stale_log_seq})"
+                        )
+                    processing_time = (time.perf_counter() - start_time) * 1000
+                    await self._update_avg_time(processing_time)
+                    await self._inc_stat("messages_processed")
+                    return
+            except Exception:
+                pass  # فشل-آمن: فشل قياس العمق لا يمنع الالتقاط
+            _event_queued = False
+            if event_data.get("has_media"):
+                media = event.message.media
+                event_data["media_object"] = media if event_data["media_type"] in ("photo", "document") else None
+                await self._spawn_media_task(event_data)
+                if _capture.enabled:
+                    _capture.mark_queued(event_data.get("chat_id"), event_data.get("message_id"))
+                processing_time = (time.perf_counter() - start_time) * 1000
+                await self._update_avg_time(processing_time)
+                await self._inc_stat("media_processed"); await self._inc_stat("messages_processed")
+                return
+            # v15.5.0 Fresh-First: الطازج بأولوية أعلى من كل التراكم القديم
+            # (5 افتراضي / 7 نص قديم / 9 إعادة إدراج نظامية) — السحبة
+            # priority DESC تلتقطه فوراً بدل أن يموت انتظاراً خلف تراكم
+            # محكوم عليه. القديم المتبقي تنظيفه دوريّ بلا خسارة (v15.4.1).
+            priority = int(getattr(CFG, "QUEUE_FRESH_PRIORITY", 8) or 8) if event_data.get("has_text") else 3
+            # ══ v19.2.0: المسار السريع — معالجة فورية من الذاكرة ══
+            # النص الطازج يُسلَّم لعمال المسار السريع في اللحظة نفسها
+            # (الحفظ الدائم يجري بالتوازي كصف in_flight). أي تعذر
+            # (معطل/ممتلئ) → المسار الدائم القديم حرفياً.
+            _fast_ok = False
+            try:
+                _lat_mark(event_data, "capture")
+                event_data["_lat"]["capture"] = float(event_data.get("timestamp") or time.time())
+            except Exception:
+                pass
+            _lat_mark(event_data, "dispatch")
+            if event_data.get("has_text"):
+                try:
+                    _fd = getattr(self._bot_ref, "fast_dispatch", None)
+                    if _fd is not None:
+                        _fast_ok = bool(_fd(event_data, priority))
+                except Exception as _fd_err:
+                    logger.debug(f"fast lane skipped [{self.account['name']}]: {type(_fd_err).__name__}")
+                    _fast_ok = False
+            if _fast_ok:
+                queue_result = 1
+            else:
+                queue_result = await self.db.add_to_queue(event_data, priority=priority)
+            _event_queued = queue_result > 0
+            if queue_result > 0:
+                await self._inc_stat("queue_processed")
+            elif queue_result == -2:
+                logger.warning(
+                    f"add_to_queue backpressure [{self.account['name']}] "
+                    f"chat={event_data.get('chat_id')} msg={event_data.get('message_id')} "
+                    f"— DB unhealthy, routing to DLQ"
+                )
+                await self._inc_stat("queue_backpressure")
+                await self._dlq.push(
+                    event_data,
+                    RuntimeError("add_to_queue: db_unhealthy (backpressure)"),
+                    retry_count=0,
+                )
+            else:
+                logger.error(
+                    f"add_to_queue failed [{self.account['name']}] "
+                    f"chat={event_data.get('chat_id')} msg={event_data.get('message_id')} "
+                    f"result={queue_result} — routing to DLQ"
+                )
+                await self._inc_stat("queue_insert_failed")
+                await self._dlq.push(
+                    event_data,
+                    RuntimeError(f"add_to_queue: insert failed (result={queue_result})"),
+                    retry_count=0,
+                )
+            if _capture.enabled:
+                _capture.mark_queued(event_data.get("chat_id"), event_data.get("message_id"))
+            processing_time = (time.perf_counter() - start_time) * 1000
+            await self._update_avg_time(processing_time)
+            await self._inc_stat("messages_processed")
+        except Exception as e:
+            logger.error(f"Handler error [{self.account['name']}]: {e}")
+            await self._inc_stat("errors"); self._stats["last_error"] = str(e)
+            # v19.4.0 (B7): الحدث لم يُحفظ — حرّر مفتاح التكرار المبكر كي
+            # تُعالج نسخة الحساب الآخر من نفس الرسالة بدل رميها كمكرر.
+            if not _event_queued:
+                try:
+                    _ek = (getattr(event, "chat_id", None), getattr(getattr(event, "message", None), "id", None))
+                    _early_delivery_dedup.pop(_ek, None)
+                except Exception:
+                    pass
+            _dtrace("capture", "handler_error", event_data, error=type(e).__name__)
+            try:
+                if (not _event_queued) and event_data:
+                    await self._dlq.push(
+                        event_data,
+                        RuntimeError(f"handler_crash: {type(e).__name__}: {str(e)[:150]}"),
+                        retry_count=0,
+                    )
+            except Exception as dlq_e:
+                logger.debug(f"DLQ push after handler crash failed: {dlq_e}")
+
+    # ══════════════ v19.4.0: حالة التحديثات / الاسترجاع / المعدّلة ══════════════
+    async def _make_session(self, session_string: str, snapshot: Optional[Dict[str, Any]] = None) -> Any:
+        """جلسة StringSession — بحالة تحديثات محفوظة عند UPDATE_STATE_PERSIST."""
+        from telethon.sessions import StringSession
+        if not bool(getattr(CFG, "UPDATE_STATE_PERSIST", False)):
+            return StringSession(session_string)
+        try:
+            from session_state import (PersistentStringSession, app_setting_key,
+                                       loads_snapshot)
+            if snapshot is None:
+                raw = await self.db.get_app_setting(app_setting_key(self.account["name"]))
+                snapshot = loads_snapshot(raw)
+            sess = PersistentStringSession(session_string, snapshot)
+            if sess.br7_loaded_states:
+                logger.info(
+                    f"♻️ update state restored [{self.account['name']}] | "
+                    f"states={sess.br7_loaded_states} — catch_up سيسترجع الرسائل الفائتة")
+                self._stats["update_states_restored"] = sess.br7_loaded_states
+            return sess
+        except Exception as e:
+            logger.warning(f"update state restore skipped [{self.account['name']}]: {type(e).__name__}: {e}")
+            return StringSession(session_string)
+
+    def _start_state_services(self) -> None:
+        persist = bool(getattr(CFG, "UPDATE_STATE_PERSIST", False))
+        backfill = bool(getattr(CFG, "BACKFILL_ON_BOOT", False))
+        if (persist or backfill) and (self._state_task is None or self._state_task.done()):
+            self._state_task = asyncio.create_task(
+                self._state_flush_loop(), name=f"state_flush_{self.account['name']}")
+        if backfill and not self._backfill_done:
+            self._backfill_done = True
+            spawn_bg(self._backfill_recent(), name=f"backfill_{self.account['name']}")
+
+    async def _state_flush_loop(self) -> None:
+        while self.is_connected:
+            try:
+                await asyncio.sleep(30)
+                await self._flush_state()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.debug(f"state flush loop [{self.account['name']}]: {type(e).__name__}")
+
+    async def _flush_state(self, force: bool = False) -> None:
+        name = self.account["name"]
+        from session_state import app_setting_key, cursor_setting_key, dumps_snapshot
+        sess = getattr(self.client, "session", None) if self.client else None
+        exp = getattr(sess, "export_snapshot", None)
+        if exp is not None and (force or getattr(sess, "br7_dirty", False)):
+            try:
+                if force:
+                    # اطلب من Telethon كتابة أحدث pts في الجلسة أولاً
+                    _sse = getattr(self.client, "_save_states_and_entities", None)
+                    if _sse is not None:
+                        await _sse()
+            except Exception:
+                pass
+            snap = exp()
+            if snap.get("states"):
+                if await self.db.set_app_setting(app_setting_key(name), dumps_snapshot(snap)):
+                    sess.br7_dirty = False
+                    self._stats["update_state_saved"] = self._stats.get("update_state_saved", 0) + 1
+        if self._cursors_dirty and bool(getattr(CFG, "BACKFILL_ON_BOOT", False)):
+            payload = {str(k): [int(v[0]), float(v[1])] for k, v in list(self._chat_cursors.items())[-500:]}
+            if await self.db.set_app_setting(cursor_setting_key(name), json.dumps(payload)):
+                self._cursors_dirty = False
+
+    def _note_cursor(self, chat_id: Any, message_id: Any, ts: Any) -> None:
+        try:
+            cid = int(chat_id or 0); mid = int(message_id or 0)
+            if not cid or not mid:
+                return
+            prev = self._chat_cursors.pop(cid, None)
+            if prev is not None and prev[0] > mid:
+                mid = prev[0]
+            self._chat_cursors[cid] = (mid, float(ts or time.time()))
+            while len(self._chat_cursors) > 2000:
+                self._chat_cursors.popitem(last=False)
+            self._cursors_dirty = True
+        except Exception:
+            pass
+
+    async def _backfill_recent(self) -> None:
+        """استرجاع السجل بعد الإقلاع: لكل محادثة نشطة حديثاً، الرسائل بعد آخر
+        message_id معالج (iter_messages min_id) بسقف عدد/عمر/معدّل — يكمل
+        catch_up عند differenceTooLong أو غياب حالة قناة. التكرار مع
+        catch_up يُصد بمفتاح الالتقاط المبكر (chat_id, message_id)."""
+        name = self.account["name"]
+        try:
+            await asyncio.sleep(5)
+            from session_state import cursor_setting_key
+            raw = await self.db.get_app_setting(cursor_setting_key(name))
+            cursors = json.loads(raw) if raw else {}
+            if not isinstance(cursors, dict) or not cursors:
+                return
+            max_age = int(getattr(CFG, "BACKFILL_MAX_AGE_SECONDS", 10800) or 10800)
+            per_chat = int(getattr(CFG, "BACKFILL_PER_CHAT", 30) or 30)
+            max_chats = int(getattr(CFG, "BACKFILL_MAX_CHATS", 40) or 40)
+            delay = float(getattr(CFG, "BACKFILL_DELAY_S", 1.5) or 1.5)
+            now = time.time()
+            items = []
+            for k, v in cursors.items():
+                try:
+                    cid = int(k); last_id, ts = int(v[0]), float(v[1])
+                except Exception:
+                    continue
+                if now - ts <= max_age:
+                    items.append((ts, cid, last_id))
+            items.sort(reverse=True)
+            fetched = 0
+            for _ts, cid, last_id in items[:max_chats]:
+                if not self.is_connected or not self.client:
+                    break
+                try:
+                    batch = []
+                    async for msg in self.client.iter_messages(cid, min_id=last_id, limit=per_chat):
+                        if msg is None or getattr(msg, "date", None) is None:
+                            continue
+                        if now - msg.date.timestamp() > max_age:
+                            continue
+                        batch.append(msg)
+                    for msg in reversed(batch):  # الأقدم أولاً
+                        ev = events.NewMessage.Event(msg)
+                        ev._set_client(self.client)
+                        await self._ingest_event(ev, source="backfill")
+                        fetched += 1
+                except FloodWaitError as fw:
+                    logger.warning(f"backfill flood wait [{name}] {fw.seconds}s — stopping backfill")
+                    break
+                except Exception as e:
+                    logger.debug(f"backfill chat {cid} skipped [{name}]: {type(e).__name__}: {e}")
+                await asyncio.sleep(delay)
+            self._stats["backfill_messages"] = self._stats.get("backfill_messages", 0) + fetched
+            logger.info(f"🔁 backfill done [{name}] | chats={min(len(items), max_chats)} messages={fetched}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"backfill failed [{name}]: {type(e).__name__}: {e}")
+
+    async def _handle_edited_event(self, event: Any) -> None:
+        """رسالة معدّلة: تُعالج كرسالة جديدة بشرط ألا يكون قد نُبِّه على
+        أصلها، وأن يكون التعديل حديثاً، وألا يكون المرسل بوتاً (البوتات
+        تعدّل رسائلها باستمرار)، وأن يتغير النص فعلاً."""
+        try:
+            msg = getattr(event, "message", None)
+            if msg is None or getattr(event, "out", False):
+                return
+            txt = getattr(msg, "message", "") or ""
+            if not txt.strip() or getattr(msg, "edit_date", None) is None:
+                return
+            if getattr(msg, "date", None) is not None and \
+                    time.time() - msg.date.timestamp() > int(getattr(CFG, "EDIT_MAX_AGE_SECONDS", 3600) or 3600):
+                return
+            snd = getattr(event, "sender", None)
+            if snd is not None and bool(getattr(snd, "bot", False)):
+                return
+            key = (event.chat_id, msg.id)
+            if key in _alerted_messages:
+                _dtrace("edited", "already_alerted", {"chat_id": event.chat_id, "message_id": msg.id}, ring=False)
+                return
+            await self._inc_stat("edited_seen")
+            await self._ingest_event(event, source="edited")
+        except Exception as e:
+            logger.debug(f"edited handler [{self.account['name']}]: {type(e).__name__}: {e}")
 
     async def _early_fast_reject(self, event_data: Dict[str, Any]) -> bool:
         """v19.0.0: True إذا كانت الرسالة مرفوضة حتماً قبل دخول الطابور.
@@ -3156,8 +3424,16 @@ class EnhancedAccountMonitor:
             try:
                 logger.info(f"Rotating session for {account_name}")
                 session_string = self.client.session.save()
-                from telethon.sessions import StringSession
-                new_client = TelegramClient(StringSession(session_string), **self._client_kwargs())
+                # v19.4.0: نقل حالة التحديثات للعميل الجديد — كان التدوير يبدأ
+                # بلا pts فتضيع رسائل نافذة التبديل.
+                _snap = None
+                try:
+                    _exp = getattr(self.client.session, "export_snapshot", None)
+                    _snap = _exp() if _exp else None
+                except Exception:
+                    _snap = None
+                new_client = TelegramClient(
+                    await self._make_session(session_string, snapshot=_snap), **self._client_kwargs())
                 await new_client.connect()
                 if not await new_client.is_user_authorized():
                     logger.error(f"Session rotation: new client unauthorized for {account_name}, aborting rotation")
@@ -3192,11 +3468,19 @@ class EnhancedAccountMonitor:
                         pass
                 return False
 
-    async def _dlq_reprocess(self, event_data: Dict[str, Any], retry_count: int) -> None:
+    async def _dlq_reprocess(self, event_data: Dict[str, Any], retry_count: int) -> Optional[bool]:
         if event_data.get("_dlq_kind") == "alert_resend":
+            event_data.pop("_defer_ack", None)
             await self._retry_send_alert(event_data, retry_count)
-        else:
-            await self.process_event_from_queue(event_data, retry_count=retry_count)
+            # أُعيدت جدولتها مجدداً (معدّل/فشل إرسال) → ليست حالة نهائية
+            return not bool(event_data.pop("_defer_ack", False))
+        # v19.4.0 (B1): إعادة المحاولة كانت تصطدم بعلامة الجِدة في الذاكرة
+        # (_processed_hashes) فتُعامل «مكرراً» وتضيع بصمت. وسم _recovered
+        # يجعل المسار يتحقق من إيصال التنبيه (alert_exists) بدلاً منها:
+        # أُرسل سابقاً → تخطٍّ بلا تكرار، لم يُرسل → إعادة تحليل وإرسال.
+        event_data["_recovered"] = 1
+        event_data["_dlq_retry"] = int(retry_count)
+        return await self.process_event_from_queue(event_data, retry_count=retry_count)
 
     async def _retry_send_alert(self, event_data: Dict[str, Any], retry_count: int) -> None:
         keyword = event_data.get("_dlq_keyword") or "طلب"
@@ -3416,6 +3700,19 @@ class EnhancedAccountMonitor:
                         int(getattr(admin_bot, "chat_id", 0) or 0)]
             # نسخة سطحية من البيانات — مسار الإدارة لا يعدّل مدخلات الأعضاء
             payload = dict(data)
+            if analysis and analysis.get("review_band"):
+                # v19.4.0: بطاقة حزام MEDIUM — ترويسة صريحة + زر ترقية للأعضاء
+                _rv_head = "🟡 طلب محتمل — بانتظار المراجعة (لم يُرسل للأعضاء)"
+                payload["text"] = f"{_rv_head}\n{payload.get('text') or ''}"
+                if card_html:
+                    card_html = f"<b>{_rv_head}</b>\n{card_html}"
+                try:
+                    from supervisor_card import ACT_PROMOTE as _ACT_PM, _btn as _sv_btn
+                    _tid_rv = int((task or {}).get("task_id") or 0)
+                    if _tid_rv > 0:
+                        extra_rows = [[_sv_btn("📤 إرسال للأعضاء", _ACT_PM, _tid_rv)]] + list(extra_rows or [])
+                except Exception as _pm_err:
+                    logger.debug(f"review promote button skipped: {type(_pm_err).__name__}")
             _sent = 0
             for _admin in _admins:
                 try:
@@ -3475,7 +3772,9 @@ class EnhancedAccountMonitor:
                 f"{type(e).__name__}: {str(e)[:150]} — members delivery unaffected"
             )
 
-    async def process_event_from_queue(self, event_data: Dict[str, Any], retry_count: int = 0) -> None:
+    async def process_event_from_queue(self, event_data: Dict[str, Any], retry_count: int = 0) -> bool:
+        """True = بلغ الحدث حالة نهائية (أُرسل/رُفض بسبب مسجّل)، False = فشل
+        وأُعيدت جدولته عبر DLQ (v19.4.0: العامل لا يُقِرّ الصف عندها)."""
         start_time = time.perf_counter()
         _lat_mark(event_data, "pipeline")
         async with self._pipeline_sem:
@@ -3483,6 +3782,7 @@ class EnhancedAccountMonitor:
                 await self._process_event_pipeline(event_data)
                 processing_time = (time.perf_counter() - start_time) * 1000
                 await self._update_avg_time(processing_time); await self._inc_stat("queue_processed")
+                return True
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -3492,7 +3792,10 @@ class EnhancedAccountMonitor:
                     f"(retry_count={retry_count}): {e}"
                 )
                 await self._inc_stat("errors"); self._stats["last_error"] = str(e)
+                _dtrace("pipeline", "error_retry", event_data,
+                        error=f"{type(e).__name__}: {str(e)[:80]}", attempt=retry_count)
                 await self._dlq.push(event_data, e, retry_count=retry_count)
+                return False
 
     async def _process_event_pipeline(self, data: Dict[str, Any]):
         try:
@@ -3598,13 +3901,19 @@ class EnhancedAccountMonitor:
             _scope_pair(),
             _aspam_pair(),
         )
-        if blocked_sender: return False
-        if blocked_chat: return False
+        if blocked_sender:
+            _dtrace("validate", "blocked_sender", data, ring=False)
+            return False
+        if blocked_chat:
+            _dtrace("validate", "blocked_chat", data, ring=False)
+            return False
         if scope_on and not scope_ok:
             await self._inc_stat("source_skipped")
+            _dtrace("validate", "source_scope", data, ring=False)
             return False
         if aspam_sync or aspam_async:
             await self._inc_stat("spam_skipped")
+            _dtrace("validate", "spam_ignored_sender", data)
             return False
         text = data.get("text", "")
         if is_self_sender(sender_id) or is_alert_card_echo(text) or is_activity_message(text):
@@ -3614,7 +3923,9 @@ class EnhancedAccountMonitor:
             try:
                 from unified_alerts.filter_policy import FilterPolicy as _FP
                 if not _FP.quick_ok(text):
-                    await self._inc_stat("length_rejected"); return False
+                    await self._inc_stat("length_rejected")
+                    _dtrace("validate", "length", data)
+                    return False
             except Exception:
                 _stripped = str(text).strip()
                 try:
@@ -3652,8 +3963,11 @@ class EnhancedAccountMonitor:
         rec = MessageRecord(message_hash=msg_hash, chat_id=chat_id, sender_id=data.get("sender_id", 0),
             message_text=validated_text or f"[{media_type}]", timestamp=timestamp)
         # v19.2.0: المسار السريع — قرار الجِدة من الذاكرة والكتابة خلفية
+        # v19.4.0: كل حدث طازج (لا المسترد) يقرر الجِدة من الذاكرة والكتابة
+        # خلفية — كانت رحلتا DB متزامنتان (messages + sender_stats) لكل رسالة.
         _bg_ins = getattr(self.db, "try_insert_message_bg", None) \
-            if data.get("_fast_lane") and not data.get("_recovered") else None
+            if (data.get("_fast_lane") or bool(getattr(CFG, "BG_MESSAGE_INSERT", True))) \
+            and not data.get("_recovered") else None
         if _bg_ins is not None and asyncio.iscoroutinefunction(_bg_ins):
             is_new = await _bg_ins(rec)
         else:
@@ -3742,6 +4056,8 @@ class EnhancedAccountMonitor:
                 )
                 if spam_action == "spam":
                     await self._inc_stat("spam_blocked")
+                    _dtrace("analyze", "spam", data,
+                            decision=analysis.get("decision"), ring=analysis.get("decision") != "ignore")
                     return
             except Exception as e:
                 logger.debug(f"antispam observe skipped [{self.account['name']}]: {e}")
@@ -3768,6 +4084,7 @@ class EnhancedAccountMonitor:
                     action = rule_result.get("action")
                     if action == "block":
                         await self._inc_stat("rules_blocked")
+                        _dtrace("analyze", "rule_block", data)
                         return
                     if action == "tag" and rule_result.get("action_value"):
                         analysis["rule_tag"] = str(rule_result["action_value"])[:120]
@@ -3801,7 +4118,7 @@ class EnhancedAccountMonitor:
                 _decision_v11 = analysis.get("decision", "ignore")
                 _reasons_v11 = analysis.get("reasons") or []
                 _kw_v11 = analysis.get("keyword")
-                _spawn_bg_ma(_bg_db_write(self.db, self.db.record_message_analysis({
+                _ma_payload = ({
                     "chat_id": chat_id_rule, "message_id": data.get("message_id"),
                     "user_id": sender_id, "msg_hash": msg_hash,
                     "intent": str(analysis.get("intent_verb") or "") or None,
@@ -3821,7 +4138,13 @@ class EnhancedAccountMonitor:
                     "processing_time_ms": round((time.perf_counter() - start_time) * 1000, 3),
                     "engine_version": str(BOT_VERSION),
                     "filter_version": f"intent-engine-v{FILTER_ENGINE_VERSION}",
-                })), name="msg_analysis")
+                })
+                _subm = getattr(self.db, "submit_bg_write", None)
+                if _subm is not None:
+                    _subm(lambda _p=_ma_payload: self.db.record_message_analysis(_p), kind="msg_analysis")
+                else:
+                    _spawn_bg_ma(_bg_db_write(self.db, self.db.record_message_analysis(_ma_payload)),
+                                 name="msg_analysis")
             except Exception as _ma_err:
                 logger.debug(f"message_analysis log skipped [{self.account['name']}]: {type(_ma_err).__name__}")
         # v19.2.0: تحديث السمعة خلفياً — لا يؤثر على قرار هذه الرسالة
@@ -3838,7 +4161,25 @@ class EnhancedAccountMonitor:
             _spawn_bg_rep(_rep_job(), name="sender_rep")
         except Exception as e:
             logger.debug(f"sender reputation bg skipped: {type(e).__name__}")
-        if is_valid and await self.db.can_send_alert(sender_id):
+        # ══ v19.4.0: حزام MEDIUM + تهدئة صادقة ══
+        if not is_valid:
+            _dec_v194 = analysis.get("decision", "ignore")
+            if _dec_v194 == "review":
+                _dtrace("analyze", "review_band", data,
+                        confidence=analysis.get("confidence"))
+                if bool(getattr(CFG, "REVIEW_TO_SUPERVISORS", False)) and validated_text:
+                    self._dispatch_review_card(data, analysis, msg_hash, validated_text)
+            elif analysis.get("keyword") is not None:
+                _dtrace("analyze", f"ignore:{str(analysis.get('reason') or 'low_score')[:40]}",
+                        data, confidence=analysis.get("confidence"))
+        _cooldown_ok = True
+        if is_valid and bool(getattr(CFG, "SENDER_COOLDOWN_ENABLED", True)):
+            _cooldown_ok = await self.db.can_send_alert(sender_id)
+            if not _cooldown_ok:
+                # كان كتماً بلا أي أثر — الآن عدّاد + سجل قرار
+                await self._inc_stat("cooldown_suppressed")
+                _dtrace("analyze", "sender_cooldown", data)
+        if is_valid and _cooldown_ok:
             if data.get("_recovered"):
                 try:
                     from unified_alerts.stats import get_unified_stats as _gus
@@ -3873,6 +4214,49 @@ class EnhancedAccountMonitor:
             if _delivered:
                 await self._inc_stat("alerts_sent")
                 async with self._stats_lock: self._stats["last_alert_time"] = time.time()
+        # v19.4.0: كتابات الإثراء (جهة الاتصال/الوصول) خلفية بسقف معلّق —
+        # كانت 3 رحلات DB متزامنة لكل رسالة (حتى المرفوضة) تحجز العامل
+        # وتخنق مجمع الاتصالات فيتشبع الطابور ويُسقط صمام القبول طلبات.
+        _bg_submit = getattr(self.db, "submit_bg_write", None)
+        if _bg_submit is not None and bool(getattr(CFG, "BG_ENRICH_WRITES", True)):
+            try:
+                _bg_submit(lambda _d=data, _s=sender_id: self._write_sender_enrichment(_d, _s),
+                           kind="sender_enrichment")
+            except Exception as _bge:
+                logger.debug(f"bg enrichment submit failed: {type(_bge).__name__}")
+        else:
+            await self._write_sender_enrichment(data, sender_id)
+        processing_time = (time.perf_counter() - start_time) * 1000
+        await self._update_avg_time(processing_time)
+
+    def _dispatch_review_card(self, data: Dict[str, Any], analysis: Dict[str, Any],
+                              msg_hash: str, text: str) -> None:
+        """v19.4.0: بطاقة «بانتظار المراجعة» للمشرفين + مُرسِل ترقية مؤجَّل."""
+        try:
+            from unified_alerts.review_registry import get_review_registry
+
+            _data = dict(data)
+            _an = dict(analysis)
+            _kw = _an.get("keyword") or "طلب"
+
+            async def _promote() -> bool:
+                _an2 = dict(_an)
+                _an2.pop("review_band", None)
+                _an2["promoted_by_supervisor"] = True
+                return bool(await self._send_alert(
+                    dict(_data), keyword=_kw, text=text, msg_hash=msg_hash, analysis=_an2))
+
+            get_review_registry().register(msg_hash, _promote)
+            _an_card = dict(_an)
+            _an_card["review_band"] = True
+            self._maybe_send_admin_alert(data, analysis=_an_card, msg_hash=msg_hash)
+            from unified_alerts.stats import get_unified_stats as _gus
+            _gus().inc("review_cards_dispatched")
+        except Exception as e:
+            logger.debug(f"review card dispatch skipped: {type(e).__name__}")
+
+    async def _write_sender_enrichment(self, data: Dict[str, Any], sender_id: Any) -> None:
+        """كتابات جهة اتصال المرسل وتفاصيل الوصول (كانت مضمّنة في _analyze_and_alert)."""
         try:
             _fb_links = build_telegram_links(
                 data.get("chat_id"), data.get("message_id"), username=data.get("chat_username")
@@ -3952,8 +4336,6 @@ class EnhancedAccountMonitor:
                     logger.debug(f"v176 sender_access_detail skipped [{self.account['name']}]: {type(_sad_err).__name__}")
         except Exception as e:
             logger.debug(f"upsert_sender_access failed [{self.account['name']}]: {type(e).__name__}")
-        processing_time = (time.perf_counter() - start_time) * 1000
-        await self._update_avg_time(processing_time)
 
     _URL_RE: "re.Pattern[str]" = re.compile(r"https?://\S+|www\.\S+|t\.me/\S+")
     _MENTION_RE: "re.Pattern[str]" = re.compile(r"@[A-Za-z][A-Za-z0-9_]{4,31}")
@@ -4503,11 +4885,22 @@ class EnhancedAccountMonitor:
             await self._inc_stat("rate_limited")
             await get_deduplicator().release(dedup_fp)
             try:
+                # v19.4.0 (B2): كان يُدفع `data` الخام فيعود للمسار الكامل ثم
+                # يُرفض «مكرراً» (B1) — فقد صامت في الذروات. الآن حمولة
+                # إعادة إرسال صريحة (نفس _retry_payload أدناه).
+                _rl_payload = dict(data)
+                _rl_payload["_dlq_kind"] = "alert_resend"
+                _rl_payload["_dlq_keyword"] = keyword
+                _rl_payload["_dlq_text"] = text
+                _rl_payload["_dlq_msg_hash"] = msg_hash
+                _rl_payload["_dlq_analysis"] = analysis
+                _dtrace("send", "rate_limited_deferred", data)
                 await self._dlq.push(
-                    data,
+                    _rl_payload,
                     RuntimeError("rate_limit_budget_exhausted"),
                     retry_count=0,
                 )
+                data["_defer_ack"] = True
                 logger.warning(
                     f"Rate budget exhausted [{account_name}] | msg_hash={msg_hash} "
                     f"— re-scheduled via DLQ (no silent drop)"
@@ -5239,8 +5632,11 @@ class EnhancedAccountMonitor:
                 logger.debug(f"dedup release on DLQ push failed [{account_name}]: {rel_err}")
             try:
                 await self._dlq.push(_retry_payload(), exc, retry_count=retry_count)
+                # v19.4.0: الصف المصدر يبقى in_flight حتى تنجح إعادة الإرسال
+                data["_defer_ack"] = True
             except Exception as push_err:
                 logger.error(f"DLQ push failed [{account_name}]: {push_err}")
+            _dtrace("send", "send_failed_retry", data, error=type(exc).__name__)
             await self._inc_stat("send_errors")
 
         try:
@@ -5442,6 +5838,10 @@ class EnhancedAccountMonitor:
         if _capture.enabled:
             _capture.mark_alerted(data.get("chat_id"), data.get("message_id"))
         try:
+            _alerted_messages[(data.get("chat_id"), data.get("message_id"))] = True
+        except Exception:
+            pass
+        try:
             alert_latency.record(data.get("receive_lag_ms"), data.get("msg_date_ts"))
             _lat_mark(data, "wire_sent")
             _row = stage_latency.record(data)
@@ -5567,6 +5967,20 @@ class EnhancedAccountMonitor:
     async def disconnect(self):
         async with self._connect_lock:
             self.is_connected = False
+            # v19.4.0: حفظ أخير لحالة التحديثات والمؤشرات قبل الإغلاق
+            if self._state_task is not None:
+                self._state_task.cancel()
+                try: await self._state_task
+                except (asyncio.CancelledError, Exception): pass
+                self._state_task = None
+            try:
+                await self._flush_state(force=True)
+            except Exception as _fs_err:
+                logger.debug(f"final state flush failed [{self.account['name']}]: {type(_fs_err).__name__}")
+            if self.client and self._edited_handler_func is not None:
+                try: self.client.remove_event_handler(self._edited_handler_func)
+                except Exception: pass
+                self._edited_handler_func = None
             await self._reconnect.stop(); await self._dlq.stop()
             if self._session_rotate_task:
                 self._session_rotate_task.cancel()

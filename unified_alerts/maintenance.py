@@ -64,6 +64,14 @@ async def purge_stale_queue_rows(
                 max_age_seconds = int(
                     getattr(CFG, "QUEUE_STALE_PURGE_SECONDS", 600) or 600
                 )
+                # v19.4.0: مع الأحداث المتأخرة لا يُحذف صف قبل سقف التأخر —
+                # كان الحذف الدوري بعد 600s يُفقد طلبات انتظرت في طابور مشبع
+                # (queue_purged_periodic=255 حياً).
+                if bool(getattr(CFG, "LATE_EVENTS_ENABLED", False)):
+                    max_age_seconds = max(
+                        max_age_seconds,
+                        int(getattr(CFG, "LATE_EVENT_MAX_AGE_SECONDS", 21600) or 0),
+                    )
             except Exception:
                 max_age_seconds = 600
         deleted = await db.purge_stale_queue_rows(max_age_seconds=max_age_seconds)

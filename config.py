@@ -681,6 +681,31 @@ class _ConfigData:
     FAST_LANE_MAX_BACKLOG: int
     # تحديث بطاقة الأعضاء فور تصنيف المشرف (قبل كتابات DB الإدارية)
     INSTANT_LABEL_SYNC: bool
+    # ══ v19.4.0 محرك الالتقاط الموثوق (REQUEST_CAPTURE_ENGINE_AUDIT) ══
+    # الأحداث المتأخرة (بعد انقطاع/إعادة تشغيل/تشبع) تمر موسومة بدل الإسقاط
+    LATE_EVENTS_ENABLED: bool
+    LATE_EVENT_MAX_AGE_SECONDS: int
+    # تهدئة 10s لكل مرسل (false = يُعتمد على dedup المحتوى + بوابة التشابه)
+    SENDER_COOLDOWN_ENABLED: bool
+    # سقف الكتابات الخلفية المعلّقة (إثراء/تحليلات) — الفائض يُسقط ويُحصى
+    BG_WRITE_MAX_PENDING: int
+    # حزام MEDIUM (قرار review) → بطاقة مراجعة لقناة المشرفين بدل الحذف
+    REVIEW_TO_SUPERVISORS: bool
+    # التقاط الرسائل المعدّلة
+    CAPTURE_EDITED_ENABLED: bool
+    EDIT_MAX_AGE_SECONDS: int
+    # حفظ حالة تحديثات تيليجرام (pts/qts) في DB كي يعمل catch_up بعد الإقلاع
+    UPDATE_STATE_PERSIST: bool
+    # استرجاع السجل عند الإقلاع (iter_messages min_id) للمحادثات النشطة
+    BACKFILL_ON_BOOT: bool
+    BACKFILL_MAX_CHATS: int
+    BACKFILL_PER_CHAT: int
+    BACKFILL_MAX_AGE_SECONDS: int
+    BACKFILL_DELAY_S: float
+    # مدة التجاهل التلقائي لمكافحة السبام بالأيام (0 = دائم، السلوك القديم)
+    ANTISPAM_IGNORE_TTL_DAYS: int
+    # حجم سجل القرارات في الذاكرة (لكل رفض سببه ومرحلته)
+    DECISION_TRACE_SIZE: int
     # ══ v17.8 توحيد تصميم التنبيهات — اتجاه RTL (طلب المالك) ══
     # تثبيت الاتجاه الأساسي لكل سطر عربي بمحرف RLM غير المرئي (U+200F)
     # فيبدأ النص العربي من اليمين وتحاذى الفقاعة يميناً قدر إمكانات المنصة.
@@ -1351,6 +1376,21 @@ class Config:
             FAST_LANE_WORKERS=max(1, min(32, SecretManager.get_int("FAST_LANE_WORKERS", 8, required=False))),
             FAST_LANE_MAX=max(50, SecretManager.get_int("FAST_LANE_MAX", 500, required=False)),
             INSTANT_LABEL_SYNC=SecretManager.get_bool("INSTANT_LABEL_SYNC", True),
+            LATE_EVENTS_ENABLED=SecretManager.get_bool("LATE_EVENTS_ENABLED", False),
+            LATE_EVENT_MAX_AGE_SECONDS=max(0, SecretManager.get_int("LATE_EVENT_MAX_AGE_SECONDS", 21600, required=False)),
+            SENDER_COOLDOWN_ENABLED=SecretManager.get_bool("SENDER_COOLDOWN_ENABLED", True),
+            BG_WRITE_MAX_PENDING=max(50, SecretManager.get_int("BG_WRITE_MAX_PENDING", 2000, required=False)),
+            REVIEW_TO_SUPERVISORS=SecretManager.get_bool("REVIEW_TO_SUPERVISORS", False),
+            CAPTURE_EDITED_ENABLED=SecretManager.get_bool("CAPTURE_EDITED_ENABLED", False),
+            EDIT_MAX_AGE_SECONDS=max(60, SecretManager.get_int("EDIT_MAX_AGE_SECONDS", 3600, required=False)),
+            UPDATE_STATE_PERSIST=SecretManager.get_bool("UPDATE_STATE_PERSIST", False),
+            BACKFILL_ON_BOOT=SecretManager.get_bool("BACKFILL_ON_BOOT", False),
+            BACKFILL_MAX_CHATS=max(0, min(500, SecretManager.get_int("BACKFILL_MAX_CHATS", 40, required=False))),
+            BACKFILL_PER_CHAT=max(1, min(100, SecretManager.get_int("BACKFILL_PER_CHAT", 30, required=False))),
+            BACKFILL_MAX_AGE_SECONDS=max(60, SecretManager.get_int("BACKFILL_MAX_AGE_SECONDS", 10800, required=False)),
+            BACKFILL_DELAY_S=max(0.2, SecretManager.get_float("BACKFILL_DELAY_S", 1.5, required=False)),
+            ANTISPAM_IGNORE_TTL_DAYS=max(0, SecretManager.get_int("ANTISPAM_IGNORE_TTL_DAYS", 0, required=False)),
+            DECISION_TRACE_SIZE=max(50, min(5000, SecretManager.get_int("DECISION_TRACE_SIZE", 500, required=False))),
             ALERT_RTL_FORMAT=SecretManager.get_bool("ALERT_RTL_FORMAT", True),
             ALERT_TG_USER_BLOCK_TTL_PRIVACY_S=SecretManager.get_int("ALERT_TG_USER_BLOCK_TTL_PRIVACY_S", 21600, required=False),
             ALERT_TG_USER_BLOCK_TTL_TRANSIENT_S=SecretManager.get_int("ALERT_TG_USER_BLOCK_TTL_TRANSIENT_S", 300, required=False),
@@ -1645,7 +1685,7 @@ class Config:
 #     الحدث الطازج يُسلّم متأخراً بدل إسقاطه (قتل نمط stale_dropped_
 #     queue_wait=285 أسقاط من بوت حي). فوق التشبع يبقى صمام القبول
 #     عند الالتقاط هو الحارس (تكلفة صفر كما v15.4.1).
-BOT_VERSION: Final = "19.3.0"
+BOT_VERSION: Final = "19.4.0"
 BOT_CODENAME: Final = "الدفعة الثانية (v19.1.0): أوامر قناة المشرفين باسم القناة + معرّف المالك من مصدر واحد + تذكير تيليجرام بالحسابات المتوقفة + بلاغات /report بنص نظيف + اختبارات التشفير وTOTP على قاعدة إصلاح شامل أمني وأداء (v19.0.0): /health/full منقّح بلا أرقام هواتف + إزالة كلمة مرور اللوحة الافتراضية المسرّبة + أوامر المستوى الأعلى للمالك فقط + رفض FastGate المبكر قبل طابور DB + إصلاح جذري لأعمدة int4 التي عطّلت بطاقة المشرفين على PostgreSQL على قاعدة ربط الحساب بتطبيق API مخصص (v18.9.0): معالج ربط الحسابات يقبل api_id/api_hash صريحة لكل حساب (توصية تيليجرام: تطبيق لكل حساب) عبر اللوحة الداخلية وبوابة الخدمة معاً — فحص شكل مسبق قبل أي اتصال بشبكة تيليجرام (API_ID رقم موجب وAPI_HASH 32 حرفاً سداسي عشري) وخطأ عربي واضح api_creds_invalid بلا تسجيل كبداية فاشلة — الحفظ والتفعيل آليان (الصف يخزن اعتماديات التطبيق مشفرة Fernet) — توافق خلفي حرفي: بلا حقول صريحة يُستخدم PANEL_API_* ثم أول حساب env كما v18.8.0 على قاعدة زمن وصول Telegram الحقيقي (v18.8.0): بطاقة المشرفين تعرض «قبل X» و«🕐 الوصول بتوقيت الرياض» من msg_date_ts بدل وقت معالجة البوت + فلترة أسرع: قراءة حقائق الوصول بالتوازي (gather)، منع محاولة الحل الشبكية المكررة (_v177_resolve_attempted)، وسقف إثراء المرسل في الـpipeline (PIPELINE_ENRICH_TIMEOUT_S=1.5s) على قاعدة بطاقة المشرفين (v18.3.0): المرحلة ب من التوزيع المزدوج — كل بطاقة إدارية تحمل أزرار العمل التفاعلية (استلام/تصنيف/تقييم/متقدم) بآلة حالات supervisor_tasks + callbacks خلف ADMIN_TASKS_ENABLED (فشل-آمن لا يمس مسار الأعضاء ولا المرحلة أ) على قاعدة المرحلة أ (v18.2.0): كل بطاقة طلب تُرسل لوجهتين مستقلتين (الأعضاء عبر المسار القائم حرفياً + الإدارة عبر بوت إداري مستقل خلف DUAL_ALERTS_ENABLED/ADMIN_CARD_ENABLED بفشل-آمن لا يمس مسار الأعضاء) على قاعدة النسخة المكتملة الموحّدة (v18.1.0): أزرار 100% بإيصالات كاملة + محرك تسليم V2 حي (deliver_alert/outbox ذرّي) + وصول المرسل من جذوره (link-access v17.6) + الحل اللحظي للهوية (v17.7) + اتجاه عربي RTL موحّد (v17.8) + صيغة openmessage الحصرية للمراسلة (v17.9) + حارس ذاكرة ذكي بعتبة موحّدة (v18.0.0) + إصلاحات إنتاج الجذرية الستة (v18.0.1) + خط أساس اختباري مصفّر (1552/1552 صفر فشل)"
 
 # =============================================================================

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-main.py – Enhanced Telegram Bot v19.3.0 (RENDER CLOUD EDITION, HARDENED)
+main.py – Enhanced Telegram Bot v19.4.0 (RENDER CLOUD EDITION, HARDENED)
 متوافق مع استضافة Render المجانية (Web Service) – تشغيل 24/7
-متوافق مع: monitors.py v15.6.0, config.py v19.3.0 (BOT_VERSION), filter_engine.py v14.5.1, database.py v14.5.1
+متوافق مع: monitors.py v15.6.0, config.py v19.4.0 (BOT_VERSION), filter_engine.py v14.5.1, database.py v14.5.1
 
 v14.5.1 — correction pass (main.py aligned with the v14.5.1 stack):
   * ACCOUNTS is used directly from config (the module-level list). The
@@ -842,9 +842,10 @@ class EnhancedTelegramBot:
                     event_data = await asyncio.wait_for(internal_queue.get(), timeout=1.0)
                     account_name = event_data.get("account_name", "")
                     monitor = self._get_monitor(account_name)
+                    _final = True
                     if monitor:
                         async with proc_sem:
-                            await monitor.process_event_from_queue(event_data)
+                            _final = await monitor.process_event_from_queue(event_data)
                     else:
                         # v9.12 (audit M-08): the source-account monitor is
                         # missing/disconnected. The old behaviour handed the
@@ -863,7 +864,7 @@ class EnhancedTelegramBot:
                         event_data["_attributed_to"] = account_name or "unknown"
                         for m in self.monitors:
                             if m.is_connected:
-                                await m.process_event_from_queue(event_data)
+                                _final = await m.process_event_from_queue(event_data)
                                 break
                         else:
                             # No connected monitor at all — re-enqueue for
@@ -885,6 +886,12 @@ class EnhancedTelegramBot:
                     # التنبيه. فشل الدفع آمن: الصف يبقى ويُعاد فحصه دورياً.
                     try:
                         _qid = event_data.get("_queue_id")
+                        # v19.4.0 (B5): لا ack إلا بعد حالة نهائية. الحدث الفاشل
+                        # (False) أو المؤجَّل لإعادة الإرسال (_defer_ack) يبقى
+                        # صفه in_flight — يُقَرّ من DLQ عند النجاح/dead-letter،
+                        # أو يسترده recover_stale_inflight بعد إعادة التشغيل.
+                        if event_data.pop("_defer_ack", False) or _final is False:
+                            _qid = None
                         if _qid is not None:
                             self._pending_acks.append(int(_qid))
                             self._ack_wake.set()
@@ -1039,6 +1046,46 @@ class EnhancedTelegramBot:
                 pass
 
     # ══ v19.2.0: المسار السريع — واجهة الالتقاط ══
+    def _capture_engine_snapshot(self) -> Dict[str, Any]:
+        """v19.4.0: حالة محرك الالتقاط الموثوق — عدادات فقط (نقطة عامة)."""
+        out: Dict[str, Any] = {}
+        try:
+            from unified_alerts.decision_trace import get_decision_trace
+            out["decisions"] = get_decision_trace().snapshot()
+        except Exception:
+            pass
+        try:
+            from unified_alerts.review_registry import get_review_registry
+            out["review_band"] = get_review_registry().snapshot()
+        except Exception:
+            pass
+        try:
+            _bws = getattr(self.db, "bg_write_stats", None)
+            if _bws is not None:
+                out["bg_writes"] = _bws()
+        except Exception:
+            pass
+        try:
+            out["flags"] = {
+                k: getattr(CFG, k, None) for k in (
+                    "LATE_EVENTS_ENABLED", "LATE_EVENT_MAX_AGE_SECONDS", "SENDER_COOLDOWN_ENABLED",
+                    "REVIEW_TO_SUPERVISORS", "CAPTURE_EDITED_ENABLED", "UPDATE_STATE_PERSIST",
+                    "BACKFILL_ON_BOOT", "ANTISPAM_IGNORE_TTL_DAYS", "MAX_MESSAGE_LENGTH",
+                    "QUEUE_ADMISSION_MAX")
+            }
+            per_acc = {}
+            for m in getattr(self, "monitors", []) or []:
+                st = getattr(m, "_stats", {}) or {}
+                per_acc[str(m.account.get("name", "?"))] = {
+                    k: st.get(k, 0) for k in (
+                        "update_states_restored", "update_state_saved", "backfill_messages",
+                        "late_captured", "edited_seen", "cooldown_suppressed")
+                }
+            out["accounts"] = per_acc
+        except Exception:
+            pass
+        return out
+
     def fast_dispatch(self, event_data: Dict[str, Any], priority: int = 8) -> bool:
         """تسليم حدث نصي طازج للمعالجة الفورية في الذاكرة.
 
@@ -1794,6 +1841,7 @@ class EnhancedTelegramBot:
             # v19.2.0: تفصيل زمن خط التنبيه بالمراحل + المسار السريع
             "alert_stages": stage_latency.snapshot(),
             "fast_lane": self.fast_lane_stats(),
+            "capture_engine": self._capture_engine_snapshot(),
             "db_migration": {k: v for k, v in (getattr(self, "_db_migration", None) or {}).items()
                              if k in ("active", "reason")},
             "dedup": get_dedup_snapshot(),

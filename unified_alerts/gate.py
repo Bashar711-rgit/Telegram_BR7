@@ -115,6 +115,34 @@ class UnifiedAlertGate:
         return min(val, _MAX_AGE_LIMIT)
 
     @staticmethod
+    def _late_max_age_seconds() -> int:
+        """v19.4.0: سقف «الحدث المتأخر» — 0 = معطّل (السلوك القديم: إسقاط).
+
+        الحدث الذي تجاوز حد الحداثة/انتظار الطابور لكنه ضمن هذا السقف لا
+        يُسقط بعد الآن: يمر موسوماً `_late=True` (عدّاد late_*) كي لا تضيع
+        الطلبات بعد إعادة التشغيل أو الانقطاع أو تشبع الطابور.
+        """
+        try:
+            from config import CFG
+
+            if not bool(getattr(CFG, "LATE_EVENTS_ENABLED", False)):
+                return 0
+            val = int(getattr(CFG, "LATE_EVENT_MAX_AGE_SECONDS", 21600) or 0)
+        except Exception:
+            return 0
+        if val <= 0:
+            return 0
+        return min(val, _MAX_AGE_LIMIT)
+
+    @staticmethod
+    def _mark_late(data: Dict[str, Any], stats: Any, key: str) -> None:
+        try:
+            data["_late"] = True
+        except Exception:
+            pass
+        stats.inc(key)
+
+    @staticmethod
     def _queue_wait_limit_seconds() -> int:
         """سقف انتظار الطابور للأحداث الطازجة عند الوصول (v15.4.1).
 
@@ -182,6 +210,18 @@ class UnifiedAlertGate:
                     stats.inc("age_missing_ts")
                     return GateDecision(allowed=True, reason="no_timestamp")
                 if cap_age > limit + _BOUNDARY_GRACE_SECONDS:
+                    _late_max = self._late_max_age_seconds()
+                    if _late_max and cap_age <= _late_max + _BOUNDARY_GRACE_SECONDS:
+                        self._mark_late(data, stats, "late_capture")
+                        try:
+                            data["_fresh_at_capture"] = True
+                        except Exception:
+                            pass
+                        return GateDecision(
+                            allowed=True,
+                            reason="late_by_arrival",
+                            meta={"age_seconds": int(cap_age), "limit_seconds": _late_max},
+                        )
                     stats.inc("stale_dropped_capture")
                     return GateDecision(
                         allowed=False,
@@ -225,6 +265,15 @@ class UnifiedAlertGate:
                     return GateDecision(allowed=True, reason="fresh_by_arrival")
                 waited = time.time() - cap_ts
                 if waited > wait_limit + _BOUNDARY_GRACE_SECONDS:
+                    _late_max = self._late_max_age_seconds()
+                    if _late_max and waited <= _late_max + _BOUNDARY_GRACE_SECONDS:
+                        if not data.get("_late"):
+                            self._mark_late(data, stats, "late_queue_wait")
+                        return GateDecision(
+                            allowed=True,
+                            reason="late_queue_wait",
+                            meta={"age_seconds": int(waited), "limit_seconds": _late_max},
+                        )
                     stats.inc("stale_dropped_queue_wait")
                     return GateDecision(
                         allowed=False,
@@ -261,6 +310,15 @@ class UnifiedAlertGate:
                 return GateDecision(allowed=True, reason="no_timestamp")
 
             if age > limit + _BOUNDARY_GRACE_SECONDS:
+                _late_max = self._late_max_age_seconds()
+                if _late_max and age <= _late_max + _BOUNDARY_GRACE_SECONDS:
+                    if not data.get("_late"):
+                        self._mark_late(data, stats, f"late_{stage}")
+                    return GateDecision(
+                        allowed=True,
+                        reason="late_event",
+                        meta={"age_seconds": int(age), "limit_seconds": _late_max},
+                    )
                 key = (
                     "stale_dropped_pipeline"
                     if stage == "pipeline"
@@ -295,6 +353,7 @@ class UnifiedAlertGate:
             snap = {
                 "max_event_age_seconds": self._age_limit_seconds(),
                 "max_queue_wait_seconds": self._queue_wait_limit_seconds(),
+                "late_event_max_age_seconds": self._late_max_age_seconds(),
                 "freshness_semantics": "arrival_v15_5_0",
                 "age_missing_ts_pass": True,
                 # ══ v15.6.0: السقف التكيفي الحي ══

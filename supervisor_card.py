@@ -91,6 +91,7 @@ ACT_EXPORT = "xj"         # 📤 تصدير JSON بلا بيانات حساسة
 ACT_CANNED = "xc"         # 📨 ردود جاهزة (تأكيد قبل الإرسال)
 ACT_CANNED_GO = "xcg"     # إرسال الرد الجاهز بعد التأكيد
 ACT_BACK = "back"         # رجوع للصفوف الرئيسية
+ACT_PROMOTE = "pm"        # 📤 إرسال للأعضاء (بطاقات حزام المراجعة MEDIUM — v19.4.0)
 
 PREFIX = "sv_"
 _MAX_CB = 64  # حد تيليجرام لcallback_data

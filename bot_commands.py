@@ -373,7 +373,7 @@ def _cfg(name: str, default: Any = None) -> Any:
 
 
 def _bot_version() -> str:
-    return str(_cfg("BOT_VERSION", "19.3.0"))  # v19.3.0: مواءمة الاحتياطي
+    return str(_cfg("BOT_VERSION", "19.4.0"))  # v19.4.0: مواءمة الاحتياطي
 
 
 def _monitors(ctx: CommandContext) -> List[Any]:
@@ -1252,6 +1252,25 @@ class CommandRouter:
             if rel:
                 lines.append("\n<b>بوابة الموحدة:</b>")
                 lines.extend(f"• {esc(k)}: {v}" for k, v in sorted(rel.items()))
+        except Exception:
+            pass
+        # v19.4.0: سجل القرارات — لكل رفض مرحلته وسببه (/filterstatus رفض)
+        try:
+            from unified_alerts.decision_trace import get_decision_trace
+            tr = get_decision_trace()
+            counts = sorted(tr.counts().items(), key=lambda kv: -kv[1])[:15]
+            if counts:
+                lines.append("\n<b>أسباب الرفض/الكتم (منذ الإقلاع):</b>")
+                lines.extend(f"• {esc(k)}: {v}" for k, v in counts)
+            if arg_token(args).lower() in ("رفض", "rejections", "r"):
+                recent = tr.recent(limit=12)
+                if recent:
+                    lines.append("\n<b>آخر القرارات:</b>")
+                    for e in reversed(recent):
+                        lines.append(
+                            f"• [{esc(e.get('stage'))}:{esc(e.get('reason'))}] "
+                            f"«{esc(str(e.get('text') or '')[:60])}»"
+                            + (" ⏱متأخر" if e.get("late") else ""))
         except Exception:
             pass
         return "\n".join(lines)

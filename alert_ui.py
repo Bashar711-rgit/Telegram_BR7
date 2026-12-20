@@ -1111,6 +1111,34 @@ class AlertBotClient:
             def _rows(t: Dict[str, Any], menu: str = ""):
                 return supervisor_card.supervisor_rows(t, menu=menu, links=links)
 
+            # ── v19.4.0: ترقية بطاقة حزام المراجعة إلى قناة الأعضاء ──
+            if action == getattr(supervisor_card, "ACT_PROMOTE", "pm"):
+                from unified_alerts.review_registry import get_review_registry
+                _mh = str(task.get("msg_hash") or "")
+                _fn = get_review_registry().pop(_mh) if _mh else None
+                if _fn is None:
+                    _gus().inc("supervisor_cb_ok")
+                    await event.answer(
+                        "⏳ انتهت صلاحية الترقية أو أُرسل الطلب مسبقاً — "
+                        "يمكنك مراسلة المرسل مباشرة من البطاقة", alert=True)
+                    return
+                try:
+                    _ok_pm = bool(await _fn())
+                except Exception as _pm_e:
+                    _ok_pm = False
+                    logger.warning(f"review promote failed: {type(_pm_e).__name__}: {_pm_e}")
+                try:
+                    await db.record_supervisor_event(
+                        tid, "promote", actor=actor, actor_id=actor_id,
+                        detail="ok" if _ok_pm else "failed")
+                except Exception:
+                    pass
+                _gus().inc("supervisor_cb_ok" if _ok_pm else "supervisor_cb_errors")
+                await event.answer(
+                    "📤 أُرسل الطلب لقناة الأعضاء" if _ok_pm
+                    else "تعذر الإرسال (مكرر/مشابه أو خطأ مؤقت)", alert=True)
+                return
+
             # ── زر الحالة: منبثق صادق بلا تغيير ──
             if action == supervisor_card.ACT_STATE:
                 _gus().inc("supervisor_cb_ok")
