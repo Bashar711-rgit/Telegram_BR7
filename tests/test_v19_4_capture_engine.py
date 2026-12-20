@@ -385,3 +385,67 @@ async def test_queue_newest_first_within_priority(db, cfg_set):
     rows = await db.pop_batch_from_queue(5)
     ids = [r["_queue_id"] for r in rows]
     assert ids == [old, low]
+
+
+class _StubDB:
+    def __init__(self, allowed_sender=False):
+        self.allowed_sender = allowed_sender
+
+    async def is_feature_enabled(self, key):
+        return key == "allowlist"
+
+    async def is_sender_allowed(self, sid):
+        return self.allowed_sender
+
+    async def is_chat_allowed(self, cid):
+        return False
+
+    async def apply_rules(self, *a, **k):
+        return None
+
+
+def _pre_mon(db):
+    import monitors
+    from filter_engine import EnhancedFilter
+
+    mon = monitors.EnhancedAccountMonitor.__new__(monitors.EnhancedAccountMonitor)
+    mon.filter = EnhancedFilter()
+    mon.db = db
+    mon.account = {"name": "t"}
+    stats = {}
+
+    async def _inc(name, n=1):
+        stats[name] = stats.get(name, 0) + n
+
+    mon._inc_stat = _inc
+    return mon, stats
+
+
+async def test_pre_analyze_rejects_non_request(cfg_set):
+    cfg_set("PRE_ANALYZE_AT_CAPTURE", True)
+    cfg_set("ALLOWLIST_ENABLED", True)
+    mon, stats = _pre_mon(_StubDB())
+    ev = {"has_text": True, "text": "عرض خاص على الجوالات اليوم فقط", "sender_id": 5, "chat_id": -100}
+    assert await mon._pre_analyze_reject(ev) is True
+    assert stats.get("pre_analyze_rejected") == 1
+
+
+async def test_pre_analyze_keeps_request(cfg_set):
+    cfg_set("PRE_ANALYZE_AT_CAPTURE", True)
+    mon, _ = _pre_mon(_StubDB())
+    ev = {"has_text": True, "text": "ابي احد يساعدني بإنتاج فيديو باستخدام ai", "sender_id": 5, "chat_id": -100}
+    assert await mon._pre_analyze_reject(ev) is False
+    ev2 = {"has_text": True, "text": "ابغى احد يسوي لي ملف إنجاز المديرة", "sender_id": 5, "chat_id": -100}
+    assert await mon._pre_analyze_reject(ev2) is False
+    assert ev2["_pre_decision"] in ("accept", "review")
+
+
+async def test_pre_analyze_respects_allowlist_and_flag(cfg_set):
+    cfg_set("PRE_ANALYZE_AT_CAPTURE", True)
+    cfg_set("ALLOWLIST_ENABLED", True)
+    mon, _ = _pre_mon(_StubDB(allowed_sender=True))
+    ev = {"has_text": True, "text": "عرض خاص على الجوالات اليوم فقط", "sender_id": 5, "chat_id": -100}
+    assert await mon._pre_analyze_reject(ev) is False  # مسموح ⇒ للمسار الكامل
+    cfg_set("PRE_ANALYZE_AT_CAPTURE", False)
+    mon2, _ = _pre_mon(_StubDB())
+    assert await mon2._pre_analyze_reject(dict(ev)) is False

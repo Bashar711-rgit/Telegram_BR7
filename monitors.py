@@ -2243,6 +2243,21 @@ class EnhancedAccountMonitor:
                     return
             except Exception as _er_err:
                 logger.debug(f"early reject skipped [{self.account['name']}]: {type(_er_err).__name__}")
+            # ══ v19.5.0: تحليل كامل لحظة الالتقاط (طلب المالك: التنبيه ≤ 5 ثوانٍ) ══
+            # قياس حي: ~1100 رسالة/13 دقيقة دخلت المسار الثقيل (4–6 رحلات DB
+            # لكل منها) ليخرج منها ~10 تنبيهات فقط — غير الطلبات كانت تخنق مجمع
+            # DB فيتأخر الطلب الحقيقي دقائق. المحلل نفسه (ذاكرة، ~1.3ms) يحكم
+            # هنا: ignore ⇒ لا طابور ولا DB إطلاقاً؛ accept/review ⇒ يمضي فوراً.
+            # لا يُسقط ما قد يرقّيه المسار الكامل: قائمة السماح وقواعد allow
+            # (كلاهما مخزّن بالذاكرة) تُفحص قبل الرفض.
+            try:
+                if await self._pre_analyze_reject(event_data):
+                    processing_time = (time.perf_counter() - start_time) * 1000
+                    await self._update_avg_time(processing_time)
+                    await self._inc_stat("messages_processed")
+                    return
+            except Exception as _pa_err:
+                logger.debug(f"pre-analyze skipped [{self.account['name']}]: {type(_pa_err).__name__}")
             # ══ v15.5.0: صمام قبول عند الالتقاط — لا إطعام طابور محكوم عليه ══
             # عمق الطابور ≥ QUEUE_ADMISSION_MAX → الرسالة لن تُعالج ضمن
             # سقف انتظار 600s أبداً (المعدل التاريخي أثبت ذلك: 15266
@@ -2536,6 +2551,55 @@ class EnhancedAccountMonitor:
             await self._ingest_event(event, source="edited")
         except Exception as e:
             logger.debug(f"edited handler [{self.account['name']}]: {type(e).__name__}: {e}")
+
+    async def _pre_analyze_reject(self, event_data: Dict[str, Any]) -> bool:
+        """v19.5.0: True = الرسالة ليست طلباً بحكم المحلل الكامل ⇒ تُسقط عند الالتقاط.
+
+        فشل-آمن: أي خطأ/غموض ⇒ False (تمضي للمسار الكامل كما كانت).
+        """
+        if not bool(getattr(CFG, "PRE_ANALYZE_AT_CAPTURE", True)):
+            return False
+        if not event_data.get("has_text") or event_data.get("has_media"):
+            return False
+        if _DASH.ops.filtering_paused:
+            return False
+        text = event_data.get("text") or ""
+        from unified_alerts.filter_policy import FilterPolicy as _FP
+        _v = _FP.check(text)
+        if not _v.ok:
+            _dtrace("capture", "pre_length", event_data, ring=False)
+            await self._inc_stat("length_rejected")
+            return True
+        analysis = await self.filter.analyze(_v.stripped_text)
+        decision = (analysis or {}).get("decision", "ignore")
+        if decision != "ignore":
+            event_data["_pre_decision"] = decision
+            return False
+        sender_id = event_data.get("sender_id", 0)
+        chat_id = event_data.get("chat_id", 0)
+        try:
+            if CFG.ALLOWLIST_ENABLED and await self.db.is_feature_enabled("allowlist"):
+                if await self.db.is_sender_allowed(sender_id) or await self.db.is_chat_allowed(chat_id):
+                    return False
+            if CFG.RULE_ENGINE_ENABLED and await self.db.is_feature_enabled("rule_engine"):
+                _rr = await self.db.apply_rules(_v.stripped_text, source_chat_id=chat_id,
+                                                sender_id=sender_id,
+                                                confidence=analysis.get("confidence", 0.0))
+                if _rr is not None and _rr.get("action") == "allow":
+                    return False
+        except Exception:
+            return False
+        # antispam يرصد كل الرسائل (كشف التكرار عبر المجموعات) — خلفياً
+        if CFG.ANTISPAM_ENABLED:
+            try:
+                spawn_bg(get_antispam().observe(sender_id, chat_id, _v.stripped_text,
+                                                ts=event_data.get("timestamp")),
+                         name="aspam_observe_pre")
+            except Exception:
+                pass
+        await self._inc_stat("pre_analyze_rejected")
+        _dtrace("capture", f"pre_ignore:{analysis.get('reason') or 'no_keyword'}", event_data, ring=False)
+        return True
 
     async def _early_fast_reject(self, event_data: Dict[str, Any]) -> bool:
         """v19.0.0: True إذا كانت الرسالة مرفوضة حتماً قبل دخول الطابور.

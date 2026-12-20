@@ -177,8 +177,8 @@ services:
       # صمام قبول الالتقاط: فوق 400 صف → الحدث الجديد يسقط فوراً عند
       # الالتقاط (بلا صف DB بلا ذاكرة) — يمنع انفجار 456MB وحلقة الإسقاط
       # الشاملة. 0 = معطّل.
-      - key: QUEUE_ADMISSION_MAX   # v19.4.0: 400 → 2000 (أسقط 23,518 رسالة/19.5h حياً)
-        value: "2000"
+      - key: QUEUE_ADMISSION_MAX   # v19.4.0 fix: التنبيه بعد دقيقة بلا فائدة — طابور صغير + الأحدث أولاً
+        value: "300"
 
       # تخفيف حمل تلقائي (drain mode): عمق ≥ 200 → fuzzy OFF + إثراء
       # المرسل عبر تيليجرام متوقف مؤقتاً؛ التعافي تحت 100 تلقائياً.
@@ -241,7 +241,7 @@ services:
       # v15.4.1: سقف انتظار الطابور للأحداث الطازجة عند الوصول —
       # ما وصل طازجاً لا يُرمى بسبب تأخر المعالجة؛ يُهجر فقط بعد 600s
       - key: MAX_QUEUE_WAIT_SECONDS
-        value: "600"
+        value: "60"
 
       - key: STATS_INTERVAL
         value: "3600"
@@ -829,13 +829,13 @@ services:
       - key: EARLY_FAST_REJECT_ENABLED  # رفض FastGate المبكر قبل طابور DB
         value: "true"
       # ── v19.2.0: التنبيه اللحظي ─────────────────────────────────────
-      - key: FAST_LANE_ENABLED  # معالجة فورية من الذاكرة — فعّلها بعد نقل DB إلى أوهايو
-        value: "false"
+      - key: FAST_LANE_ENABLED  # v19.4.0 fix: مفعّل — التحليل عند الالتقاط خفّض حمل DB
+        value: "true"
       - key: FAST_LANE_WORKERS
         value: "8"
       # ── v19.4.0: محرك الالتقاط الموثوق (REQUEST_CAPTURE_ENGINE_AUDIT) ──
-      - key: LATE_EVENTS_ENABLED          # المتأخر يمر موسوماً بدل الإسقاط
-        value: "true"
+      - key: LATE_EVENTS_ENABLED          # معطّل: هدف المالك ≤5 ثوانٍ، المتأخر بلا فائدة
+        value: "false"
       - key: LATE_EVENT_MAX_AGE_SECONDS   # سقف التأخر (6 ساعات)
         value: "21600"
       - key: SENDER_COOLDOWN_ENABLED      # التهدئة 10s/مرسل → dedup المحتوى + التشابه
@@ -846,10 +846,16 @@ services:
         value: "true"
       - key: UPDATE_STATE_PERSIST         # حفظ pts/qts — catch_up بعد إعادة التشغيل
         value: "true"
-      - key: BACKFILL_ON_BOOT             # استرجاع السجل المحدود عند الإقلاع
-        value: "true"
+      - key: BACKFILL_ON_BOOT             # معطّل: السجل الفائت بعد إعادة التشغيل متأخر بطبيعته
+        value: "false"
       - key: ANTISPAM_IGNORE_TTL_DAYS     # التجاهل التلقائي 7 أيام بدل الدائم
         value: "7"
+      - key: PRE_ANALYZE_AT_CAPTURE       # التحليل الكامل لحظة الالتقاط — غير الطلبات لا تلمس DB
+        value: "true"
+      - key: BG_DB_WRITE_CONCURRENCY      # كتابات خلفية لا تزاحم مسار التنبيه
+        value: "1"
+      - key: BG_WRITE_MAX_PENDING
+        value: "300"
       - key: ANTISPAM_CONFIRM_SPAM_INDICATOR_REQUIRED  # لا تأكيد سبام بلا مؤشر
         value: "true"
       # ── v19.3.0: نقل القاعدة إلى Supabase أوهايو ─────────────────────
