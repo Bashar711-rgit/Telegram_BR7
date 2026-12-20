@@ -361,3 +361,27 @@ def test_dashboard_custom_keywords_get_new_base_terms():
     out["academic_objects"]["a"]["terms"].remove("y")
     again = merge_base_keywords(out, base)
     assert "y" not in again["academic_objects"]["a"]["terms"]
+
+
+async def test_app_setting_long_value_not_truncated(db):
+    big = json.dumps({"v": 1, "states": {str(i): [i, 0, 0.0, 0] for i in range(800)}})
+    assert len(big) > 4000
+    assert await db.set_app_setting("tg_state:t", big, max_len=400_000)
+    raw = await db.get_app_setting("tg_state:t")
+    assert json.loads(raw)["states"]["799"][0] == 799
+    # الافتراضي باقٍ 4000 للإعدادات العادية
+    assert await db.set_app_setting("plain", "x" * 5000)
+    assert len(await db.get_app_setting("plain")) == 4000
+
+
+async def test_queue_newest_first_within_priority(db, cfg_set):
+    cfg_set("QUEUE_NEWEST_FIRST", True)
+    old = await db.add_to_queue({"chat_id": -1, "message_id": 1, "text": "old"}, priority=8)
+    await asyncio.sleep(1.1)
+    new = await db.add_to_queue({"chat_id": -1, "message_id": 2, "text": "new"}, priority=8)
+    low = await db.add_to_queue({"chat_id": -1, "message_id": 3, "text": "recovered"}, priority=6)
+    rows = await db.pop_batch_from_queue(1)
+    assert rows and rows[0]["_queue_id"] == new
+    rows = await db.pop_batch_from_queue(5)
+    ids = [r["_queue_id"] for r in rows]
+    assert ids == [old, low]

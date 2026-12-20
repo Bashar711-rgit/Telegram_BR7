@@ -2142,6 +2142,14 @@ class EnhancedDatabase(LinkAccessMixin):
         (at-least-once كما سابقاً تماماً).
         """
         out: list = []
+        # v19.4.1: الأحدث أولاً داخل نفس الأولوية (QUEUE_NEWEST_FIRST) — تحت
+        # الضغط كان الطلب الجديد ينتظر خلف ~2000 رسالة (34 دقيقة). الآن يُعالج
+        # فوراً، والتراكم يُصرّف عند توفر سعة ضمن نافذة الحدث المتأخر.
+        try:
+            from config import CFG as _QCFG
+            _qdir = "DESC" if bool(getattr(_QCFG, "QUEUE_NEWEST_FIRST", True)) else "ASC"
+        except Exception:
+            _qdir = "DESC"
         try:
             try:
                 limit = max(1, min(int(limit), 64))
@@ -2153,7 +2161,7 @@ class EnhancedDatabase(LinkAccessMixin):
                     cursor = await self._sqlite_conn.execute(
                         "SELECT id, event_data FROM processing_queue "
                         "WHERE status IS NULL OR status != 'in_flight' "
-                        "ORDER BY priority DESC, created_at ASC LIMIT ?",
+                        "ORDER BY priority DESC, created_at " + _qdir + " LIMIT ?",
                         (limit,),
                     )
                     rows = await cursor.fetchall()
@@ -2178,7 +2186,7 @@ class EnhancedDatabase(LinkAccessMixin):
                         "WITH picked AS ("
                         "  SELECT id FROM processing_queue "
                         "  WHERE (status IS NULL OR status <> 'in_flight') "
-                        "  ORDER BY priority DESC, created_at ASC "
+                        "  ORDER BY priority DESC, created_at " + _qdir + " "
                         "  LIMIT $1 FOR UPDATE SKIP LOCKED"
                         ") "
                         "UPDATE processing_queue q SET status = 'in_flight', "
@@ -7213,8 +7221,12 @@ class EnhancedDatabase(LinkAccessMixin):
         except Exception:
             return None
 
-    async def set_app_setting(self, key: str, value: str) -> bool:
-        """كتابة إعداد عام (app_settings القائم) — upsert idempotent."""
+    async def set_app_setting(self, key: str, value: str, *, max_len: int = 4000) -> bool:
+        """كتابة إعداد عام (app_settings القائم) — upsert idempotent.
+
+        v19.4.1: max_len — القيم البنيوية (لقطة حالة التحديثات/مؤشرات المحادثات)
+        كانت تُقص عند 4000 حرف فتفسد JSON ولا تُقرأ بعد الإقلاع.
+        """
         k = str(key or "").strip()
         if not k:
             return False
@@ -7222,7 +7234,7 @@ class EnhancedDatabase(LinkAccessMixin):
             await self._execute(
                 "INSERT INTO app_settings (key, value) VALUES (?, ?) "
                 "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                (k[:120], str(value or "")[:4000]),
+                (k[:120], str(value or "")[: max(1, int(max_len))]),
             )
             await self._commit()
             return True

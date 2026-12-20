@@ -684,6 +684,8 @@ class _ConfigData:
     # ══ v19.4.0 محرك الالتقاط الموثوق (REQUEST_CAPTURE_ENGINE_AUDIT) ══
     # الأحداث المتأخرة (بعد انقطاع/إعادة تشغيل/تشبع) تمر موسومة بدل الإسقاط
     LATE_EVENTS_ENABLED: bool
+    QUEUE_NEWEST_FIRST: bool
+    QUEUE_RECOVERED_PRIORITY: int
     LATE_EVENT_MAX_AGE_SECONDS: int
     # تهدئة 10s لكل مرسل (false = يُعتمد على dedup المحتوى + بوابة التشابه)
     SENDER_COOLDOWN_ENABLED: bool
@@ -1377,6 +1379,8 @@ class Config:
             FAST_LANE_MAX=max(50, SecretManager.get_int("FAST_LANE_MAX", 500, required=False)),
             INSTANT_LABEL_SYNC=SecretManager.get_bool("INSTANT_LABEL_SYNC", True),
             LATE_EVENTS_ENABLED=SecretManager.get_bool("LATE_EVENTS_ENABLED", False),
+            QUEUE_NEWEST_FIRST=SecretManager.get_bool("QUEUE_NEWEST_FIRST", True),
+            QUEUE_RECOVERED_PRIORITY=SecretManager.get_int("QUEUE_RECOVERED_PRIORITY", 6, required=False),
             LATE_EVENT_MAX_AGE_SECONDS=max(0, SecretManager.get_int("LATE_EVENT_MAX_AGE_SECONDS", 21600, required=False)),
             SENDER_COOLDOWN_ENABLED=SecretManager.get_bool("SENDER_COOLDOWN_ENABLED", True),
             BG_WRITE_MAX_PENDING=max(50, SecretManager.get_int("BG_WRITE_MAX_PENDING", 2000, required=False)),

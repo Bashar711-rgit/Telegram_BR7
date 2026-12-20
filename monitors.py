@@ -2287,6 +2287,9 @@ class EnhancedAccountMonitor:
             # priority DESC تلتقطه فوراً بدل أن يموت انتظاراً خلف تراكم
             # محكوم عليه. القديم المتبقي تنظيفه دوريّ بلا خسارة (v15.4.1).
             priority = int(getattr(CFG, "QUEUE_FRESH_PRIORITY", 8) or 8) if event_data.get("has_text") else 3
+            # v19.4.1: المسترد (سحب الإقلاع/المعدّل/المتأخر) أدنى من الحي كي لا يؤخره
+            if event_data.get("has_text") and (event_data.get("_source") or event_data.get("_late")):
+                priority = min(priority, int(getattr(CFG, "QUEUE_RECOVERED_PRIORITY", 6) or 6))
             # ══ v19.2.0: المسار السريع — معالجة فورية من الذاكرة ══
             # النص الطازج يُسلَّم لعمال المسار السريع في اللحظة نفسها
             # (الحفظ الدائم يجري بالتوازي كصف in_flight). أي تعذر
@@ -2423,12 +2426,12 @@ class EnhancedAccountMonitor:
                 pass
             snap = exp()
             if snap.get("states"):
-                if await self.db.set_app_setting(app_setting_key(name), dumps_snapshot(snap)):
+                if await self.db.set_app_setting(app_setting_key(name), dumps_snapshot(snap), max_len=400_000):
                     sess.br7_dirty = False
                     self._stats["update_state_saved"] = self._stats.get("update_state_saved", 0) + 1
         if self._cursors_dirty and bool(getattr(CFG, "BACKFILL_ON_BOOT", False)):
-            payload = {str(k): [int(v[0]), float(v[1])] for k, v in list(self._chat_cursors.items())[-500:]}
-            if await self.db.set_app_setting(cursor_setting_key(name), json.dumps(payload)):
+            payload = {str(k): [int(v[0]), int(v[1])] for k, v in list(self._chat_cursors.items())[-500:]}
+            if await self.db.set_app_setting(cursor_setting_key(name), json.dumps(payload, separators=(",", ":")), max_len=200_000):
                 self._cursors_dirty = False
 
     def _note_cursor(self, chat_id: Any, message_id: Any, ts: Any) -> None:
@@ -2456,7 +2459,12 @@ class EnhancedAccountMonitor:
             await asyncio.sleep(5)
             from session_state import cursor_setting_key
             raw = await self.db.get_app_setting(cursor_setting_key(name))
-            cursors = json.loads(raw) if raw else {}
+            try:
+                cursors = json.loads(raw) if raw else {}
+            except ValueError:
+                cursors = {}  # v19.4.1: قيمة قديمة مقصوصة (حد 4000) — تُستبدل في الحفظ التالي
+            if not isinstance(cursors, dict):
+                cursors = {}
             if not isinstance(cursors, dict) or not cursors:
                 return
             max_age = int(getattr(CFG, "BACKFILL_MAX_AGE_SECONDS", 10800) or 10800)

@@ -29,7 +29,7 @@ from telethon.tl import types
 
 SNAPSHOT_VERSION = 1
 # أقصى عدد كيانات قنوات محفوظة (حماية حجم الإعداد)
-_MAX_ENTITIES = 3000
+_MAX_ENTITIES = 1500
 
 
 def app_setting_key(account_name: str) -> str:
