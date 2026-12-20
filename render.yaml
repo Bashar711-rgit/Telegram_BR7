@@ -856,6 +856,17 @@ services:
         value: "1"
       - key: BG_WRITE_MAX_PENDING
         value: "300"
+      # ── سقوف الإثراء الاختياري — هدف المالك ≤5 ثوانٍ (التنبيه لا ينتظرها) ──
+      - key: ALERT_FACTS_WAIT_S
+        value: "0.1"
+      - key: ALERT_NAV_TIMEOUT_S
+        value: "0.25"
+      - key: CHAT_INFO_TIMEOUT_S
+        value: "0.8"
+      - key: PIPELINE_ENRICH_TIMEOUT_S
+        value: "0.4"
+      - key: PIPELINE_ENRICH_DB_TIMEOUT_S
+        value: "0.3"
       - key: ANTISPAM_CONFIRM_SPAM_INDICATOR_REQUIRED  # لا تأكيد سبام بلا مؤشر
         value: "true"
       # ── v19.3.0: نقل القاعدة إلى Supabase أوهايو ─────────────────────
@@ -867,7 +878,7 @@ services:
       - key: INSTANT_LABEL_SYNC  # قوسا التصنيف على بطاقة الأعضاء فور ضغط المشرف
         value: "true"
       - key: REALTIME_SENDER_RESOLVE_TIMEOUT_S  # سقف حل هوية المرسل على مسار الإرسال
-        value: "1.2"
+        value: "0.5"
       # ── v19.1.0 ──────────────────────────────────────────────────
       - key: RELOGIN_REMINDER_ENABLED   # تذكير تيليجرام بالحسابات المتوقفة
         value: "true"

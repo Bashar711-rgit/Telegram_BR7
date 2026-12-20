@@ -902,7 +902,7 @@ class StageLatency:
 
     ORDER = ("capture", "dispatch", "pipeline", "validated", "analyzed",
              "send_start", "facts", "resolved", "claimed", "chat_info",
-             "nav", "built", "wire_sent")
+             "nav", "built", "tg_ok", "wire_sent")
 
     def __init__(self, maxlen: int = 300) -> None:
         self._rows: "deque[Dict[str, float]]" = deque(maxlen=maxlen)
@@ -924,6 +924,15 @@ class StageLatency:
             first = min(float(v) for v in marks.values())
             last = max(float(v) for v in marks.values())
             row["total"] = round((last - first) * 1000.0, 1)
+            # v19.5.0: المعيار الذي يراه المالك — من ختم الرسالة الأصلي في
+            # تيليجرام حتى قبول تيليجرام لبطاقة التنبيه (ختم الرسالة بدقة ثانية).
+            try:
+                _tg = marks.get("tg_ok")
+                _md = float(data.get("msg_date_ts") or 0)
+                if _tg is not None and _md > 0:
+                    row["e2e_msg_to_alert"] = round((float(_tg) - _md) * 1000.0, 1)
+            except Exception:
+                pass
             self._rows.append(row)
             return row
         except Exception:
@@ -1689,19 +1698,36 @@ class EnhancedAccountMonitor:
         if entity is None:
             neg_cached = self._entity_negative_cache.get(cache_key)
             if neg_cached is None:
+                # v19.5.0: سقف قابل للضبط (CHAT_INFO_TIMEOUT_S، افتراضي 15s كما
+                # كان). تجاوزه لا يحجب التنبيه: يُبنى بالروابط الاحتياطية ويكمل
+                # الحل خلفياً ليملأ الكاش للتنبيه التالي من نفس المحادثة.
                 try:
-                    entity = await asyncio.wait_for(
-                        self._entity_cb.call(
-                            lambda: resolve_chat_entity(
-                                client,
-                                {"chat_id": chat_id, "chat_access_hash": chat_access_hash, "username": chat_username},
-                            )
-                        ),
-                        timeout=15.0,
+                    _ci_to = float(getattr(CFG, "CHAT_INFO_TIMEOUT_S", 15.0) or 15.0)
+                except Exception:
+                    _ci_to = 15.0
+                _ci_task = asyncio.ensure_future(self._entity_cb.call(
+                    lambda: resolve_chat_entity(
+                        client,
+                        {"chat_id": chat_id, "chat_access_hash": chat_access_hash, "username": chat_username},
                     )
+                ))
+                _ci_timed_out = False
+                try:
+                    entity = await asyncio.wait_for(asyncio.shield(_ci_task), timeout=_ci_to)
                 except asyncio.TimeoutError:
-                    logger.warning(f"Entity resolution timed out after 15s [{self.account['name']}] chat={chat_id}")
+                    _ci_timed_out = True
+                    logger.info(f"Entity resolution exceeded {_ci_to:.1f}s [{self.account['name']}] chat={chat_id} — alert built with fallback links; resolving in background")
                     entity = None
+
+                    async def _ci_finish(_t=_ci_task, _k=cache_key):
+                        try:
+                            _e = await asyncio.wait_for(_t, timeout=15.0)
+                            if _e is not None:
+                                async with self._cache_lock:
+                                    self._entity_cache[_k] = _e
+                        except Exception:
+                            pass
+                    spawn_bg(_ci_finish(), name="chat_info_bg")
                 except CircuitBreakerOpen as e:
                     logger.debug(f"Entity resolution circuit open [{self.account['name']}]: {e}")
                     entity = None
@@ -1713,7 +1739,7 @@ class EnhancedAccountMonitor:
                     entity = None
                 if entity is not None:
                     async with self._cache_lock: self._entity_cache[cache_key] = entity
-                else:
+                elif not _ci_timed_out:
                     self._entity_negative_cache[cache_key] = True
         if not getattr(CFG, "ALERT_LINK_FIXES_ENABLED", False):
             # ══ المسار القديم حرفياً (الأعلام مطفأة) ══
@@ -3080,8 +3106,20 @@ class EnhancedAccountMonitor:
             except Exception as e:
                 logger.debug(
                     f"deferred sender enrich skipped [{self.account['name']}]: {e}")
+        await self._enrich_sender_from_db_capped(data)
+
+    async def _enrich_sender_from_db_capped(self, data: Dict[str, Any]) -> None:
+        """v19.5.0: قراءة هوية المرسل من DB بسقف (PIPELINE_ENRICH_DB_TIMEOUT_S،
+        0 = بلا سقف) — إثراء عرض فقط، ولا ينتظره التنبيه أكثر من السقف."""
         try:
-            await self._enrich_sender_from_db(data)
+            _cap = float(getattr(CFG, "PIPELINE_ENRICH_DB_TIMEOUT_S", 0) or 0)
+        except Exception:
+            _cap = 0.0
+        try:
+            if _cap > 0:
+                await asyncio.wait_for(self._enrich_sender_from_db(data), timeout=_cap)
+            else:
+                await self._enrich_sender_from_db(data)
         except Exception:
             pass
 
@@ -3897,10 +3935,7 @@ class EnhancedAccountMonitor:
             # v18.8.0: إثراء مقيّد بسقف (كان بلا سقف) + fallback DB كما هو
             await self._enrich_sender_bounded(data, draining=_draining)
         elif data.get("sender_id") and not data.get("sender_username"):
-            try:
-                await self._enrich_sender_from_db(data)
-            except Exception:
-                pass
+            await self._enrich_sender_from_db_capped(data)
         if not await self._validate_event(data): return
         _lat_mark(data, "validated")
         msg_hash, validated_text, is_new = await self._store_message(data)
@@ -5341,6 +5376,10 @@ class EnhancedAccountMonitor:
 
         # ══ (حزمة د): إدراج صف التنبيه قبل الإرسال بحالة PLANNED ══
         # كي يوجد صف لكل تنبيه فاشل (كان الإدراج بعد الإرسال حصراً).
+        # v19.5.0: الإدراج يجري بالتوازي مع الإرسال (رحلة DB ~0.4s كانت قبل
+        # الإرسال مباشرة)، ويُنتظر اكتماله فور عودة الإرسال وقبل أي تحديث
+        # للصف (mark_alert_dispatched/_record_sent_alert) — نفس الترتيب الدائم.
+        _planned_task = None
         if _receipts_on and _spec is not None:
             try:
                 _rec_ml = chat_info.get("msg_link")
@@ -5361,7 +5400,7 @@ class EnhancedAccountMonitor:
                         _rb, ensure_ascii=False, separators=(",", ":"))[:2000]
                 except Exception:
                     pass
-                await self.db.insert_alert_planned(
+                _planned_task = data["_planned_task"] = asyncio.ensure_future(self.db.insert_alert_planned(
                     AlertRecord(
                         message_hash=msg_hash,
                         chat_id=int(chat_id or 0),
@@ -5383,7 +5422,7 @@ class EnhancedAccountMonitor:
                         buttons_json=_rec_buttons_json,
                     ),
                     spec_json=_spec.to_json(),
-                )
+                ))
             except Exception as _pl_err:
                 logger.debug(f"planned insert skipped [{account_name}]: {type(_pl_err).__name__}")
 
@@ -5417,6 +5456,7 @@ class EnhancedAccountMonitor:
                         db=self.db,
                         account_name=account_name,
                     )
+                    await self._await_planned(_planned_task, data)
                     if _receipt_v2.ok:
                         _ok, _method, _reason = True, "bot_delivery", ""
                     elif _receipt_v2.state == _ST_HELD:
@@ -5443,6 +5483,9 @@ class EnhancedAccountMonitor:
                         contact_target=sender_target,
                         context=_ctx,
                     )
+                    await self._await_planned(_planned_task, data)
+                    if _ok:
+                        _lat_mark(data, "tg_ok")
                 if _ok:
                     logger.info(
                         f"🤖 Alert delivered via AlertBot [{account_name}] | "
@@ -5560,6 +5603,7 @@ class EnhancedAccountMonitor:
                 )
 
         async def do_send():
+            await self._await_planned(_planned_task, data)
             last_exc: Optional[Exception] = None
             if sender.get("username"):
                 for idx, c in enumerate(send_clients):
@@ -5689,7 +5733,7 @@ class EnhancedAccountMonitor:
             return sent_msg
 
         def _retry_payload() -> Dict[str, Any]:
-            payload = dict(data)
+            payload = dict(data); payload.pop("_planned_task", None)
             payload["_dlq_kind"] = "alert_resend"
             payload["_dlq_keyword"] = keyword
             payload["_dlq_text"] = text
@@ -5886,6 +5930,19 @@ class EnhancedAccountMonitor:
                 logger.debug(f"reply_fix task crashed: {type(exc).__name__}")
 
         task.add_done_callback(_swallow)
+
+    @staticmethod
+    async def _await_planned(task: Any, data: Optional[Dict[str, Any]] = None) -> None:
+        """v19.5.0: انتظار إدراج صف PLANNED (إن وُجد) — idempotent وفشل-آمن.
+        يُزال المرجع من data (كائن Task لا يُسلسل في DLQ/الطابور)."""
+        if isinstance(data, dict):
+            data.pop("_planned_task", None)
+        if task is None:
+            return
+        try:
+            await asyncio.shield(task)
+        except Exception as e:
+            logger.debug(f"planned insert skipped: {type(e).__name__}")
 
     async def _record_sent_alert(
         self,

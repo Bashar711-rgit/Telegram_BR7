@@ -672,6 +672,8 @@ class _ConfigData:
     # (ضمان الفتح)، وإلا يبقى tg://user عبر MTProto-first + callback.
     REALTIME_SENDER_RESOLVE_ENABLED: bool
     REALTIME_SENDER_RESOLVE_TIMEOUT_S: float
+    ALERT_FACTS_WAIT_S: float
+    ALERT_NAV_TIMEOUT_S: float
     # ══ v19.2.0 المسار السريع في الذاكرة (طلب المالك: تنبيه لحظي) ══
     # FAST_LANE_ENABLED: الالتقاط النصي يُعالج فوراً من الذاكرة بعمال مخصصين
     # والحفظ الدائم (in_flight) بالتوازي. false = المسار القديم حرفياً.
@@ -686,6 +688,8 @@ class _ConfigData:
     LATE_EVENTS_ENABLED: bool
     QUEUE_NEWEST_FIRST: bool
     PRE_ANALYZE_AT_CAPTURE: bool
+    CHAT_INFO_TIMEOUT_S: float
+    PIPELINE_ENRICH_DB_TIMEOUT_S: float
     QUEUE_RECOVERED_PRIORITY: int
     LATE_EVENT_MAX_AGE_SECONDS: int
     # تهدئة 10s لكل مرسل (false = يُعتمد على dedup المحتوى + بوابة التشابه)
@@ -1372,6 +1376,8 @@ class Config:
             # ══ v17.7 الحل اللحظي للهوية (طلب المالك) ══
             REALTIME_SENDER_RESOLVE_ENABLED=SecretManager.get_bool("REALTIME_SENDER_RESOLVE_ENABLED", True),
             REALTIME_SENDER_RESOLVE_TIMEOUT_S=SecretManager.get_float("REALTIME_SENDER_RESOLVE_TIMEOUT_S", 1.2, required=False),
+            ALERT_FACTS_WAIT_S=SecretManager.get_float("ALERT_FACTS_WAIT_S", 0.3, required=False),
+            ALERT_NAV_TIMEOUT_S=SecretManager.get_float("ALERT_NAV_TIMEOUT_S", 0.6, required=False),
             # افتراضي false حتى نقل DB إلى منطقة Render (القياس الحي: مع رحلة
             # DB >1s المسار السريع لا يرفع الإنتاجية).
             FAST_LANE_ENABLED=SecretManager.get_bool("FAST_LANE_ENABLED", False),
@@ -1382,6 +1388,8 @@ class Config:
             LATE_EVENTS_ENABLED=SecretManager.get_bool("LATE_EVENTS_ENABLED", False),
             QUEUE_NEWEST_FIRST=SecretManager.get_bool("QUEUE_NEWEST_FIRST", True),
             PRE_ANALYZE_AT_CAPTURE=SecretManager.get_bool("PRE_ANALYZE_AT_CAPTURE", True),
+            CHAT_INFO_TIMEOUT_S=SecretManager.get_float("CHAT_INFO_TIMEOUT_S", 15.0, required=False),
+            PIPELINE_ENRICH_DB_TIMEOUT_S=SecretManager.get_float("PIPELINE_ENRICH_DB_TIMEOUT_S", 0.0, required=False),
             QUEUE_RECOVERED_PRIORITY=SecretManager.get_int("QUEUE_RECOVERED_PRIORITY", 6, required=False),
             LATE_EVENT_MAX_AGE_SECONDS=max(0, SecretManager.get_int("LATE_EVENT_MAX_AGE_SECONDS", 21600, required=False)),
             SENDER_COOLDOWN_ENABLED=SecretManager.get_bool("SENDER_COOLDOWN_ENABLED", True),

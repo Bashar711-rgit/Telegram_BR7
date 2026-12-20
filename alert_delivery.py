@@ -303,6 +303,20 @@ async def deliver_alert(
             ok, method, reason = await alert_bot.send(data, analysis, **send_kwargs)
         except Exception as e:
             ok, method, reason = False, None, f"{type(e).__name__}: {str(e)[:200]}"
+        # v19.5.0: ختم قبول تيليجرام (قياس e2e) + انتظار صف PLANNED الموازي
+        # قبل أي تسجيل لاحق يمسه.
+        if ok:
+            try:
+                _m = data.setdefault("_lat", {})
+                _m.setdefault("tg_ok", time.time())
+            except Exception:
+                pass
+        _pt = data.get("_planned_task") if isinstance(data, dict) else None
+        if _pt is not None:
+            try:
+                await asyncio.shield(_pt)
+            except Exception:
+                pass
         # ══ v17.6 (المرحلة 3): التعلّم من الإنتاج بعد كل محاولة — فشل-آمن ══
         _v176_cls, _ = classify_send_error(None, reason) if not ok else ("", "")
         try:
