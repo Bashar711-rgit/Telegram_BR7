@@ -17,16 +17,25 @@ assets = {}
 PLAYING, START, OVER = "اللعب", "البداية", "النهاية"
 V_SCORE, V_TIME, V_LIVES = "النقاط", "الوقت", "القلوب"
 V_ANS, V_N1, V_N2, V_STATE, V_SPEED = "الجواب", "العدد الأول", "العدد الثاني", "حالة اللعبة", "السرعة"
+V_H = "نصف الارتفاع"
 B_START, B_NEWQ, B_LAUNCH = "ابدأ اللعب", "سؤال جديد", "أطلق النجوم"
 B_RIGHT, B_WRONG, B_MISSED, B_WIN, B_LOSE = "إجابة صحيحة", "إجابة خاطئة", "فاتتك الإجابة", "فوز", "خسارة"
 SHIP, STAR = "المركبة", "النجمة"
 
-GLOBALS = {V_SCORE: 0, V_TIME: 60, V_LIVES: 3, V_ANS: 0, V_N1: 0, V_N2: 0, V_STATE: START, V_SPEED: 2}
+GLOBALS = {V_SCORE: 0, V_TIME: 60, V_LIVES: 3, V_ANS: 0, V_N1: 0, V_N2: 0, V_STATE: START, V_SPEED: 2, V_H: 180}
 global_ids = {n: f"var_{i}" for i, n in enumerate(GLOBALS)}
 BROADCASTS = [B_START, B_NEWQ, B_LAUNCH, B_RIGHT, B_WRONG, B_MISSED, B_WIN, B_LOSE]
 bc_ids = {n: f"bc_{i}" for i, n in enumerate(BROADCASTS)}
 
 playing = lambda: eq(Var(V_STATE), PLAYING)  # noqa
+H = lambda: Var(V_H)  # noqa  (half of the stage height: 180 in normal Scratch)
+top = lambda d: sub(H(), d)  # noqa  y measured down from the top edge
+bottom = lambda d: sub(0, sub(H(), d))  # noqa  y measured up from the bottom edge
+
+
+def bd(name):
+    """Switch to the tall version of a backdrop when the stage is taller than normal."""
+    return if_else(gt(H(), 180), [backdrop(name + " طويل")], [backdrop(name)])
 
 
 # ------------------------------------------------------------------ assets
@@ -79,12 +88,12 @@ def make_target(name, scripts, costumes, snds, local_vars=None, is_stage=False, 
 # ================================================================== STAGE
 stage_scripts = [
     [commented(when_flag(), "المنصة: تجهيز شاشة البداية عند الضغط على العلم الأخضر"),
-     set_var(V_STATE, START), backdrop("البداية"), hide_var(V_SCORE), hide_var(V_TIME),
+     set_var(V_STATE, START), bd("البداية"), hide_var(V_SCORE), hide_var(V_TIME),
      stop_sounds(), set_volume(80)],
     [commented(when_flag(), "موسيقى الخلفية تعمل فقط أثناء اللعب"),
      forever([if_(playing(), [play_wait("موسيقى")])])],
     [commented(when_recv(B_START), "بداية جولة جديدة: تصفير النقاط وضبط الوقت والقلوب ثم تشغيل المؤقت"),
-     backdrop("اللعب"), set_var(V_SCORE, 0), set_var(V_LIVES, 3), set_var(V_TIME, 60),
+     bd("اللعب"), set_var(V_SCORE, 0), set_var(V_LIVES, 3), set_var(V_TIME, 60),
      show_var(V_SCORE), show_var(V_TIME), broadcast(B_NEWQ),
      repeat_until(not_(playing()), [
          wait(1),
@@ -94,16 +103,20 @@ stage_scripts = [
          ]),
      ])],
     [commented(when_recv(B_WIN), "شاشة الفوز"),
-     hide_var(V_TIME), hide_var(V_SCORE), backdrop("الفوز"), stop_sounds(), play("فوز")],
+     hide_var(V_TIME), hide_var(V_SCORE), bd("الفوز"), stop_sounds(), play("فوز")],
     [commented(when_recv(B_LOSE), "شاشة الخسارة (انتهاء الوقت أو القلوب)"),
-     hide_var(V_TIME), hide_var(V_SCORE), backdrop("الخسارة"), stop_sounds(), play("خسارة")],
+     hide_var(V_TIME), hide_var(V_SCORE), bd("الخسارة"), stop_sounds(), play("خسارة")],
 ]
 stage = make_target(
     "Stage", stage_scripts,
     [svg_costume("البداية", art.backdrop_start(), 240, 180),
      svg_costume("اللعب", art.backdrop_play(), 240, 180),
      svg_costume("الفوز", art.backdrop_win(), 240, 180),
-     svg_costume("الخسارة", art.backdrop_lose(), 240, 180)],
+     svg_costume("الخسارة", art.backdrop_lose(), 240, 180),
+     svg_costume("البداية طويل", art.backdrop_start(640), 240, 320),
+     svg_costume("اللعب طويل", art.backdrop_play(640), 240, 320),
+     svg_costume("الفوز طويل", art.backdrop_win(640), 240, 320),
+     svg_costume("الخسارة طويل", art.backdrop_lose(640), 240, 320)],
     [wav_sound("موسيقى", sounds.music), wav_sound("فوز", sounds.win), wav_sound("خسارة", sounds.lose)],
     is_stage=True)
 
@@ -127,14 +140,14 @@ star_scripts = [
              if_else(eq(Var(L_LANE), Var(L_GOOD)), [set_var(L_MINE, Var(V_ANS))], [
                  if_else(eq(Var(L_WN), 1), [set_var(L_MINE, Var(L_W1))], [set_var(L_MINE, Var(L_W2))]),
                  change_var(L_WN, 1)]),
-             goto(sub(mul(Var(L_LANE), 150), 300), 95),
+             goto(sub(mul(Var(L_LANE), 150), 300), top(85)),
              create_clone(),
              change_var(L_LANE, 1),
          ]),
      ])],
     [commented(when_clone(), "كل نسخة تسقط للأسفل؛ إذا لمست المركبة نفحص هل رقمها هو الجواب الصحيح"),
      set_var(L_CLONE, 1), costume(Var(L_MINE)), set_effect("COLOR", mul(rand(0, 5), 30)), show(),
-     repeat_until(or_(lt(y_pos(), -165), not_(playing())), [
+     repeat_until(or_(lt(y_pos(), bottom(15)), not_(playing())), [
          change_y(sub(0, Var(V_SPEED))),
          if_(touching(SHIP), [
              if_else(eq(Var(L_MINE), Var(V_ANS)), [
@@ -165,7 +178,7 @@ star = make_target(STAR, star_scripts, [svg_costume(str(n), art.number_star(n)) 
 ship_scripts = [
     [when_flag(), hide()],
     [commented(when_recv(B_START), "التحكم بالمركبة: السهم الأيمن والأيسر، مع منعها من الخروج من الشاشة"),
-     goto(0, -128), costume("عادي"), set_size(100), clear_effects(), show(),
+     goto(0, bottom(52)), costume("عادي"), set_size(100), clear_effects(), show(),
      repeat_until(not_(playing()), [
          if_else(key("right arrow"), [change_x(7), costume("يمين")], [
              if_else(key("left arrow"), [change_x(-7), costume("يسار")], [costume("عادي")])]),
@@ -189,12 +202,12 @@ ship = make_target(SHIP, ship_scripts,
 # ================================================================== QUESTION BOARD
 board_scripts = [
     [when_flag(), hide(), goto(0, 135)],
-    [when_recv(B_START), show()],
-    [commented(when_recv(B_NEWQ), "توليد سؤال ضرب عشوائي وحساب الجواب، وتزداد السرعة كلما زادت النقاط"),
+    [when_recv(B_START), goto(0, top(45)), show()],
+    [commented(when_recv(B_NEWQ), "توليد سؤال ضرب عشوائي وحساب الجواب. تزداد السرعة كلما زادت النقاط، وتتناسب مع ارتفاع الساحة (نصف الارتفاع = 180 في Scratch العادي)"),
      if_(playing(), [
          set_var(V_N1, rand(2, 9)), set_var(V_N2, rand(1, 9)),
          set_var(V_ANS, mul(Var(V_N1), Var(V_N2))),
-         set_var(V_SPEED, add(1.5, div(Var(V_SCORE), 40))),
+         set_var(V_SPEED, mul(add(1.5, div(Var(V_SCORE), 40)), add(1, div(sub(H(), 180), 220)))),
          broadcast(B_LAUNCH)])],
     [when_recv(B_WIN), hide()],
     [when_recv(B_LOSE), hide()],
@@ -207,7 +220,7 @@ def digit_sprite(name, var, x, layer):
     scripts = [
         [when_flag(), hide(), goto(x, 135)],
         [commented(when_recv(B_LAUNCH), "إظهار الرقم على لوحة السؤال (رقم المظهر = قيمة المتغير)"),
-         costume(Var(var)), set_size(140), show(), repeat(8, [change_size(-5)])],
+         costume(Var(var)), goto(x, top(45)), set_size(140), show(), repeat(8, [change_size(-5)])],
         [when_recv(B_WIN), hide()],
         [when_recv(B_LOSE), hide()],
     ]
@@ -222,7 +235,7 @@ digit2 = digit_sprite("الرقم الثاني", V_N2, 1, 6)
 hearts_scripts = [
     [when_flag(), hide(), goto(-178, 70)],
     [commented(when_recv(B_START), "عرض عدد القلوب المتبقية باستخدام دمج النص مع المتغير"),
-     show(), repeat_until(not_(playing()), [costume(join("قلب", Var(V_LIVES)))]), hide()],
+     goto(-178, top(110)), show(), repeat_until(not_(playing()), [costume(join("قلب", Var(V_LIVES)))]), hide()],
 ]
 hearts = make_target("عداد القلوب", hearts_scripts, [svg_costume(f"قلب{n}", art.hearts(n)) for n in range(4)], [],
                      layer=1, x=-178, y=70)
@@ -232,7 +245,7 @@ robot_scripts = [
     [commented(when_flag(), "روبو: الشخصية المساعدة التي تشجع اللاعب"),
      goto(-195, -133), set_size(85), costume("عادي"), say(""), show(),
      forever([if_(eq(Var(V_STATE), START), [costume("سعيد"), wait(0.6), costume("عادي"), wait(0.6)])])],
-    [when_recv(B_START), say(""), goto(208, 128), set_size(58), costume("عادي")],
+    [when_recv(B_START), say(""), goto(208, top(52)), set_size(58), costume("عادي")],
     [when_recv(B_RIGHT), costume("سعيد"), say_for("أحسنت", 1), if_(playing(), [costume("عادي")])],
     [when_recv(B_WRONG), say_for("انتبه، إجابة خاطئة", 1)],
     [when_recv(B_MISSED), say_for("فاتتك الإجابة الصحيحة", 1.2)],

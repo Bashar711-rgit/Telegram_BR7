@@ -90,12 +90,14 @@ def bg_gradient(gid, top, bottom):
 
 
 # ------------------------------------------------------------------ backdrops
-def backdrop_start():
+def backdrop_start(h=360):
+    dy = (h - 360) / 2
     defs = bg_gradient("bg", "#0a1446", "#4b1f7a")
     d2, planet = ringed_planet(420, 52, 30, "#ffb37a", "#d9534f", "#ffe0a3")
     defs += d2
-    body = '<rect width="480" height="360" fill="url(#bg)"/>'
-    body += starfield(480, 360, 90, 7)
+    body = f'<rect width="480" height="{h}" fill="url(#bg)"/>'
+    body += starfield(480, h, int(90 * h / 360), 7)
+    body += f'<g transform="translate(0,{dy})">'
     body += planet
     body += '<circle cx="40" cy="330" r="70" fill="#8e7cc3" opacity="0.35"/>'
     body += '<circle cx="62" cy="300" r="9" fill="#6a5aa8" opacity="0.5"/><circle cx="30" cy="285" r="6" fill="#6a5aa8" opacity="0.5"/>'
@@ -116,24 +118,30 @@ def backdrop_start():
         y = 175 + i * 22
         body += f'<polygon points="{star_points(398, y - 5, 6.5, 2.8)}" fill="{YELLOW}"/>'
         body += tp.text_svg(line, 386, y, 14.5, "#ffffff", anchor="end", fontpath=tp.SEMI)
-    return svg(480, 360, body, defs)
+    body += '</g>'
+    return svg(480, h, body, defs)
 
 
-def backdrop_play():
+def backdrop_play(h=360):
+    dy = h - 360
     defs = bg_gradient("bg", "#071036", "#2c1460")
     defs += ('<linearGradient id="gr" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7b5cc4"/>'
              '<stop offset="1" stop-color="#3d2780"/></linearGradient>')
     d2, planet = ringed_planet(455, 250, 16, "#7ee8fa", "#2d7dd2", "#c8f4ff")
     defs += d2
-    body = '<rect width="480" height="360" fill="url(#bg)"/>'
-    body += starfield(480, 360, 110, 21, 320)
-    body += '<circle cx="30" cy="235" r="11" fill="#ff9e7a" opacity="0.8"/>'
+    body = f'<rect width="480" height="{h}" fill="url(#bg)"/>'
+    body += starfield(480, h, int(110 * h / 360), 21, h - 40)
+    body += f'<circle cx="30" cy="{235 + dy * 0.6:.0f}" r="11" fill="#ff9e7a" opacity="0.8"/>'
+    if dy:
+        body += f'<circle cx="400" cy="{150 + dy * 0.35:.0f}" r="7" fill="#ffd23f" opacity="0.55"/>'
+    body += f'<g transform="translate(0,{dy})">'
     body += planet
     # moon ground
     body += '<path d="M0,330 Q120,305 240,318 T480,322 L480,360 L0,360 Z" fill="url(#gr)"/>'
     for cx, cy, r in [(60, 340, 9), (170, 333, 6), (300, 344, 11), (410, 336, 7), (235, 352, 5)]:
         body += f'<ellipse cx="{cx}" cy="{cy}" rx="{r}" ry="{r*0.45}" fill="#2e1d66" opacity="0.7"/>'
-    return svg(480, 360, body, defs)
+    body += '</g>'
+    return svg(480, h, body, defs)
 
 
 def trophy(cx, cy, s=1.0):
@@ -147,34 +155,40 @@ def trophy(cx, cy, s=1.0):
             '</g>')
 
 
-def backdrop_win():
+def backdrop_win(h=360):
+    dy = (h - 360) / 2
     defs = bg_gradient("bg", "#3a0f6e", "#c2185b")
-    body = '<rect width="480" height="360" fill="url(#bg)"/>'
-    body += starfield(480, 360, 50, 33)
+    body = f'<rect width="480" height="{h}" fill="url(#bg)"/>'
+    body += starfield(480, h, int(50 * h / 360), 33)
     rnd = random.Random(5)
     colors = [YELLOW, CYAN, GREEN, "#ffffff", ORANGE, "#b388ff"]
-    for _ in range(70):
-        x, y = rnd.uniform(0, 480), rnd.uniform(0, 360)
-        if 70 < x < 410 and 30 < y < 125:
+    for _ in range(int(70 * h / 360)):
+        x, y = rnd.uniform(0, 480), rnd.uniform(0, h)
+        if 70 < x < 410 and 30 + dy < y < 125 + dy:
             continue
         w, h = rnd.uniform(4, 9), rnd.uniform(8, 14)
         body += (f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="1.5" '
                  f'fill="{rnd.choice(colors)}" transform="rotate({rnd.randint(0,180)} {x:.1f} {y:.1f})"/>')
+    body += f'<g transform="translate(0,{dy})">'
     body += tp.text_svg("أحسنت! لقد فزت", 240, 78, 50, YELLOW, DARK, 10)
     body += tp.text_svg("أنت بطل جدول الضرب", 240, 112, 22, "#ffffff", DARK, 5)
     body += trophy(405, 288, 1.0)
-    return svg(480, 360, body, defs)
+    body += '</g>'
+    return svg(480, h, body, defs)
 
 
-def backdrop_lose():
+def backdrop_lose(h=360):
+    dy = (h - 360) / 2
     defs = bg_gradient("bg", "#08122e", "#1f3b5a")
-    body = '<rect width="480" height="360" fill="url(#bg)"/>'
-    body += starfield(480, 360, 80, 44)
+    body = f'<rect width="480" height="{h}" fill="url(#bg)"/>'
+    body += starfield(480, h, int(80 * h / 360), 44)
+    body += f'<g transform="translate(0,{dy})">'
     body += '<circle cx="420" cy="300" r="42" fill="#5d6d8c"/><circle cx="405" cy="288" r="9" fill="#4a5873"/>'
     body += '<circle cx="436" cy="314" r="12" fill="#4a5873"/><circle cx="428" cy="278" r="5" fill="#4a5873"/>'
     body += tp.text_svg("انتهت اللعبة", 240, 78, 52, "#ff8fa3", DARK, 10)
     body += tp.text_svg("لا بأس، حاول مرة أخرى وستنجح", 240, 112, 21, "#ffffff", DARK, 5)
-    return svg(480, 360, body, defs)
+    body += '</g>'
+    return svg(480, h, body, defs)
 
 
 # ------------------------------------------------------------------ sprites

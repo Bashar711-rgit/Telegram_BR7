@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>صيّاد الأرقام</title>
+<meta name="claude:search" content="لعبة تعليمية من Scratch لجدول الضرب تعمل في المتصفح على الهاتف والحاسوب. يحرّك اللاعب مركبة فضائية بالأسهم أو بشريط سحب أفقي ليلتقط النجمة التي تحمل الناتج الصحيح. ساحة لعب فضائية طويلة مع أزرار تحكم كبيرة للمس. Number Hunter multiplication game.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@600;800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#0a1240;--panel:#1b0f3b;--ink:#f3f0ff;--acc:#ffd23f;--pink:#ff5d8f;--cyan:#3ddcff;--violet:#7b5cc4;--ar:3/4;--gap:12px}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%}
+body{background:radial-gradient(circle at 85% 5%,#3a1c71 0,transparent 40%),var(--bg);color:var(--ink);font:16px/1.5 Cairo,system-ui,sans-serif;overflow-x:clip}
+#app{min-height:100svh;display:flex;flex-direction:column;align-items:center;gap:var(--gap);padding:8px 12px 12px}
+/* phone: title and the three tool buttons share one row */
+header{width:min(100%,560px);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+h1{margin:0;font-size:clamp(24px,7vw,36px);line-height:1.05;color:var(--acc);font-weight:800}
+.lead{display:none;margin:0;font-size:14px;opacity:.85;flex-basis:100%;order:3}
+@media (min-height:820px) and (orientation:portrait){.lead{display:block}}
+/* game box: real stage is 480 x 640, the canvas keeps that ratio */
+#wrap{position:relative;aspect-ratio:var(--ar);width:min(100%,calc((100svh - 260px) * .75));border-radius:16px;overflow:hidden;border:3px solid var(--cyan);box-shadow:0 10px 40px #0008;background:#071036;flex:none}
+#stage{position:absolute;inset:0}
+#load{position:absolute;inset:0;display:grid;place-items:center;font-size:18px;background:#0a1240;text-align:center;padding:12px}
+#ctrl{width:min(100%,560px);display:flex;flex-direction:column;gap:10px}
+.arrows{display:grid;grid-template-columns:1fr 1fr;gap:12px;direction:ltr}
+button{font:800 17px Cairo,sans-serif;border:0;border-radius:14px;cursor:pointer;color:#1b0f3b;touch-action:manipulation;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent}
+button:focus-visible,#track:focus-visible{outline:3px solid #fff;outline-offset:2px}
+.arrows button{min-height:72px;font-size:38px;background:var(--acc);box-shadow:0 5px 0 #b8860b;touch-action:none}
+.arrows button.on{transform:translateY(4px);box-shadow:0 1px 0 #b8860b;background:#fff3a8}
+/* direct position slider */
+#track{position:relative;height:60px;border-radius:30px;background:linear-gradient(90deg,#3a1c71,var(--violet),#3a1c71);border:3px solid var(--acc);touch-action:none;cursor:grab;direction:ltr}
+#track::before{content:"";position:absolute;inset:50% 26px auto;height:4px;margin-top:-2px;border-radius:2px;background:repeating-linear-gradient(90deg,#ffffff55 0 2px,transparent 2px 10%)}
+#track.drag{cursor:grabbing}
+#thumb{position:absolute;top:50%;left:50%;width:62px;height:46px;margin:-23px 0 0 -31px;border-radius:23px;background:var(--acc);border:3px solid #fff;display:grid;place-items:center;box-shadow:0 3px 10px #0007;pointer-events:none}
+#thumb svg{width:40px;height:30px}
+.hint{margin:0;text-align:center;font-size:13px;opacity:.75}
+@media (max-height:760px) and (orientation:portrait){.hint{display:none}}
+.tools{display:flex;gap:8px}
+.tools button{min-height:46px;min-width:46px;font-size:18px;padding:0 10px}
+.tools .lbl{display:none}
+#flag{background:#36d07a}#stop{background:var(--pink);color:#fff}#full{background:#d9d3f5}
+.keys{display:none}
+kbd{display:inline-block;min-width:28px;padding:0 6px;border-radius:6px;background:#ffffff22;border:1px solid #ffffff44;font:700 14px/24px Cairo,sans-serif;text-align:center}
+
+/* tablets in portrait */
+@media (min-width:600px) and (orientation:portrait){
+  .arrows button{min-height:80px}
+  .tools .lbl{display:inline}.tools button{font-size:15px}
+}
+/* computers and landscape screens: game on one side, controls panel on the other */
+@media (orientation:landscape) and (min-width:640px){
+  #app{display:grid;grid-template-columns:auto minmax(260px,380px);grid-template-areas:"game head" "game ctrl";align-content:center;justify-content:center;column-gap:clamp(16px,3vw,40px);row-gap:16px;min-height:100svh;padding:12px clamp(12px,3vw,40px)}
+  header{grid-area:head;align-self:end;display:block;width:100%}
+  .lead{display:block;margin:4px 0 12px}
+  .tools{display:grid;grid-template-columns:repeat(3,1fr)}
+  .tools .lbl{display:inline}.tools button{font-size:15px;padding:0 6px}
+  #wrap{grid-area:game}
+  #ctrl{grid-area:ctrl;align-self:start;width:100%}
+  h1{font-size:clamp(28px,3.4vw,48px)}
+  .lead{font-size:15px}
+  .arrows button{min-height:60px;font-size:30px}
+  #track{height:54px}
+  .tools button{min-height:44px}
+  .keys{display:block}
+  .touch-only{display:none}
+}
+/* short landscape phones: compact panel */
+@media (orientation:landscape) and (max-height:520px){
+  #app{row-gap:8px;padding:8px 12px}
+  h1{font-size:24px;margin-bottom:6px}.lead{display:none}.tools .lbl{display:none}
+  #ctrl{gap:8px}
+  .arrows button{min-height:56px}
+  #track{height:50px}
+  .keys{display:none}
+}
+@media (prefers-reduced-motion:reduce){.arrows button{transition:none}}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>صيّاد الأرقام</h1>
+    <p class="lead">التقط النجمة التي تحمل ناتج الضرب الصحيح. اجمع 100 نقطة قبل انتهاء الوقت.</p>
+    <div class="tools">
+      <button id="flag" aria-label="العلم الأخضر: من البداية">▶<span class="lbl"> العلم الأخضر</span></button>
+      <button id="stop" aria-label="إيقاف">■<span class="lbl"> إيقاف</span></button>
+      <button id="full" aria-label="ملء الشاشة">⛶<span class="lbl"> ملء الشاشة</span></button>
+    </div>
+  </header>
+  <div id="wrap"><div id="stage"></div><div id="load">جارٍ تحميل اللعبة…</div></div>
+  <div id="ctrl">
+    <div class="arrows">
+      <button id="left" aria-label="تحريك المركبة لليسار">⬅</button>
+      <button id="right" aria-label="تحريك المركبة لليمين">➡</button>
+    </div>
+    <div id="track" role="slider" tabindex="0" aria-label="موضع المركبة" aria-valuemin="-200" aria-valuemax="200" aria-valuenow="0">
+      <div id="thumb"><svg viewBox="0 0 110 70" aria-hidden="true"><path d="M28,40 a27,27 0 0 1 54,0 z" fill="#2bb6e0" stroke="#1b0f3b" stroke-width="4"/><ellipse cx="55" cy="48" rx="50" ry="15" fill="#e8ecf7" stroke="#1b0f3b" stroke-width="5"/><rect x="22" y="40" width="66" height="6" rx="3" fill="#ff5d8f"/></svg></div>
+    </div>
+    <p class="hint touch-only">اسحب الشريط بإصبعك لتحريك المركبة مباشرة، أو استخدم الزرين.</p>
+    <p class="hint keys">التحكم: <kbd>←</kbd> <kbd>→</kbd> من لوحة المفاتيح، أو اسحب الشريط بالفأرة.</p>
+  </div>
+</div>
+<script src="scaffolding-min.js"></script>
+<script>
+{
+  const STAGE_W = 480, STAGE_H = 640, LIMIT = 200;
+  const $ = id => document.getElementById(id);
+  const load = $('load'), wrap = $('wrap'), track = $('track'), thumb = $('thumb');
+
+  const s = new Scaffolding.Scaffolding();
+  s.width = STAGE_W; s.height = STAGE_H; s.resizeMode = 'preserve-ratio';
+  s.setup();
+  s.appendTo($('stage'));
+  window.game = s;
+  const AT = s.storage.AssetType;
+  s.storage.addWebStore([AT.ImageVector, AT.ImageBitmap, AT.Sound],
+    a => new URL('assets/' + a.assetId + '.' + a.dataFormat, location.href).href);
+
+  const stage = () => s.vm.runtime.getTargetForStage();
+  const v = name => stage().lookupVariableByNameAndType(name, '');
+  const ship = () => s.vm.runtime.getSpriteTargetByName('المركبة');
+  const playing = () => { const st = v('حالة اللعبة'), sh = ship(); return st && st.value === 'اللعب' && sh && sh.visible; };
+
+  // the project reads this variable to size the play area (180 = normal Scratch stage)
+  const setHeight = () => { const h = v('نصف الارتفاع'); if (h) h.value = STAGE_H / 2; };
+
+  fetch('project.json').then(r => r.text()).then(t => s.loadProject(t)).then(() => {
+    load.remove(); setHeight(); placeMonitors(); s.start(); s.greenFlag(); fit();
+  }).catch(e => { load.textContent = 'تعذّر تحميل اللعبة: ' + e; });
+
+  // size the game box from the space really left over by the header and controls
+  const header = document.querySelector('header'), ctrl = $('ctrl'), app = $('app');
+  const fit = () => {
+    const side = matchMedia('(orientation:landscape) and (min-width:640px)').matches;
+    const cs = getComputedStyle(app), padY = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
+    const padX = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
+    let h, w;
+    if (side) {
+      h = Math.min(innerHeight - padY, 1100);
+      w = Math.min(h * 0.75, innerWidth - padX - Math.max(260, ctrl.offsetWidth) - parseFloat(cs.columnGap || 16));
+    } else {
+      const gap = parseFloat(cs.rowGap || 12) * 2;
+      h = innerHeight - padY - header.offsetHeight - ctrl.offsetHeight - gap;
+      w = Math.min(h * 0.75, innerWidth - padX);
+    }
+    w = Math.max(180, Math.floor(w));
+    wrap.style.width = w + 'px'; wrap.style.height = Math.round(w / 0.75) + 'px';
+    s.relayout();
+  };
+  const ro = new ResizeObserver(fit);
+  ro.observe(document.documentElement); ro.observe(header); ro.observe(ctrl);
+  addEventListener('resize', fit);
+  fit();
+
+  // the score and time boxes belong at the top-left corner of the taller stage
+  const placeMonitors = () => {
+    let y = 5;
+    for (const name of ['النقاط', 'الوقت']) {
+      const id = v(name).id, m = s.vm.runtime._monitorState.get(id);
+      if (m) s.vm.runtime.requestUpdateMonitor(new Map([['id', id], ['x', 5], ['y', y]]));
+      y += 28;
+    }
+  };
+
+  // ---- arrow buttons (hold to keep moving)
+  const keyState = { ArrowLeft: new Set(), ArrowRight: new Set() };
+  const post = (key, src, down) => {
+    const set = keyState[key], was = set.size > 0;
+    down ? set.add(src) : set.delete(src);
+    const now = set.size > 0;
+    if (was !== now) s.vm.postIOData('keyboard', { key, isDown: now });
+  };
+  for (const [id, key] of [['left', 'ArrowLeft'], ['right', 'ArrowRight']]) {
+    const b = $(id);
+    b.addEventListener('pointerdown', e => {
+      e.preventDefault(); b.setPointerCapture(e.pointerId); b.classList.add('on'); post(key, 'btn' + id, true);
+    });
+    const up = () => { b.classList.remove('on'); post(key, 'btn' + id, false); };
+    for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) b.addEventListener(ev, up);
+    b.addEventListener('contextmenu', e => e.preventDefault());
+  }
+
+  // ---- keyboard: works wherever the focus is (scaffolding alone ignores keys on buttons)
+  addEventListener('keydown', e => {
+    if (!(e.key in keyState)) return;
+    e.preventDefault();
+    if (e.target === document.body || e.target === document.documentElement) return; // scaffolding posts it
+    post(e.key, 'kbd', true);
+  }, true);
+  addEventListener('keyup', e => { if (e.key in keyState) keyState[e.key].delete('kbd'); }, true);
+  addEventListener('blur', () => {
+    for (const k in keyState) if (keyState[k].size) { keyState[k].clear(); s.vm.postIOData('keyboard', { key: k, isDown: false }); }
+  });
+
+  // ---- direct position slider
+  let dragging = false, dragX = 0;
+  const toStageX = clientX => {
+    const r = track.getBoundingClientRect(), pad = thumb.offsetWidth / 2 + 3;
+    const t = Math.min(1, Math.max(0, (clientX - r.left - pad) / (r.width - pad * 2)));
+    return Math.round(-LIMIT + t * LIMIT * 2);
+  };
+  const drawThumb = x => {
+    const r = track.clientWidth, pad = thumb.offsetWidth / 2 + 3;
+    thumb.style.left = (pad + (x + LIMIT) / (LIMIT * 2) * (r - pad * 2)) + 'px';
+    track.setAttribute('aria-valuenow', x);
+  };
+  const moveShip = x => {
+    x = Math.max(-LIMIT, Math.min(LIMIT, x));
+    if (playing()) { const sh = ship(); sh.setXY(x, sh.y); }
+  };
+  track.addEventListener('pointerdown', e => {
+    e.preventDefault(); track.setPointerCapture(e.pointerId);
+    dragging = true; track.classList.add('drag');
+    dragX = toStageX(e.clientX); moveShip(dragX); drawThumb(dragX);
+  });
+  track.addEventListener('pointermove', e => {
+    if (!dragging) return;
+    dragX = toStageX(e.clientX); moveShip(dragX); drawThumb(dragX);
+  });
+  const endDrag = () => { dragging = false; track.classList.remove('drag'); };
+  for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) track.addEventListener(ev, endDrag);
+
+  // every frame: while dragging the finger holds the ship; otherwise the thumb follows the ship
+  const tick = () => {
+    if (dragging) moveShip(dragX);
+    else { const sh = ship(); drawThumb(sh && playing() ? Math.round(sh.x) : 0); }
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+
+  // ---- tools
+  $('flag').onclick = () => { setHeight(); s.greenFlag(); };
+  $('stop').onclick = () => s.stopAll();
+  const full = $('full');
+  if (!document.documentElement.requestFullscreen) full.hidden = true;
+  full.onclick = () => {
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else document.documentElement.requestFullscreen().catch(() => {});
+  };
+}
+</script>
+</body>
+</html>
