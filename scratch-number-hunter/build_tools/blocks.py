@@ -197,3 +197,6 @@ def hide_var(name): return Blk("data_hidevariable", fields={"VARIABLE": FVar(nam
 def commented(blk, text):
     blk.comment = text
     return blk
+
+def mouse_down(): return Blk("sensing_mousedown")
+def mouse_x(): return Blk("sensing_mousex")

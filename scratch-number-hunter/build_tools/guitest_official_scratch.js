@@ -4,17 +4,17 @@ const { chromium } = require('playwright');
   const errs = []; p.on('pageerror', e => errs.push(String(e)));
   await p.goto('http://localhost:8765/index.html'); await p.waitForFunction(() => window.vm, null, { timeout: 60000 });
   await p.waitForTimeout(2500);
-  await p.evaluate(async () => { const buf = await (await fetch('number_hunter.sb3')).arrayBuffer(); await vm.loadProject(buf); });
+  await p.evaluate(async () => { const buf = await (await fetch('simple.sb3')).arrayBuffer(); await vm.loadProject(buf); });
   await p.waitForTimeout(2500);
   await p.evaluate(() => {
     window.V = n => vm.runtime.getTargetForStage().lookupVariableByNameAndType(n, '').value;
     window.sprite = n => vm.runtime.getSpriteTargetByName(n);
-    window.st = () => ({ state: V('حالة اللعبة'), score: +V('النقاط'), lives: +V('القلوب'), time: +V('الوقت'), backdrop: vm.runtime.getTargetForStage().getCostumes()[vm.runtime.getTargetForStage().currentCostume].name });
+    window.st = () => ({ state: vm.runtime.getTargetForStage().getCostumes()[vm.runtime.getTargetForStage().currentCostume].name, score: +V('النقاط'), lives: +V('القلوب'), time: +V('الوقت'), backdrop: vm.runtime.getTargetForStage().getCostumes()[vm.runtime.getTargetForStage().currentCostume].name });
     window.pilot = { mode: 'idle' }; let held = null;
     const press = k => { if (held === k) return; if (held) vm.postIOData('keyboard', { key: held, isDown: false }); held = k; if (k) vm.postIOData('keyboard', { key: k, isDown: true }); };
-    setInterval(() => { const ship = sprite('المركبة'); const cl = vm.runtime.targets.filter(t => !t.isOriginal && t.sprite.name === 'النجمة' && t.visible);
+    setInterval(() => { const ship = sprite('المركبة'); const cl = ['النجمة 1','النجمة 2','النجمة 3'].map(n => sprite(n)).filter(t => t.visible);
       if (!ship.visible || pilot.mode === 'idle' || !cl.length) return press(null);
-      const a = V('الجواب'), val = c => c.lookupVariableByNameAndType('قيمتي', '').value;
+      const a = V('الجواب'), val = c => c.lookupVariableByNameAndType('رقمي', '').value;
       const t = pilot.mode === 'right' ? cl.find(c => val(c) == a) : cl.find(c => val(c) != a); if (!t) return press(null);
       const dx = t.x - ship.x; press(Math.abs(dx) < 6 ? null : dx > 0 ? 'ArrowRight' : 'ArrowLeft'); }, 20);
   });
@@ -28,7 +28,7 @@ const { chromium } = require('playwright');
   out.push(['click start button on stage -> playing', (await st()).state === 'اللعب']);
   await p.evaluate(() => pilot.mode = 'right');
   let s; let shot = false;
-  for (let i = 0; i < 400; i++) { await p.waitForTimeout(100); s = await st(); if (!shot && s.score >= 30) { shot = true; await p.screenshot({ path: 'gui_playing.png' }); } if (s.state !== 'اللعب') break; }
+  for (let i = 0; i < 400; i++) { await p.waitForTimeout(100); s = await st(); if (!shot && s.score >= 30) { shot = true; await p.screenshot({ path: 's_gui_playing.png' }); } if (s.state !== 'اللعب') break; }
   await p.waitForTimeout(2500); s = await st();
   out.push(['win at 100 points', s.backdrop === 'الفوز' && s.score === 100]);
   await p.evaluate(() => pilot.mode = 'idle');
@@ -41,12 +41,12 @@ const { chromium } = require('playwright');
   await p.evaluate(() => pilot.mode = 'idle');
   out.push(['no page errors', errs.length === 0]);
   // code screenshots for the report
-  for (const [name, file] of [['النجمة', 'code_star'], ['لوحة السؤال', 'code_board'], ['المركبة', 'code_ship']]) {
+  for (const [name, file] of [['النجمة 1', 's_code_star'], ['لوحة السؤال', 's_code_board'], ['المركبة', 's_code_ship']]) {
     await p.evaluate(n => vm.setEditingTarget(sprite(n).id), name); await p.waitForTimeout(1500);
     await p.screenshot({ path: file + '.png' });
   }
   await p.evaluate(() => vm.setEditingTarget(vm.runtime.getTargetForStage().id)); await p.waitForTimeout(1500);
-  await p.screenshot({ path: 'code_stage.png' });
+  await p.screenshot({ path: 's_code_stage.png' });
   for (const [n, ok] of out) console.log((ok ? 'PASS ' : 'FAIL ') + n);
   if (errs.length) console.log(errs);
   await b.close();

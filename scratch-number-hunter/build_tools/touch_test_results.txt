@@ -1,0 +1,8 @@
+PASS finger tap on «ابدأ اللعب» starts the game
+PASS touching the stage moves the ship under the finger
+PASS dragging the finger: ship follows to x=190
+PASS ship is clamped at the edge (200)
+PASS arrow keys still work after touch
+PASS mouse drag moves the ship
+PASS win using only the finger (100 points)
+PASS no page errors

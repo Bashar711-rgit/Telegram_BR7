@@ -108,11 +108,11 @@ def backdrop_start(h=360):
     body += '<rect x="58" y="124" width="364" height="152" rx="18" fill="#ffffff" fill-opacity="0.12" stroke="#3ddcff" stroke-width="2.5"/>'
     body += tp.text_svg("طريقة اللعب", 240, 150, 19, CYAN, DARK, 4)
     lines = [
-        "حرّك المركبة بالسهمين الأيمن والأيسر",
-        "التقط النجمة التي تحمل ناتج الضرب الصحيح",
-        "كل إجابة صحيحة تمنحك 10 نقاط",
-        "اجمع 100 نقطة قبل انتهاء 60 ثانية لتفوز",
-        "لديك 3 قلوب، والإجابة الخاطئة تُفقدك قلبًا",
+        "حرّكي المركبة بالأسهم أو اسحبي بإصبعك على الشاشة",
+        "التقطي النجمة التي تحمل ناتج الضرب الصحيح",
+        "كل إجابة صحيحة تمنحكِ 10 نقاط",
+        "اجمعي 100 نقطة قبل انتهاء 60 ثانية لتفوزي",
+        "لديكِ 3 قلوب، والإجابة الخاطئة تُفقدكِ قلبًا",
     ]
     for i, line in enumerate(lines):
         y = 175 + i * 22
@@ -166,12 +166,12 @@ def backdrop_win(h=360):
         x, y = rnd.uniform(0, 480), rnd.uniform(0, h)
         if 70 < x < 410 and 30 + dy < y < 125 + dy:
             continue
-        w, h = rnd.uniform(4, 9), rnd.uniform(8, 14)
-        body += (f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="1.5" '
+        cw, ch = rnd.uniform(4, 9), rnd.uniform(8, 14)
+        body += (f'<rect x="{x:.1f}" y="{y:.1f}" width="{cw:.1f}" height="{ch:.1f}" rx="1.5" '
                  f'fill="{rnd.choice(colors)}" transform="rotate({rnd.randint(0,180)} {x:.1f} {y:.1f})"/>')
     body += f'<g transform="translate(0,{dy})">'
-    body += tp.text_svg("أحسنت! لقد فزت", 240, 78, 50, YELLOW, DARK, 10)
-    body += tp.text_svg("أنت بطل جدول الضرب", 240, 112, 22, "#ffffff", DARK, 5)
+    body += tp.text_svg("أحسنتِ! لقد فزتِ", 240, 78, 50, YELLOW, DARK, 10)
+    body += tp.text_svg("أنتِ بطلة جدول الضرب", 240, 112, 22, "#ffffff", DARK, 5)
     body += trophy(405, 288, 1.0)
     body += '</g>'
     return svg(480, h, body, defs)
@@ -186,7 +186,7 @@ def backdrop_lose(h=360):
     body += '<circle cx="420" cy="300" r="42" fill="#5d6d8c"/><circle cx="405" cy="288" r="9" fill="#4a5873"/>'
     body += '<circle cx="436" cy="314" r="12" fill="#4a5873"/><circle cx="428" cy="278" r="5" fill="#4a5873"/>'
     body += tp.text_svg("انتهت اللعبة", 240, 78, 52, "#ff8fa3", DARK, 10)
-    body += tp.text_svg("لا بأس، حاول مرة أخرى وستنجح", 240, 112, 21, "#ffffff", DARK, 5)
+    body += tp.text_svg("لا بأس، حاولي مرة أخرى وستنجحين", 240, 112, 21, "#ffffff", DARK, 5)
     body += '</g>'
     return svg(480, h, body, defs)
 
@@ -282,7 +282,7 @@ def score_card(score):
     defs = ('<linearGradient id="sc" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3ddcff"/>'
             '<stop offset="1" stop-color="#7b5cc4"/></linearGradient>')
     body = '<rect x="3" y="3" width="274" height="74" rx="20" fill="url(#sc)" stroke="#ffffff" stroke-width="3"/>'
-    body += tp.text_svg(f"مجموع نقاطك: {score}", 140, 51, 30, "#ffffff", DARK, 6)
+    body += tp.text_svg(f"مجموع نقاطكِ: {score}", 140, 51, 30, "#ffffff", DARK, 6)
     return svg(280, 80, body, defs)
 
 
@@ -293,3 +293,14 @@ def button(label, c1, c2):
             '<rect x="4" y="3" width="192" height="52" rx="26" fill="url(#bt)" stroke="#ffffff" stroke-width="3"/>')
     body += centered_text(label, 100, 29, 25, "#ffffff", DARK, 5)
     return svg(200, 62, body, defs)
+
+
+def plain_star(c1, c2, edge):
+    """Answer star without a number (the number is shown with a 'say' block)."""
+    defs = (f'<radialGradient id="sg" cx="45%" cy="40%" r="65%"><stop offset="0" stop-color="{c1}"/>'
+            f'<stop offset="1" stop-color="{c2}"/></radialGradient>')
+    body = (f'<polygon points="{star_points(48, 50, 46, 22)}" fill="url(#sg)" stroke="{edge}" '
+            'stroke-width="3" stroke-linejoin="round"/>'
+            '<circle cx="38" cy="44" r="4" fill="#3a1c71"/><circle cx="58" cy="44" r="4" fill="#3a1c71"/>'
+            '<path d="M39,56 q9,8 18,0" stroke="#3a1c71" stroke-width="3" fill="none" stroke-linecap="round"/>')
+    return svg(96, 96, body, defs)

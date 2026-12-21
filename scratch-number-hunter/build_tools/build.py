@@ -177,11 +177,12 @@ star = make_target(STAR, star_scripts, [svg_costume(str(n), art.number_star(n)) 
 # ================================================================== SHIP (player)
 ship_scripts = [
     [when_flag(), hide()],
-    [commented(when_recv(B_START), "التحكم بالمركبة: السهم الأيمن والأيسر، مع منعها من الخروج من الشاشة"),
+    [commented(when_recv(B_START), "التحكم بالمركبة: اللمس أو السحب بالفأرة يضع المركبة تحت الإصبع مباشرة (يعمل على الهاتف)، أو السهم الأيمن والأيسر. مع منعها من الخروج من الشاشة"),
      goto(0, bottom(52)), costume("عادي"), set_size(100), clear_effects(), show(),
      repeat_until(not_(playing()), [
-         if_else(key("right arrow"), [change_x(7), costume("يمين")], [
-             if_else(key("left arrow"), [change_x(-7), costume("يسار")], [costume("عادي")])]),
+         if_else(mouse_down(), [set_x(mouse_x()), costume("عادي")], [
+             if_else(key("right arrow"), [change_x(7), costume("يمين")], [
+                 if_else(key("left arrow"), [change_x(-7), costume("يسار")], [costume("عادي")])])]),
          if_(gt(x_pos(), 200), [set_x(200)]),
          if_(lt(x_pos(), -200), [set_x(-200)]),
      ])],

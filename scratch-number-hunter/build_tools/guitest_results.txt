@@ -1,0 +1,6 @@
+PASS green flag (toolbar button) -> start screen
+PASS click start button on stage -> playing
+PASS win at 100 points
+PASS replay button resets game
+PASS lose when hearts run out
+PASS no page errors
