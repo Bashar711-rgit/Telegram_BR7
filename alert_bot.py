@@ -195,6 +195,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import aiohttp
 from loguru import logger
 
+import latency_probe as _lp  # v19.6.0: قياس فقط
+
 # v15.0: CFG لقراءة سقف TTL الفحص الاستباقي للعضوية
 # (ALERT_BOT_MEMBERSHIP_TTL_S) — كان الملف بلا وصول للإعدادات إطلاقاً.
 from config import CFG, InputSanitizer  # noqa: E402
@@ -1223,14 +1225,18 @@ class AlertBot:
         try:
             c = self._v176_block_cache.get(_key)
             if c and (now - c[0]) < 60.0:
+                _lp.inc("send_route_check_cache_hit")
                 return bool(c[1])
         except Exception:
             pass
         blocked = False
+        _t_rb = time.perf_counter()
         try:
             blocked = bool(await db.is_sender_route_blocked(int(sid), str(route)))
         except Exception:
             blocked = False
+        _lp.rec("send_route_check_db_ms", (time.perf_counter() - _t_rb) * 1000.0, maxlen=1000)
+        _lp.inc("send_route_check_db_miss")
         try:
             self._v176_block_cache[_key] = (now, bool(blocked))
             if len(self._v176_block_cache) > 4096:
@@ -1304,8 +1310,10 @@ class AlertBot:
         if self._session is None or self._session.closed:
             async with self._session_lock:
                 if self._session is None or self._session.closed:
+                    _tc = _lp.make_aiohttp_trace()
                     self._session = aiohttp.ClientSession(
-                        timeout=aiohttp.ClientTimeout(total=self.timeout)
+                        timeout=aiohttp.ClientTimeout(total=self.timeout),
+                        trace_configs=[_tc] if _tc is not None else None,
                     )
         return self._session
 
@@ -1427,7 +1435,17 @@ class AlertBot:
         url = f"{BOT_API_BASE}/bot{self.token}/{method}"
         timeout = aiohttp.ClientTimeout(total=self.timeout)
         session = await self._get_session()  # v11.8.1 (F-24): reuse TLS
-        async with session.post(url, json=payload, timeout=timeout) as resp:
+        _tctx: Dict[str, Any] = {}
+        async with session.post(url, json=payload, timeout=timeout,
+                                trace_request_ctx=_tctx) as resp:
+            # v19.6.0: RTT النواة للاتصال قبل قراءة الجسم (الاتصال ما زال مرتبطاً)
+            try:
+                _conn = getattr(resp, "connection", None)
+                _tr = getattr(_conn, "transport", None) if _conn is not None else None
+                _tctx["rtt_ms"] = _lp.tcp_rtt_ms(
+                    _tr.get_extra_info("socket") if _tr is not None else None)
+            except Exception:
+                pass
             try:
                 body = await resp.json(content_type=None)
                 if not isinstance(body, dict):
@@ -1438,6 +1456,8 @@ class AlertBot:
                 except Exception:
                     raw = ""
                 body = {"description": raw[:200]}
+            _tctx["t_done"] = time.perf_counter()
+            self._last_http = _lp.http_finish(_tctx, method)
             return resp.status, body
 
     async def send_plain(
@@ -1927,6 +1947,14 @@ class AlertBot:
                             name_line=built.get("name_line"),
                         )
                         _heal_pack = (_hpack["plain_text"], _hpack.get("formatting_entities"))
+                try:
+                    if isinstance(data, dict):
+                        _lm = data.setdefault("_lat", {})
+                        if isinstance(_lm, dict):
+                            _lm.setdefault("http_start", time.time())
+                        data.setdefault("_net", {"route": "mtproto_first"})
+                except Exception:
+                    pass
                 if await self._client.send_buttons(
                     _pack["plain_text"], built.get("buttons") or [],
                     formatting_entities=_pack.get("formatting_entities"),
@@ -1999,9 +2027,23 @@ class AlertBot:
                                           card_text=str(card_html) if card_html else None)
         _sync_built_buttons(built, payload)
 
+        try:
+            if isinstance(data, dict):
+                _lm = data.setdefault("_lat", {})
+                if isinstance(_lm, dict):
+                    _now_m = time.time()
+                    _lm.setdefault("route_check", _now_m)
+                    _lm.setdefault("http_start", _now_m)
+        except Exception:
+            pass
         for attempt in range(1, self.max_retries + 1):
             try:
                 status, body = await self._post("sendMessage", payload)
+                try:
+                    if isinstance(data, dict) and "_net" not in data:
+                        data["_net"] = dict(getattr(self, "_last_http", {}) or {})
+                except Exception:
+                    pass
             except asyncio.TimeoutError:
                 # v14.5.1: الرسالة السابقة كانت f"timeout_attempt_{attempt}"
                 # رغم أن return فوري (attempt دائماً 1) — توحي بإعادة محاولة

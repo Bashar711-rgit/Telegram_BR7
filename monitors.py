@@ -155,6 +155,7 @@ from collections import defaultdict, deque, OrderedDict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Set
 from cachetools import LRUCache, TTLCache
+import latency_probe as _lp  # v19.6.0: قياس المسار الحرج فقط
 from loguru import logger
 from telethon import TelegramClient, events
 from telethon.errors import (
@@ -898,14 +899,35 @@ def _lat_mark(data: Any, stage: str) -> None:
 
 
 class StageLatency:
-    """v19.2.0: تفصيل زمن خط التنبيه بين المراحل (ms) — آخر 300 تنبيه."""
+    """v19.2.0/v19.6.0: تفصيل زمن خط التنبيه بين المراحل (ms) — آخر 1000 تنبيه.
 
-    ORDER = ("capture", "dispatch", "pipeline", "validated", "analyzed",
-             "send_start", "facts", "resolved", "claimed", "chat_info",
-             "nav", "built", "tg_ok", "wire_sent")
+    v19.6.0: مئينات P50/P95/P99/Max لكل مرحلة (لا المتوسط) + الفئات الثماني
+    المطلوبة محسوبة لكل تنبيه:
+      cat1_receive_in_app   وصول التحديث من مقبس Telethon → دخول المعالج
+      cat4_recv_to_decided  دخول المعالج → قرار المحلل عند الالتقاط
+      cat4_recv_to_accept   دخول المعالج → القرار النهائي (بعد بوابات DB)
+      cat5_handoff_to_send  القرار النهائي → بدء طلب Telegram
+      cat6_network_wait     انتظار الاتصال + RTT النواة لطلب الإرسال
+      cat7_tg_accept        بدء طلب Telegram → قبول Telegram
+      cat8_e2e_msg_to_alert ختم الرسالة الأصلي → قبول Telegram (دقة ثانية)
+    (تحليل النص/الاكتشاف/القرار داخل المحلل في latency_probe لكل رسالة.)
+    """
 
-    def __init__(self, maxlen: int = 300) -> None:
+    ORDER = ("rx", "recv", "capture", "decided", "dispatch", "pipeline",
+             "enriched", "validated", "stored", "reanalyzed", "cooldown",
+             "label", "analyzed", "send_start", "facts", "resolved", "claimed",
+             "chat_info", "nav", "built", "route_check", "http_start", "tg_ok",
+             "wire_sent")
+
+    def __init__(self, maxlen: int = 1000) -> None:
         self._rows: "deque[Dict[str, float]]" = deque(maxlen=maxlen)
+
+    @staticmethod
+    def _d(marks: Dict[str, Any], a: str, b: str) -> Optional[float]:
+        ta, tb = marks.get(a), marks.get(b)
+        if ta is None or tb is None:
+            return None
+        return round((float(tb) - float(ta)) * 1000.0, 3)
 
     def record(self, data: Dict[str, Any]) -> Optional[Dict[str, float]]:
         try:
@@ -919,11 +941,11 @@ class StageLatency:
                 if t is None:
                     continue
                 if prev_t is not None:
-                    row[f"{prev_name}>{name}"] = round((float(t) - prev_t) * 1000.0, 1)
+                    row[f"{prev_name}>{name}"] = round((float(t) - prev_t) * 1000.0, 3)
                 prev_name, prev_t = name, float(t)
             first = min(float(v) for v in marks.values())
             last = max(float(v) for v in marks.values())
-            row["total"] = round((last - first) * 1000.0, 1)
+            row["total"] = round((last - first) * 1000.0, 3)
             # v19.5.0: المعيار الذي يراه المالك — من ختم الرسالة الأصلي في
             # تيليجرام حتى قبول تيليجرام لبطاقة التنبيه (ختم الرسالة بدقة ثانية).
             try:
@@ -931,6 +953,33 @@ class StageLatency:
                 _md = float(data.get("msg_date_ts") or 0)
                 if _tg is not None and _md > 0:
                     row["e2e_msg_to_alert"] = round((float(_tg) - _md) * 1000.0, 1)
+                    row["cat8_e2e_msg_to_alert"] = row["e2e_msg_to_alert"]
+            except Exception:
+                pass
+            for key, a, b in (("cat1_receive_in_app", "rx", "recv"),
+                              ("cat4_recv_to_decided", "recv", "decided"),
+                              ("cat4_recv_to_accept", "recv", "analyzed"),
+                              ("cat5_handoff_to_send", "analyzed", "http_start"),
+                              ("cat7_tg_accept", "http_start", "tg_ok"),
+                              ("internal_recv_to_http_start", "recv", "http_start")):
+                v = self._d(marks, a, b)
+                if v is not None:
+                    row[key] = v
+            try:
+                net = data.get("_net") if isinstance(data, dict) else None
+                if isinstance(net, dict):
+                    cw = net.get("conn_wait_ms")
+                    rtt = net.get("tcp_rtt_ms")
+                    if cw is not None:
+                        row["cat6_conn_wait"] = float(cw)
+                    if rtt is not None:
+                        row["cat6_tcp_rtt"] = float(rtt)
+                    if cw is not None or rtt is not None:
+                        row["cat6_network_wait"] = round(float(cw or 0.0) + float(rtt or 0.0), 3)
+                    if net.get("tg_server_est_ms") is not None:
+                        row["cat7_tg_server_est"] = float(net["tg_server_est_ms"])
+                    if net.get("conn") == "new":
+                        row["net_conn_new"] = 1.0
             except Exception:
                 pass
             self._rows.append(row)
@@ -946,7 +995,12 @@ class StageLatency:
         out: Dict[str, Any] = {"samples": len(self._rows)}
         for k, vals in keys.items():
             vals.sort()
-            out[k] = {"p50": vals[len(vals) // 2], "max": vals[-1]}
+            n = len(vals)
+
+            def q(p: float) -> float:
+                return vals[min(n - 1, int(p * n))]
+
+            out[k] = {"n": n, "p50": q(0.50), "p95": q(0.95), "p99": q(0.99), "max": vals[-1]}
         return out
 
 
@@ -2035,6 +2089,8 @@ class EnhancedAccountMonitor:
         async def _handler(event: events.NewMessage.Event):
             await self._ingest_event(event)
         self._handler_func = _handler
+        # v19.6.0: ختم لحظة وصول التحديث من المقبس (قياس فقط)
+        _lp.install_rx_stamp(self.client)
 
         @self.client.on(events.MessageDeleted())
         async def _deleted_handler(event: events.MessageDeleted.Event):
@@ -2060,11 +2116,25 @@ class EnhancedAccountMonitor:
         "backfill" (استرجاع السجل عند الإقلاع) — المسار واحد للجميع.
         """
         start_time = time.perf_counter()
+        _t_recv = time.time()
+        _rx = _lp.event_rx_ts(event) if source == "live" else None
         # v19.4.0 (B3): تهيئة مبكرة — كان معالج الاستثناء يقرأ هذين
         # الاسمين قبل تعريفهما فيرفع NameError ويضيع الحدث بصمت.
         _event_queued = False
         event_data: Optional[Dict[str, Any]] = None
         try:
+            if source == "live":
+                if _rx is not None:
+                    _lp.rec("rx_to_handler_ms", (_t_recv - _rx) * 1000.0, maxlen=4000)
+                    try:
+                        _md0 = event.message.date
+                        if _md0 is not None:
+                            _lp.rec("tg_stamp_to_rx_ms",
+                                    (_rx - _md0.timestamp()) * 1000.0, maxlen=4000)
+                    except Exception:
+                        pass
+                else:
+                    _lp.inc("rx_unstamped")
             if event.out: return
             if event.chat_id == CFG.ADMIN_CHAT_ID: return
             # ══ v15.0 (طلب المالك — «الالتقاط حتى من البوتات») ══
@@ -2200,7 +2270,21 @@ class EnhancedAccountMonitor:
                         )
                 except Exception as ins_err:
                     logger.debug(f"input_sender capture [{self.account['name']}]: {type(ins_err).__name__}")
+            _t_td = time.perf_counter()
+            _snd_missing = getattr(event, "sender", None) is None and bool(getattr(event, "sender_id", None))
             event_data = await self._event_to_dict(event)
+            _td_ms = (time.perf_counter() - _t_td) * 1000.0
+            _lp.rec("cap_to_dict_ms", _td_ms, maxlen=4000)
+            if _snd_missing:
+                _lp.inc("cap_sender_missing")
+                _lp.rec("cap_sender_fetch_wait_ms", _td_ms, maxlen=1000)
+            try:
+                _lm = event_data.setdefault("_lat", {})
+                if _rx is not None:
+                    _lm.setdefault("rx", _rx)
+                _lm.setdefault("recv", _t_recv)
+            except Exception:
+                pass
             if source != "live":
                 event_data["_source"] = source
             if source == "edited":
@@ -2255,7 +2339,10 @@ class EnhancedAccountMonitor:
             # FastGate (مكافئ no_keyword) يُطبق هنا أولاً، بضمانات تمنع
             # فقدان أي تنبيه (allowlist وقواعد allow تُعطّله).
             try:
-                if await self._early_fast_reject(event_data):
+                _t_er = time.perf_counter()
+                _er_hit = await self._early_fast_reject(event_data)
+                _lp.rec("cap_early_reject_ms", (time.perf_counter() - _t_er) * 1000.0, maxlen=4000)
+                if _er_hit:
                     await self._inc_stat("early_fast_rejected")
                     _dtrace("capture", "no_acceptance_term", event_data, ring=False)
                     try:
@@ -2277,7 +2364,13 @@ class EnhancedAccountMonitor:
             # لا يُسقط ما قد يرقّيه المسار الكامل: قائمة السماح وقواعد allow
             # (كلاهما مخزّن بالذاكرة) تُفحص قبل الرفض.
             try:
-                if await self._pre_analyze_reject(event_data):
+                _t_pa = time.perf_counter()
+                _pa_hit = await self._pre_analyze_reject(event_data)
+                _lp.rec("cap_pre_analyze_ms", (time.perf_counter() - _t_pa) * 1000.0, maxlen=4000)
+                if not _pa_hit:
+                    _lat_mark(event_data, "decided")
+                    _lp.rec("cap_recv_to_decided_ms", (time.time() - _t_recv) * 1000.0, maxlen=2000)
+                if _pa_hit:
                     processing_time = (time.perf_counter() - start_time) * 1000
                     await self._update_avg_time(processing_time)
                     await self._inc_stat("messages_processed")
@@ -3969,9 +4062,11 @@ class EnhancedAccountMonitor:
             await self._enrich_sender_bounded(data, draining=_draining)
         elif data.get("sender_id") and not data.get("sender_username"):
             await self._enrich_sender_from_db_capped(data)
+        _lat_mark(data, "enriched")
         if not await self._validate_event(data): return
         _lat_mark(data, "validated")
         msg_hash, validated_text, is_new = await self._store_message(data)
+        _lat_mark(data, "stored")
         if not is_new:
             if data.get("_recovered"):
                 try:
@@ -4175,6 +4270,7 @@ class EnhancedAccountMonitor:
                 logger.debug(f"fast gate skipped [{self.account['name']}]: {type(_fg_err).__name__}")
             if not _fg_skip:
                 analysis = await self.filter.analyze(validated_text)
+            _lat_mark(data, "reanalyzed")
             decision = analysis.get("decision", "ignore"); confidence = analysis.get("confidence", 0.0)
             reasons = analysis.get("reasons", [])
             intent_verb = analysis.get("intent_verb"); academic_object = analysis.get("academic_object")
@@ -4315,6 +4411,7 @@ class EnhancedAccountMonitor:
         _cooldown_ok = True
         if is_valid and bool(getattr(CFG, "SENDER_COOLDOWN_ENABLED", True)):
             _cooldown_ok = await self.db.can_send_alert(sender_id)
+            _lat_mark(data, "cooldown")
             if not _cooldown_ok:
                 # كان كتماً بلا أي أثر — الآن عدّاد + سجل قرار
                 await self._inc_stat("cooldown_suppressed")
@@ -4342,6 +4439,7 @@ class EnhancedAccountMonitor:
                 logger.debug(
                     f"[CARD-LABEL] read skipped [{self.account.get('name', '?')}]: "
                     f"{type(_lbl_err).__name__}")
+            _lat_mark(data, "label")
             try:
                 data["_members_label_display"] = str(
                     getattr(CFG, "MEMBERS_LABEL_DISPLAY", "full") or "full")

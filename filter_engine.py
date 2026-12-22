@@ -84,6 +84,7 @@ from security import (
     MAX_REGEX_INPUT_LEN,
 )
 from metrics import BoundedMetrics
+import latency_probe as _lp  # v19.6.0: قياس فقط
 from adaptive import AdaptiveWeights
 
 FILTER_ENGINE_VERSION: Final[str] = "14.5.1"
@@ -437,6 +438,13 @@ class WeightedTrie:
         return None
 
     def search_all(self, text: str) -> List[Tuple[str, float, int]]:
+        _t_det = _lp.detect_enter()
+        try:
+            return self._search_all_impl(text)
+        finally:
+            _lp.detect_exit(_t_det)
+
+    def _search_all_impl(self, text: str) -> List[Tuple[str, float, int]]:
         results: List[Tuple[str, float, int]] = []
         limit = min(len(text), 1000)
         max_depth = min(self._max_word_len + 1, 60)
@@ -1595,6 +1603,13 @@ class EnhancedFilter:
         return 0.9
 
     def _fuzzy_intent_fallback(self, cleaned: str) -> Optional[Tuple[str, float, int]]:
+        _t_det = _lp.detect_enter()
+        try:
+            return self._fuzzy_intent_fallback_impl(cleaned)
+        finally:
+            _lp.detect_exit(_t_det)
+
+    def _fuzzy_intent_fallback_impl(self, cleaned: str) -> Optional[Tuple[str, float, int]]:
         if not self._fuzzy_enabled or not cleaned.strip():
             return None
         if not getattr(self, "_fuzzy_terms_by_len", {}):
@@ -1690,10 +1705,13 @@ class EnhancedFilter:
                     self._stats["spam"] += 1
                 return self._result("ignore", 0.0, ["spam_detected"], original_text=original_text)
 
+            _t_pre = time.perf_counter()
+            _lp.rec("an_text_ms", (_t_pre - start) * 1000.0)
             loop = asyncio.get_running_loop()
-            core_result = await loop.run_in_executor(
+            _t_hop0 = time.perf_counter()
+            core_result, _core_ms, _det_ms = await loop.run_in_executor(
                 self._filter_executor,
-                self._analyze_core_sync,
+                self._analyze_core_timed,
                 cleaned,
                 original,
                 original_text,
@@ -1701,6 +1719,11 @@ class EnhancedFilter:
                 arabic_ratio,
                 start,
             )
+            _hop_ms = (time.perf_counter() - _t_hop0) * 1000.0
+            _lp.rec("an_core_ms", _core_ms)
+            _lp.rec("an_detect_ms", _det_ms)
+            _lp.rec("an_decide_ms", max(0.0, _core_ms - _det_ms))
+            _lp.rec("an_exec_hop_ms", max(0.0, _hop_ms - _core_ms))
             result_dict, stats_to_inc, elapsed_ms, anomaly_value = core_result
 
             if anomaly_value is not None:
@@ -1731,6 +1754,7 @@ class EnhancedFilter:
                 async with self._cache_lock:
                     self._text_cache[cache_key] = result_dict
 
+            _lp.rec("an_total_ms", (time.perf_counter() - start) * 1000.0)
             return result_dict
 
         except Exception as e:
@@ -1749,6 +1773,17 @@ class EnhancedFilter:
         else:
             stats_inc["ignored"] = stats_inc.get("ignored", 0) + 1
         return stats_inc
+
+    def _analyze_core_timed(self, *args: Any) -> Tuple[Any, float, float]:
+        """v19.6.0: النواة نفسها حرفياً + زمنها وزمن الاكتشاف داخلها (ms)."""
+        _lp.detect_begin()
+        _t0 = time.perf_counter()
+        try:
+            res = self._analyze_core_sync(*args)
+        finally:
+            _core_ms = (time.perf_counter() - _t0) * 1000.0
+            _det_ms = _lp.detect_end()
+        return res, _core_ms, _det_ms
 
     def _analyze_core_sync(
         self,

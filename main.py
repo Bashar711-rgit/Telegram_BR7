@@ -1840,6 +1840,8 @@ class EnhancedTelegramBot:
             "alert_latency": alert_latency.snapshot(),
             # v19.2.0: تفصيل زمن خط التنبيه بالمراحل + المسار السريع
             "alert_stages": stage_latency.snapshot(),
+            # v19.6.0: مجسات المسار الحرج — مئينات لكل مرحلة + بيئة التشغيل
+            "latency_probe": __import__("latency_probe").snapshot(),
             "fast_lane": self.fast_lane_stats(),
             "capture_engine": self._capture_engine_snapshot(),
             "db_migration": {k: v for k, v in (getattr(self, "_db_migration", None) or {}).items()
@@ -3389,6 +3391,33 @@ class EnhancedTelegramBot:
             await start_memory_guard(self.db, self.monitors)
         except Exception as _mg_err:
             logger.warning(f"memory_guard start skipped: {type(_mg_err).__name__}: {_mg_err}")
+
+        # v19.6.0: مجسات قياس المسار الحرج (رصد فقط): تأخر الحلقة، توقفات
+        # GC، خنق CPU من cgroup. تكلفتها ~10 إيقاظات/ثانية بلا I/O.
+        try:
+            import latency_probe as _lp
+            from task_util import spawn_bg as _sbg
+            _lp.install_gc_probe()
+            self._lp_tasks = [
+                _sbg(_lp.loop_lag_monitor(0.1), name="lp_loop_lag"),
+                _sbg(_lp.cpu_sampler(10.0), name="lp_cpu_sampler"),
+            ]
+            logger.info(
+                f"latency probes on | loop={_lp.loop_impl()} crypto={_lp.crypto_backend()} "
+                f"cpu_quota={_lp.cpu_snapshot().get('quota_cores')}")
+            if os.getenv("LATENCY_SELFTEST_AT_BOOT", "false").strip().lower() in ("1", "true", "yes"):
+                async def _lp_selftest() -> None:
+                    await asyncio.sleep(float(os.getenv("LATENCY_SELFTEST_DELAY_S", "150") or 150))
+                    _res = await _lp.run_selftest(
+                        self.filter,
+                        burst=int(os.getenv("LATENCY_SELFTEST_BURST", "64") or 64),
+                        rounds=int(os.getenv("LATENCY_SELFTEST_ROUNDS", "2") or 2),
+                        tag=os.getenv("LATENCY_SELFTEST_TAG", "run") or "run")
+                    logger.info(f"latency selftest done | serial={_res.get('serial_ms')} "
+                                f"burst={_res.get('burst_completion_ms')}")
+                self._lp_tasks.append(_sbg(_lp_selftest(), name="lp_selftest"))
+        except Exception as _lp_err:
+            logger.warning(f"latency probes skipped: {type(_lp_err).__name__}: {_lp_err}")
 
         # v11.8.2 (F-18): ترطيب الذاكرة السلبية (tg_user_blocked + حدود
         # reply_fix) من app_settings بعد الاتصال مباشرة — قبل أي مراقب،
