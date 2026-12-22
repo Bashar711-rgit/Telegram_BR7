@@ -183,3 +183,24 @@ async def test_selftest_runs_without_db_or_network():
     assert out["serial_ms"]["n"] == out["corpus"]
     assert out["burst_completion_ms"]["n"] == 8
     assert lp.snapshot()["selftest"]["unit"]["tag"] == "unit"
+
+
+async def test_unstamped_live_event_lag_recorded_separately():
+    """حدث حي بلا ختم مقبس (سد فجوات/UpdateShort*) يُعد ويُقاس تأخره من
+    ختم الرسالة في مخزن منفصل، ولا يلوّث مخزن الدفع الحي."""
+    import datetime
+    import monitors
+
+    lp.reset()
+    mon = monitors.EnhancedAccountMonitor.__new__(monitors.EnhancedAccountMonitor)
+    mon.account = {"name": "t"}
+    md = datetime.datetime.fromtimestamp(time.time() - 3.0, tz=datetime.timezone.utc)
+    ev = SimpleNamespace(original_update=SimpleNamespace(), out=True,
+                         message=SimpleNamespace(date=md, id=1), chat_id=1)
+    await mon._ingest_event(ev)
+    snap = lp.snapshot()
+    res = snap.get("reservoirs_ms") or {}
+    assert (snap.get("counters") or {}).get("rx_unstamped") == 1
+    assert "tg_stamp_to_rx_ms" not in res
+    u = res.get("tg_stamp_to_handler_unstamped_ms") or {}
+    assert u.get("n") == 1 and 2500 <= u.get("p50", 0) <= 10000

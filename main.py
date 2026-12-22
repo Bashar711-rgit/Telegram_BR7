@@ -4539,11 +4539,13 @@ async def main() -> None:
         sys.stdout.reconfigure(encoding="utf-8")
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     else:
-        if UVLOOP_AVAILABLE:
-            asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
-            logger.info("Using uvloop for optimal performance")
-        else:
-            logger.info("uvloop not found. Using default asyncio loop (Compatible with Pydroid 3)")
+        # v19.6.0 (إصلاح): كانت السياسة تُضبط هنا *داخل* حلقة تعمل أصلاً
+        # (asyncio.run أنشأها) فلا أثر لها إطلاقاً، والسجل يدّعي uvloop زوراً
+        # (المجس على Render: _UnixSelectorEventLoop). الضبط الصحيح قبل
+        # asyncio.run في __main__ (اختياري USE_UVLOOP). هنا نسجّل الحقيقة فقط.
+        _loop_name = type(asyncio.get_running_loop()).__module__ + "." + type(asyncio.get_running_loop()).__name__
+        logger.info(f"event loop: {_loop_name} (uvloop installed={UVLOOP_AVAILABLE}, "
+                    f"USE_UVLOOP={os.getenv('USE_UVLOOP', 'false')})")
 
     bot: Optional[EnhancedTelegramBot] = None
     try:
@@ -4576,6 +4578,13 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
+    # v19.6.0: uvloop اختياري ويُضبط قبل إنشاء الحلقة (الموضع الوحيد الفعّال).
+    # القياس (محاكاة 0.15 vCPU): لا فرق معنوي على المسار الداخلي (حساب Python
+    # لا I/O)، وتحسّن طفيف في I/O الدفقات — لذا افتراضياً مطفأ (السلوك الفعلي
+    # الحالي) ويُفعَّل بـ USE_UVLOOP=true بعد تحقق على الإنتاج.
+    if (sys.platform != "win32" and UVLOOP_AVAILABLE
+            and os.getenv("USE_UVLOOP", "false").strip().lower() in ("1", "true", "yes")):
+        asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
     try:
         asyncio.run(main())
     except KeyboardInterrupt:

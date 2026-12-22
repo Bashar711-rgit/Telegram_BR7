@@ -2163,7 +2163,17 @@ class EnhancedAccountMonitor:
                     except Exception:
                         pass
                 else:
+                    # بلا ختم = لم يمر بـ _updates_queue (سد فجوات getDifference
+                    # أو تحويل UpdateShort*) — تأخره من ختم الرسالة يُقاس منفصلاً
+                    # ليُفصل تأخر الدفع الحي عن تأخر الاسترداد في المجموع.
                     _lp.inc("rx_unstamped")
+                    try:
+                        _md1 = event.message.date
+                        if _md1 is not None:
+                            _lp.rec("tg_stamp_to_handler_unstamped_ms",
+                                    (_t_recv - _md1.timestamp()) * 1000.0, maxlen=4000)
+                    except Exception:
+                        pass
             if event.out: return
             if event.chat_id == CFG.ADMIN_CHAT_ID: return
             # ══ v15.0 (طلب المالك — «الالتقاط حتى من البوتات») ══

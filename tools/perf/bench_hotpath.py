@@ -311,7 +311,7 @@ async def main(db_ms: float, net_ms: float, n_alerts: int, mode: str, tag: str):
 
     rows = [r for _, r in finished if r]
     keys = sorted({k for r in rows for k in r})
-    out = {"tag": tag, "db_ms": db_ms, "net_ms": net_ms, "mode": mode, "n": n_alerts,
+    out = {"tag": tag, "loop": type(asyncio.get_running_loop()).__module__ + "." + type(asyncio.get_running_loop()).__name__, "db_ms": db_ms, "net_ms": net_ms, "mode": mode, "n": n_alerts,
            "dispatched": res.count("dispatched"), "rows": len(rows),
            "tg_sends": sum(1 for _, m in received if m == "sendMessage"),
            "stages": {k: pct([r.get(k) for r in rows]) for k in keys}}
@@ -373,4 +373,7 @@ import faulthandler
 faulthandler.dump_traceback_later(240, exit=True)
 if __name__ == "__main__":
     a = sys.argv
+    if os.getenv("HP_UVLOOP", "").strip() in ("1", "true"):
+        import uvloop
+        asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
     asyncio.run(main(float(a[1]), float(a[2]), int(a[3]), a[4], a[5]))
