@@ -3123,6 +3123,30 @@ class EnhancedAccountMonitor:
         except Exception:
             pass
 
+    def _prefetch_realtime_resolve(self, data: Dict[str, Any]) -> None:
+        """v19.5.0: إطلاق _v177_realtime_resolve خلفياً على data نفسها.
+
+        الدالة تكتب حقول الهوية فقط (sender_username/usernames/access_hash/
+        _v176_contact_facts) ولها مهلتها الداخلية؛ مسار الإرسال ينتظر
+        المهمة نفسها بدل تشغيلها من جديد. المسترد يبقى على المسار القديم.
+        """
+        try:
+            if not bool(getattr(CFG, "REALTIME_RESOLVE_PREFETCH", True)):
+                return
+            if not data.get("has_text") or data.get("_recovered"):
+                return
+            store = self.__dict__.setdefault("_rr_prefetch", OrderedDict())
+            key = (data.get("chat_id"), data.get("message_id"))
+            if key in store:
+                return
+            store[key] = asyncio.ensure_future(self._v177_realtime_resolve(data))
+            while len(store) > 500:
+                _k, _t = store.popitem(last=False)
+                if not _t.done():
+                    _t.cancel()
+        except Exception:
+            pass
+
     def _prefetch_facts(self, data: Dict[str, Any]) -> None:
         """v19.2.0: إطلاق _load_v176_facts خلفياً على نسخة بيانات منفصلة."""
         try:
@@ -3462,32 +3486,38 @@ class EnhancedAccountMonitor:
                 _contact_metric("realtime_resolve_usernames", len(_valid))
                 _contact_metric("realtime_resolve_username_btn")
             # ── الكتابة اللحظية في DB (فشل-آمن مستقل) ──
-            try:
-                await self.db.upsert_sender_contact({
-                    "sender_id": sid,
-                    "username": (_u0 or None),
-                    "usernames": (_unames or None),
-                    "chat_id": data.get("chat_id"),
-                    "message_id": data.get("message_id"),
-                    "owner_account": data.get("owner_account") or data.get("account_name", _acc),
-                })
-            except Exception as _w_err:
-                logger.debug(f"v177 db write skipped [{_acc}]: {type(_w_err).__name__}")
-            try:
-                if isinstance(_ah, int) and _ah != 0:
-                    await self.db.record_sender_access_detail(
-                        sid, _acc, access_hash=int(_ah),
-                        is_min=(bool(getattr(entity, "min", False))
-                                if getattr(entity, "min", None) is not None else None),
-                        is_contact=(bool(getattr(entity, "contact", False))
-                                    if getattr(entity, "contact", None) is not None else None),
-                        is_mutual_contact=(bool(getattr(entity, "mutual_contact", False))
-                                           if getattr(entity, "mutual_contact", None) is not None else None),
-                        seen_in_chat_id=int(data.get("chat_id") or 0) or None,
-                        verified=True,
-                    )
-            except Exception as _w2_err:
-                logger.debug(f"v177 access write skipped [{_acc}]: {type(_w2_err).__name__}")
+            async def _v177_persist(_ent=entity, _unames=list(_unames), _u0=_u0, _ah=_ah):
+                try:
+                    await self.db.upsert_sender_contact({
+                        "sender_id": sid,
+                        "username": (_u0 or None),
+                        "usernames": (_unames or None),
+                        "chat_id": data.get("chat_id"),
+                        "message_id": data.get("message_id"),
+                        "owner_account": data.get("owner_account") or data.get("account_name", _acc),
+                    })
+                except Exception as _w_err:
+                    logger.debug(f"v177 db write skipped [{_acc}]: {type(_w_err).__name__}")
+                try:
+                    if isinstance(_ah, int) and _ah != 0:
+                        await self.db.record_sender_access_detail(
+                            sid, _acc, access_hash=int(_ah),
+                            is_min=(bool(getattr(_ent, "min", False))
+                                    if getattr(_ent, "min", None) is not None else None),
+                            is_contact=(bool(getattr(_ent, "contact", False))
+                                        if getattr(_ent, "contact", None) is not None else None),
+                            is_mutual_contact=(bool(getattr(_ent, "mutual_contact", False))
+                                               if getattr(_ent, "mutual_contact", None) is not None else None),
+                            seen_in_chat_id=int(data.get("chat_id") or 0) or None,
+                            verified=True,
+                        )
+                except Exception as _w2_err:
+                    logger.debug(f"v177 access write skipped [{_acc}]: {type(_w2_err).__name__}")
+
+            # الكتابة متسلسلة قبل إعادة قراءة facts (زر t.me يعتمد عليها)؛
+            # v19.5.0: كلفتها خارج المسار الحرج لأن الحل كله يبدأ مبكراً
+            # بالتوازي مع التحقق (_prefetch_realtime_resolve).
+            await _v177_persist()
             # ── تحديث بيانات التنبيه وإعادة قراءة facts (نفس اللحظة) ──
             if _valid:
                 if not str(data.get("sender_username") or "").strip():
@@ -3931,6 +3961,9 @@ class EnhancedAccountMonitor:
         # v19.2.0: جلب حقائق الوصول مبكراً بالتوازي مع التحقق/التحليل —
         # تكون جاهزة (أو شبه جاهزة) لحظة بناء البطاقة بدل رحلة DB متسلسلة.
         self._prefetch_facts(data)
+        # v19.5.0: الحل اللحظي للهوية يبدأ الآن بالتوازي مع التحقق/التحليل
+        # (كان يبدأ بعدهما ويستهلك ~0.5s متسلسلة في مسار الإرسال).
+        self._prefetch_realtime_resolve(data)
         if data.get("_sender_needs_enrichment"):
             # v18.8.0: إثراء مقيّد بسقف (كان بلا سقف) + fallback DB كما هو
             await self._enrich_sender_bounded(data, draining=_draining)
@@ -4890,7 +4923,16 @@ class EnhancedAccountMonitor:
         # facts (ضمان زر مراسلة يفتح محادثة فعلاً — t.me عند توفر أي
         # يوزرنيم، وإلا سلّم tg://user المعتاد). فشل-آمن بمهلة سقفية.
         try:
-            await self._v177_realtime_resolve(data)
+            _rr_task = (self.__dict__.get("_rr_prefetch") or {}).pop(
+                (data.get("chat_id"), data.get("message_id")), None)
+            if _rr_task is not None:
+                try:
+                    _rr_cap = max(0.5, float(getattr(CFG, "REALTIME_SENDER_RESOLVE_TIMEOUT_S", 1.2) or 1.2))
+                except Exception:
+                    _rr_cap = 1.2
+                await asyncio.wait_for(asyncio.shield(_rr_task), timeout=_rr_cap + 0.5)
+            else:
+                await self._v177_realtime_resolve(data)
         except Exception as _rr_err:
             logger.debug(f"v177 realtime resolve wrapper skipped [{self.account['name']}]: {type(_rr_err).__name__}")
         _lat_mark(data, "resolved")

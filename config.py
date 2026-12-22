@@ -689,6 +689,7 @@ class _ConfigData:
     QUEUE_NEWEST_FIRST: bool
     PRE_ANALYZE_AT_CAPTURE: bool
     CHAT_INFO_TIMEOUT_S: float
+    REALTIME_RESOLVE_PREFETCH: bool
     PIPELINE_ENRICH_DB_TIMEOUT_S: float
     QUEUE_RECOVERED_PRIORITY: int
     LATE_EVENT_MAX_AGE_SECONDS: int
@@ -1389,6 +1390,7 @@ class Config:
             QUEUE_NEWEST_FIRST=SecretManager.get_bool("QUEUE_NEWEST_FIRST", True),
             PRE_ANALYZE_AT_CAPTURE=SecretManager.get_bool("PRE_ANALYZE_AT_CAPTURE", True),
             CHAT_INFO_TIMEOUT_S=SecretManager.get_float("CHAT_INFO_TIMEOUT_S", 15.0, required=False),
+            REALTIME_RESOLVE_PREFETCH=SecretManager.get_bool("REALTIME_RESOLVE_PREFETCH", True),
             PIPELINE_ENRICH_DB_TIMEOUT_S=SecretManager.get_float("PIPELINE_ENRICH_DB_TIMEOUT_S", 0.0, required=False),
             QUEUE_RECOVERED_PRIORITY=SecretManager.get_int("QUEUE_RECOVERED_PRIORITY", 6, required=False),
             LATE_EVENT_MAX_AGE_SECONDS=max(0, SecretManager.get_int("LATE_EVENT_MAX_AGE_SECONDS", 21600, required=False)),
