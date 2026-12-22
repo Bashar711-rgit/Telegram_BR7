@@ -449,3 +449,26 @@ async def test_pre_analyze_respects_allowlist_and_flag(cfg_set):
     cfg_set("PRE_ANALYZE_AT_CAPTURE", False)
     mon2, _ = _pre_mon(_StubDB())
     assert await mon2._pre_analyze_reject(dict(ev)) is False
+
+
+async def test_await_capped_returns_at_cap_even_if_cancel_is_slow():
+    import monitors
+
+    done = []
+
+    async def _slow_uncancellable():
+        try:
+            await asyncio.sleep(0.6)
+        except asyncio.CancelledError:  # يحاكي استعلام DB لا يُلغى فوراً
+            await asyncio.sleep(0.6)
+            raise
+        done.append(1)
+        return "late"
+
+    t0 = time.perf_counter()
+    with pytest.raises(asyncio.TimeoutError):
+        await monitors.EnhancedAccountMonitor._await_capped(_slow_uncancellable(), 0.1)
+    assert time.perf_counter() - t0 < 0.35  # السقف حقيقي
+    await asyncio.sleep(0.7)
+    assert done == [1]  # المهمة أكملت خلفياً
+    assert await monitors.EnhancedAccountMonitor._await_capped(asyncio.sleep(0, "ok"), 1.0) == "ok"

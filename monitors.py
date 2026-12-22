@@ -3095,8 +3095,8 @@ class EnhancedAccountMonitor:
                 getattr(CFG, "PIPELINE_ENRICH_TIMEOUT_S", 1.5) or 1.5))
             try:
                 if _cap > 0:
-                    await asyncio.wait_for(
-                        self._enrich_sender_via_resolver(data), timeout=_cap)
+                    await self._await_capped(
+                        self._enrich_sender_via_resolver(data), _cap)
                 else:
                     await self._enrich_sender_via_resolver(data)
             except asyncio.TimeoutError:
@@ -3117,7 +3117,7 @@ class EnhancedAccountMonitor:
             _cap = 0.0
         try:
             if _cap > 0:
-                await asyncio.wait_for(self._enrich_sender_from_db(data), timeout=_cap)
+                await self._await_capped(self._enrich_sender_from_db(data), _cap)
             else:
                 await self._enrich_sender_from_db(data)
         except Exception:
@@ -5097,9 +5097,9 @@ class EnhancedAccountMonitor:
             )
             if not data.get("_recovered"):
                 # v19.2.0: سقف للإثراء الملاحي — المهلة تسقط إلى verify_navigation
-                nav_sender_username = await asyncio.wait_for(
+                nav_sender_username = await self._await_capped(
                     _nav_coro,
-                    timeout=max(0.1, float(getattr(CFG, "ALERT_NAV_TIMEOUT_S", 0.6) or 0.6)))
+                    max(0.1, float(getattr(CFG, "ALERT_NAV_TIMEOUT_S", 0.6) or 0.6)))
             else:
                 nav_sender_username = await _nav_coro
         except Exception as nav_err:
@@ -5132,8 +5132,8 @@ class EnhancedAccountMonitor:
             if _sw_s > 0:
                 try:
                     from sender_resolver import sender_intel as _si_wait
-                    _sw_res = await asyncio.wait_for(
-                        _si_wait.resolve_entity(send_client, int(sender_id)), timeout=_sw_s)
+                    _sw_res = await self._await_capped(
+                        _si_wait.resolve_entity(send_client, int(sender_id)), _sw_s)
                     if _sw_res is not None and getattr(_sw_res, "ok", False):
                         _sw_u = _mc_clean_username(getattr(getattr(_sw_res, "entity", None), "username", None))
                         if _sw_u and not (sender_username or data.get("sender_username")):
@@ -5972,6 +5972,23 @@ class EnhancedAccountMonitor:
                 logger.debug(f"reply_fix task crashed: {type(exc).__name__}")
 
         task.add_done_callback(_swallow)
+
+    @staticmethod
+    async def _await_capped(coro: Any, timeout: float) -> Any:
+        """v19.5.0: انتظار بسقف حقيقي — عند التجاوز يُرفع TimeoutError فوراً
+        وتكمل المهمة خلفياً (asyncio.wait_for كان ينتظر اكتمال الإلغاء، أي
+        نهاية استعلام DB الجاري، فيتجاوز السقف 0.25s إلى ~0.9s حياً)."""
+        task = asyncio.ensure_future(coro)
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except asyncio.TimeoutError:
+            def _swallow(t: "asyncio.Future") -> None:
+                try:
+                    t.exception()
+                except BaseException:
+                    pass
+            task.add_done_callback(_swallow)
+            raise
 
     @staticmethod
     async def _await_planned(task: Any, data: Optional[Dict[str, Any]] = None) -> None:
