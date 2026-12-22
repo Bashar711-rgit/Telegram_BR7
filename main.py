@@ -3392,6 +3392,31 @@ class EnhancedTelegramBot:
         except Exception as _mg_err:
             logger.warning(f"memory_guard start skipped: {type(_mg_err).__name__}: {_mg_err}")
 
+        # v19.6.0: كاشات المسار الحرج في الذاكرة قبل أول حدث — الميزات/المصادر/
+        # القواعد/القائمة المسموحة/حظر المسارات/آخر تنبيه لكل مرسل. بعدها لا
+        # ينتظر الالتقاط ولا الإرسال DB (تحديث خلفي عند انتهاء الصلاحية).
+        try:
+            import hotpath as _hp_boot
+            if _hp_boot.cp_v2():
+                _warm = await self.db.warm_hot_caches()
+                # تسخين المسارات الكسولة للمحلل (تهيئة أول استخدام كانت تكلف
+                # ~1.7s جدارياً على 0.15 vCPU لأول رسالة بعد الإقلاع).
+                _t_aw = time.perf_counter()
+                for _wt in ("ابي احد يحل لي واجب رياضيات ضروري اليوم",
+                            "السلام عليكم ورحمة الله", "مين يعرف مدرس فيزياء خصوصي؟",
+                            # يحمّل ملفات langdetect الكسولة (~364ms CPU أول مرة)
+                            "هذا رابط الملف https://example.com/file مين يساعدني"):
+                    try:
+                        await self.filter.analyze(_wt)
+                    except Exception:
+                        pass
+                _warm["analyzer_ms"] = round((time.perf_counter() - _t_aw) * 1000.0, 1)
+                logger.info(f"critical-path v2 on | hot caches warmed: {_warm}")
+            else:
+                logger.info("critical-path v2 OFF (CRITICAL_PATH_V2=false) — legacy waits")
+        except Exception as _wh_err:
+            logger.warning(f"hot cache warm-up skipped: {type(_wh_err).__name__}: {_wh_err}")
+
         # v19.6.0: مجسات قياس المسار الحرج (رصد فقط): تأخر الحلقة، توقفات
         # GC، خنق CPU من cgroup. تكلفتها ~10 إيقاظات/ثانية بلا I/O.
         try:
@@ -3831,6 +3856,11 @@ class EnhancedTelegramBot:
             # حالاً، مع احترام cooldown نفسه (حماية من عواصف الإصلاح).
             self.alert_bot.on_membership_lost = self._on_alertbot_membership_lost
             await self.alert_bot.check_membership()
+            # v19.6.0: اتصال Bot API دافئ دائماً (getMe عند الخمول فقط)
+            try:
+                self.alert_bot.start_keepwarm()
+            except Exception as _kw_err:
+                logger.debug(f"alert keep-warm skipped: {type(_kw_err).__name__}")
             # ══ v14.9.1: الأزرار عبر Bot API حصراً — بوت غير عضو = تنبيهات
             # بلا أزرار. محاولة إصلاح ذاتي فورية + حلقة مراقبة تحدّث الحالة
             # وتعيد المحاولة بعد cooldown، وتكشف الاستعادة اليدوية سريعاً.

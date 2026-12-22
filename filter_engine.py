@@ -85,6 +85,7 @@ from security import (
 )
 from metrics import BoundedMetrics
 import latency_probe as _lp  # v19.6.0: قياس فقط
+import hotpath as _hp  # v19.6.0: مفتاح المسار الحرج
 from adaptive import AdaptiveWeights
 
 FILTER_ENGINE_VERSION: Final[str] = "14.5.1"
@@ -1709,16 +1710,23 @@ class EnhancedFilter:
             _lp.rec("an_text_ms", (_t_pre - start) * 1000.0)
             loop = asyncio.get_running_loop()
             _t_hop0 = time.perf_counter()
-            core_result, _core_ms, _det_ms = await loop.run_in_executor(
-                self._filter_executor,
-                self._analyze_core_timed,
-                cleaned,
-                original,
-                original_text,
-                is_arabic,
-                arabic_ratio,
-                start,
-            )
+            if _hp.cp_v2():
+                # v19.6.0: النواة مباشرة على الحلقة — GIL يمنع أي توازٍ فعلي،
+                # والقفزة للخيط كانت تكلفة صرفة (p50 0.18ms، p99 0.56ms) مع
+                # تبديل سياق إضافي على 0.15 vCPU. النواة p99≈1.6ms محلياً.
+                core_result, _core_ms, _det_ms = self._analyze_core_timed(
+                    cleaned, original, original_text, is_arabic, arabic_ratio, start)
+            else:
+                core_result, _core_ms, _det_ms = await loop.run_in_executor(
+                    self._filter_executor,
+                    self._analyze_core_timed,
+                    cleaned,
+                    original,
+                    original_text,
+                    is_arabic,
+                    arabic_ratio,
+                    start,
+                )
             _hop_ms = (time.perf_counter() - _t_hop0) * 1000.0
             _lp.rec("an_core_ms", _core_ms)
             _lp.rec("an_detect_ms", _det_ms)
@@ -2479,3 +2487,12 @@ class ModerationService:
 
     def shutdown(self) -> None:
         self.filter.shutdown()
+
+
+# v19.6.0: الأنماط الثابتة الخطية تُنفَّذ مباشرة (security.register_inline_safe)
+try:
+    from security import register_inline_safe as _reg_inline
+    from config import PHONE_PATTERN as _P1, URL_PATTERN as _P2, EMOJI_PATTERN as _P3
+    _reg_inline(_P1, _P2, _P3, EnhancedFilter._REPEAT_CHARS_PATTERN)
+except Exception:  # pragma: no cover
+    pass

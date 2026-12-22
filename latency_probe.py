@@ -468,6 +468,14 @@ def event_rx_ts(event: Any) -> Optional[float]:
 # ───────────────────────── اللقطة الموحدة ─────────────────────────
 
 
+def _cp_flag() -> Any:
+    try:
+        import hotpath as _hp
+        return _hp.cp_v2()
+    except Exception:
+        return None
+
+
 def snapshot() -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     try:
@@ -477,6 +485,7 @@ def snapshot() -> Dict[str, Any]:
             "gc_threshold": list(gc.get_threshold()),
             "gc_frozen": gc.get_freeze_count() if hasattr(gc, "get_freeze_count") else None,
             "pid_threads": threading.active_count(),
+            "critical_path_v2": _cp_flag(),
         }
         out["cpu"] = cpu_snapshot()
         out["reservoirs_ms"] = {k: r.snapshot() for k, r in sorted(_RES.items())}

@@ -753,6 +753,17 @@ class LinkAccessMixin:
                 if secs > 0 and row["consecutive_fail"] >= _BLOCK_AFTER_CONSECUTIVE_FAILS:
                     row["blocked_until"] = now + secs
             await self._v176_upsert("sender_route_health", ("sender_id", "route"), row)
+            # v19.6.0: كتابة متزامنة في لقطة الحظر (فحص الإرسال بلا DB)
+            try:
+                snap = getattr(self, "_route_block_snap", None)
+                if snap is not None:
+                    bu = _f(row.get("blocked_until"))
+                    if bu and bu > now:
+                        snap[(sid, r)] = bu
+                    else:
+                        snap.pop((sid, r), None)
+            except Exception:
+                pass
             return True
         except Exception as e:
             logger.debug(f"record_sender_route_outcome skipped: {type(e).__name__}: {str(e)[:120]}")
@@ -766,6 +777,40 @@ class LinkAccessMixin:
             return {r["route"]: r for r in rows}
         except Exception:
             return {}
+
+    async def load_route_block_snapshot(self) -> int:
+        """v19.6.0: لقطة المسارات المحظورة حالياً في الذاكرة (المجموعة صغيرة)."""
+        now = time.time()
+        rows = await self._fetchall(
+            "SELECT sender_id, route, blocked_until FROM sender_route_health "
+            "WHERE blocked_until > ?", (now,))
+        snap: Dict[Tuple[int, str], float] = {}
+        for r in rows or []:
+            bu = _f(r.get("blocked_until"))
+            if bu and bu > now:
+                snap[(int(r["sender_id"]), str(r["route"]))] = bu
+        self._route_block_snap = snap
+        self._route_block_loaded_at = now
+        return len(snap)
+
+    def route_blocked_fast(self, sender_id: int, route: str) -> Optional[bool]:
+        """v19.6.0: فحص من الذاكرة. None = لا لقطة بعد (المتصل يعود لـ DB).
+
+        التحديث خلفي كل 60 ث (نفس عمر كاش المرسل السابق) + كتابة متزامنة
+        عند كل نتيجة مسار في هذه العملية → حداثة مساوية أو أفضل.
+        """
+        snap = getattr(self, "_route_block_snap", None)
+        if snap is None:
+            return None
+        now = time.time()
+        if now - float(getattr(self, "_route_block_loaded_at", 0.0) or 0.0) > 60.0:
+            try:
+                import hotpath as _hp
+                _hp.swr_spawn("route_blocks", self.load_route_block_snapshot)
+            except Exception:
+                pass
+        until = snap.get((int(sender_id), str(route)))
+        return bool(until and until > now)
 
     async def is_sender_route_blocked(self, sender_id: int, route: str) -> bool:
         try:

@@ -93,10 +93,30 @@ def get_regex_guard_stats() -> Dict[str, Any]:
     return out
 
 
+# v19.6.0: أنماط ثابتة خطية الزمن (بلا تكميمات متداخلة) تُنفَّذ مباشرة —
+# بدون وحدة `regex` لا مهلة حقيقية أصلاً، والقفزة لخيط كانت تكلفة صرفة
+# (قياس: 4 أنماط 0.010ms مباشرة مقابل 0.68ms عبر الخيوط، نتائج متطابقة).
+_INLINE_SAFE_IDS: set = set()
+
+
+def register_inline_safe(*patterns: Any) -> None:
+    for p in patterns:
+        if p is not None:
+            _INLINE_SAFE_IDS.add(id(p))
+
+
 def _cap(text: str) -> str:
     if not text:
         return ""
     return text if len(text) <= MAX_REGEX_INPUT_LEN else text[:MAX_REGEX_INPUT_LEN]
+
+
+def _cp_v2() -> bool:
+    try:
+        import hotpath as _hp
+        return _hp.cp_v2()
+    except Exception:
+        return False
 
 
 def _cfg_value(name: str, default: Any, cast: Callable[[Any], Any]) -> Any:
@@ -277,6 +297,15 @@ class SafeRegexExecutor:
         if is_regex:
             _inc("regex_module_calls")
         call = self._make_call(compiled, is_regex, op, capped)
+        if id(pattern) in _INLINE_SAFE_IDS and _cp_v2():
+            _inc("inline_calls")
+            try:
+                res = call()
+                return res if res is not None or op == "search" else []
+            except Exception as exc:  # noqa: BLE001
+                _inc("errors")
+                logger.debug("safe_regex_error_inline | pattern={} err={}", pattern, exc)
+                return self._default(op)
 
         future = self._submit_future(call)
         if future is None:

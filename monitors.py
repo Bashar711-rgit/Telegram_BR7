@@ -155,7 +155,11 @@ from collections import defaultdict, deque, OrderedDict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Set
 from cachetools import LRUCache, TTLCache
+import copy
+# v19.6.0: تحليل الالتقاط يُعاد استخدامه في _analyze_and_alert (مفتاح chat,msg)
+_PRE_ANALYSIS: TTLCache = TTLCache(maxsize=4096, ttl=300)
 import latency_probe as _lp  # v19.6.0: قياس المسار الحرج فقط
+import hotpath as _hp  # v19.6.0: مفتاح المسار الحرج
 from loguru import logger
 from telethon import TelegramClient, events
 from telethon.errors import (
@@ -1746,10 +1750,33 @@ class EnhancedAccountMonitor:
             catch_up=bool(getattr(CFG, "TELEGRAM_CATCH_UP", True)),
         )
 
-    async def _chat_info(self, client: TelegramClient, chat_id: int, message_id: int, chat_access_hash: Optional[int] = None, chat_username: Optional[str] = None) -> Dict[str, Any]:
+    async def _chat_info(self, client: TelegramClient, chat_id: int, message_id: int, chat_access_hash: Optional[int] = None, chat_username: Optional[str] = None, chat_title: Optional[str] = None) -> Dict[str, Any]:
         cache_key = chat_id; entity = None
         async with self._cache_lock: entity = self._entity_cache.get(cache_key)
-        if entity is None:
+        _v2_bg = False
+        if entity is None and _hp.cp_v2() and getattr(CFG, "ALERT_LINK_FIXES_ENABLED", False):
+            # v19.6.0: لا حل شبكي على مسار الإرسال — عنوان/يوزرنيم الحدث
+            # يكفيان للبطاقة والروابط؛ الكيان يُحل في الخلفية للكاش (600 ث).
+            _v2_bg = True
+            if self._entity_negative_cache.get(cache_key) is None and cache_key not in self.__dict__.setdefault("_chat_bg_inflight", set()):
+                self._chat_bg_inflight.add(cache_key)
+                _lp.inc("v2_chat_info_bg")
+
+                async def _ci_bg(_k=cache_key):
+                    try:
+                        _e = await asyncio.wait_for(self._entity_cb.call(
+                            lambda: resolve_chat_entity(
+                                client, {"chat_id": chat_id, "chat_access_hash": chat_access_hash,
+                                         "username": chat_username})), timeout=15.0)
+                        if _e is not None:
+                            async with self._cache_lock:
+                                self._entity_cache[_k] = _e
+                    except Exception:
+                        pass
+                    finally:
+                        self._chat_bg_inflight.discard(_k)
+                spawn_bg(_ci_bg(), name="chat_info_bg")
+        if entity is None and not _v2_bg:
             neg_cached = self._entity_negative_cache.get(cache_key)
             if neg_cached is None:
                 # v19.5.0: سقف قابل للضبط (CHAT_INFO_TIMEOUT_S، افتراضي 15s كما
@@ -1823,6 +1850,8 @@ class EnhancedAccountMonitor:
                                 break
                 except Exception:
                     pass
+        if not title and _v2_bg:
+            title = chat_title or (profile or {}).get("title") or None
         if not cand:
             cand = _nav_valid_username(chat_username) and _mc_clean_username(chat_username) or ""
         if not cand and profile:
@@ -2693,6 +2722,14 @@ class EnhancedAccountMonitor:
         decision = (analysis or {}).get("decision", "ignore")
         if decision != "ignore":
             event_data["_pre_decision"] = decision
+            if _hp.cp_v2() and isinstance(analysis, dict):
+                # v19.6.0: نفس الدالة على نفس النص (FilterPolicy نفسها) ⇒ النتيجة
+                # متطابقة؛ تُعاد في _analyze_and_alert بدل تحليل ثانٍ كامل.
+                try:
+                    _PRE_ANALYSIS[(event_data.get("chat_id"), event_data.get("message_id"))] = (
+                        _v.stripped_text, copy.deepcopy(analysis))
+                except Exception:
+                    pass
             return False
         sender_id = event_data.get("sender_id", 0)
         chat_id = event_data.get("chat_id", 0)
@@ -2759,7 +2796,11 @@ class EnhancedAccountMonitor:
                 return False
             if await checker():
                 return False
-        verdict, _meta = await asyncio.to_thread(fg.evaluate, text)
+        if _hp.cp_v2():
+            # v19.6.0: مسح Aho-Corasick خطي (0.06ms) — مباشرة بدل قفزة خيط (0.24ms)
+            verdict, _meta = fg.evaluate(text)
+        else:
+            verdict, _meta = await asyncio.to_thread(fg.evaluate, text)
         if verdict != "reject":
             return False
         if getattr(CFG, "ANTISPAM_ENABLED", True):
@@ -3277,6 +3318,12 @@ class EnhancedAccountMonitor:
             cap = max(0.0, float(getattr(CFG, "ALERT_FACTS_WAIT_S", 0.3) or 0.0))
         except Exception:
             cap = 0.3
+        if _hp.cp_v2() and not data.get("_recovered"):
+            # v19.6.0: الحقائق اختيارية — تُستخدم إن اكتملت، ولا انتظار
+            # (القياس الحي: كانت تبلغ سقف 100ms في كل تنبيه تقريباً).
+            if task is not None and not task.done():
+                _lp.inc("v2_facts_pending_at_send")
+            cap = 0.0
         if task is None:
             if data.get("_recovered"):
                 await self._load_v176_facts(data, sender_id=sender_id, chat_id=chat_id)
@@ -4061,7 +4108,13 @@ class EnhancedAccountMonitor:
             # v18.8.0: إثراء مقيّد بسقف (كان بلا سقف) + fallback DB كما هو
             await self._enrich_sender_bounded(data, draining=_draining)
         elif data.get("sender_id") and not data.get("sender_username"):
-            await self._enrich_sender_from_db_capped(data)
+            if _hp.cp_v2() and not data.get("_recovered"):
+                # v19.6.0: إثراء عرض فقط — خلفي على data نفسها (إن اكتمل قبل
+                # البناء ظهر في البطاقة). القياس: كان يبلغ سقف 200ms على DB بعيد.
+                spawn_bg(self._enrich_sender_from_db(data), name="enrich_db_bg")
+                _lp.inc("v2_enrich_db_bg")
+            else:
+                await self._enrich_sender_from_db_capped(data)
         _lat_mark(data, "enriched")
         if not await self._validate_event(data): return
         _lat_mark(data, "validated")
@@ -4243,11 +4296,26 @@ class EnhancedAccountMonitor:
             # Python + fuzzy + 7 passes regex لكل رسالة مرفوضة (98.6%
             # من الحركة) — فشل-آمن: أي خلل → تحليل كامل كما اليوم.
             _fg_skip = False
+            _reused = None
+            if _hp.cp_v2():
+                try:
+                    _pre = _PRE_ANALYSIS.pop((data.get("chat_id"), data.get("message_id")), None)
+                    if _pre is not None and _pre[0] == validated_text:
+                        _reused = _pre[1]
+                except Exception:
+                    _reused = None
+            if _reused is not None:
+                analysis = _reused
+                _fg_skip = True
+                _lp.inc("v2_analysis_reused")
             try:
                 from fast_gate import get_fast_gate as _get_fg
-                _fg = _get_fg()
-                if _fg is not None:
+                _fg = _get_fg() if _reused is None else None
+                if _fg is not None and _hp.cp_v2():
+                    _fg_verdict, _fg_meta = _fg.evaluate(validated_text)
+                elif _fg is not None:
                     _fg_verdict, _fg_meta = await asyncio.to_thread(_fg.evaluate, validated_text)
+                if _fg is not None:
                     if _fg_verdict == "reject":
                         _fg_skip = True
                         self._stats["fast_gate_rejected"] = self._stats.get("fast_gate_rejected", 0) + 1
@@ -5023,7 +5091,23 @@ class EnhancedAccountMonitor:
         try:
             _rr_task = (self.__dict__.get("_rr_prefetch") or {}).pop(
                 (data.get("chat_id"), data.get("message_id")), None)
-            if _rr_task is not None:
+            if _hp.cp_v2() and not data.get("_recovered"):
+                # v19.6.0: يُستخدم الحل إن اكتمل؛ وإلا يُكمل في الخلفية
+                # (يكتب الهوية في DB/الكاش للتنبيهات التالية) بلا حجب الإرسال.
+                if _rr_task is None:
+                    _rr_task = spawn_bg(self._v177_realtime_resolve(data), name="rr_bg")
+                if _rr_task is not None and not _rr_task.done():
+                    _lp.inc("v2_rr_pending_at_send")
+                    _had_u = bool(data.get("sender_username"))
+
+                    def _rr_late(_t, _d=data, _had=_had_u):
+                        try:
+                            if not _had and _d.get("sender_username"):
+                                _lp.inc("v2_rr_late_username")
+                        except Exception:
+                            pass
+                    _rr_task.add_done_callback(_rr_late)
+            elif _rr_task is not None:
                 try:
                     _rr_cap = max(0.5, float(getattr(CFG, "REALTIME_SENDER_RESOLVE_TIMEOUT_S", 1.2) or 1.2))
                 except Exception:
@@ -5169,6 +5253,9 @@ class EnhancedAccountMonitor:
             )
             return False
         chat_info = await self._chat_info(send_client, chat_id, message_id, chat_access_hash=chat_access_hash, chat_username=chat_username)
+        if _hp.cp_v2() and not chat_info.get("title") and data.get("chat_title"):
+            # v19.6.0: الكيان يُحل في الخلفية — عنوان الحدث نفسه للبطاقة
+            chat_info["title"] = data.get("chat_title")
         chat_info["id"] = chat_id
         chat_info["message_id"] = message_id
         chat_info["username"] = chat_username
@@ -5193,7 +5280,23 @@ class EnhancedAccountMonitor:
                 monitor=self, data=data, chat_info=chat_info,
                 event_chat_username=chat_username, send_client=send_client,
             )
-            if not data.get("_recovered"):
+            if _hp.cp_v2() and not data.get("_recovered"):
+                # v19.6.0: القياس الحي — الإثراء الملاحي بلغ سقف 250ms في كل
+                # تنبيه تقريباً (خطوة DB/شبكة لا تكتمل) فلم يصل أثره للبطاقة.
+                # على المسار: يوزرنيم الحدث أو كاش الكيانات (ذاكرة)، والإثراء
+                # الكامل يُكمل في الخلفية (يتعلّم للتنبيهات التالية).
+                try:
+                    from sender_resolver import sender_intel as _si_nav
+                    nav_sender_username = (_mc_clean_username(sender_username)
+                                           or _mc_clean_username(_si_nav.cached_username(sender_id)))
+                except Exception:
+                    nav_sender_username = None
+                nav_sender_username = nav_sender_username or None
+                if nav_sender_username and not data.get("sender_username"):
+                    data["sender_username"] = nav_sender_username
+                spawn_bg(_nav_coro, name="nav_bg")
+                _lp.inc("v2_nav_bg")
+            elif not data.get("_recovered"):
                 # v19.2.0: سقف للإثراء الملاحي — المهلة تسقط إلى verify_navigation
                 nav_sender_username = await self._await_capped(
                     _nav_coro,
@@ -5221,6 +5324,7 @@ class EnhancedAccountMonitor:
         # الحل الحي فعلاً لهذا الحدث (_v177_resolve_attempted) — محاولة
         # شبكية واحدة مقيدة لكل تنبيه بدل اثنتين متتاليتين بلا قيمة.
         if (getattr(CFG, "ALERT_LINK_FIXES_ENABLED", False)
+                and not (_hp.cp_v2() and not data.get("_recovered"))
                 and not data.get("_v177_resolve_attempted")
                 and int(sender_id or 0) > 0
                 and not (sender_username or data.get("sender_username")

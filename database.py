@@ -75,6 +75,8 @@ from loguru import logger
 
 from config import CFG, json_dumps, json_loads
 from link_access_db import LinkAccessMixin  # v17.6: الوصول للمرسل وللرسالة
+import hotpath as _hp  # v19.6.0: كاش المسار الحرج بلا انتظار DB
+from latency_probe import inc as _lp_inc
 
 # =============================================================================
 # Conditional imports
@@ -414,6 +416,9 @@ class EnhancedDatabase(LinkAccessMixin):
         self._rule_hits_pending: Dict[int, int] = {}
         self._allowed_cache: Optional[Tuple[float, set, set]] = None
         self._features_cache: Dict[str, Tuple[float, bool]] = {}
+        # v19.6.0: آخر تنبيه لكل مرسل في الذاكرة (الكاتب الوحيد هو هذه العملية)
+        self._last_alert_mem: Dict[int, Tuple[float, float]] = {}
+        self._last_alert_mem_ready: bool = False
 
         self._backup_failure_count: int = 0
         self._backup_failure_threshold: int = 3
@@ -4590,6 +4595,7 @@ class EnhancedDatabase(LinkAccessMixin):
                 try:
                     sid = int(rec.sender_id or 0)
                     ts = float(rec.timestamp or time.time())
+                    self.note_alert_time(sid, ts)
                     if self.db_type == "sqlite":
                         await self._execute(
                             "UPDATE sender_stats "
@@ -4670,6 +4676,7 @@ class EnhancedDatabase(LinkAccessMixin):
                         try:
                             sid = int(rec.sender_id or 0)
                             ts = float(rec.timestamp or time.time())
+                            self.note_alert_time(sid, ts)
                             if self.db_type == "sqlite":
                                 await self._execute(
                                     "UPDATE sender_stats "
@@ -5059,10 +5066,18 @@ class EnhancedDatabase(LinkAccessMixin):
             cached = self._can_send_alert_cache.get(sender_id)
             if cached is not None and now < cached[1]:
                 return cached[0]
-            row = await self._fetchone(
-                "SELECT last_alert_time, reputation_score FROM sender_stats WHERE sender_id = ?",
-                (sender_id,),
-            )
+            if _hp.cp_v2() and self._last_alert_mem_ready:
+                # v19.6.0: الذاكرة مرجعية — هذه العملية كاتب last_alert_time
+                # الوحيد، والتحميل الأولي يغطي نافذة التهدئة قبل الإقلاع.
+                # السمعة المجهولة = 0 → أطول تهدئة (لا إضعاف لمنع الإغراق).
+                mem = self._last_alert_mem.get(int(sender_id or 0))
+                row = {"last_alert_time": mem[0], "reputation_score": mem[1]} if mem else None
+                _lp_inc("cooldown_mem")
+            else:
+                row = await self._fetchone(
+                    "SELECT last_alert_time, reputation_score FROM sender_stats WHERE sender_id = ?",
+                    (sender_id,),
+                )
             if row and row.get("last_alert_time"):
                 elapsed = now - float(row["last_alert_time"])
                 rep = float(row.get("reputation_score") or 50.0)
@@ -5092,6 +5107,69 @@ class EnhancedDatabase(LinkAccessMixin):
 
     def _invalidate_can_send_alert(self, sender_id: int) -> None:
         self._can_send_alert_cache.pop(sender_id, None)
+
+    def note_alert_time(self, sender_id: Any, ts: Any = None) -> None:
+        """v19.6.0: آخر تنبيه للمرسل في الذاكرة — يُستدعى مع كل كتابة last_alert_time."""
+        try:
+            sid = int(sender_id or 0)
+            if sid <= 0:
+                return
+            t = float(ts or time.time())
+            prev = self._last_alert_mem.get(sid)
+            self._last_alert_mem[sid] = (max(t, prev[0]) if prev else t, prev[1] if prev else 0.0)
+            self._can_send_alert_cache.pop(sid, None)
+            if len(self._last_alert_mem) > 20000:
+                horizon = time.time() - self._cooldown_horizon_s()
+                for k in [k for k, v in self._last_alert_mem.items() if v[0] < horizon]:
+                    self._last_alert_mem.pop(k, None)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _cooldown_horizon_s() -> float:
+        try:
+            return max(10.0, float(CFG.ALERT_COOLDOWN)) + 60.0
+        except Exception:
+            return 3600.0
+
+    async def warm_hot_caches(self) -> Dict[str, Any]:
+        """v19.6.0: تحميل كاشات المسار الحرج قبل أول حدث (لا انتظار DB لاحقاً)."""
+        out: Dict[str, Any] = {}
+        t0 = time.perf_counter()
+        for name, fn in (("sources", self._load_sources), ("rules", self._load_rules),
+                         ("allowed", self._load_allowed)):
+            try:
+                await fn()
+                out[name] = "ok"
+            except Exception as e:
+                out[name] = f"err:{type(e).__name__}"
+        try:
+            for key in list(self.FEATURE_REGISTRY):
+                await self._load_feature(key)
+            out["features"] = len(self.FEATURE_REGISTRY)
+        except Exception as e:
+            out["features"] = f"err:{type(e).__name__}"
+        try:
+            horizon = time.time() - self._cooldown_horizon_s()
+            rows = await self._fetchall(
+                "SELECT sender_id, last_alert_time, reputation_score FROM sender_stats "
+                "WHERE last_alert_time > ?", (horizon,))
+            for r in rows:
+                sid = int(r["sender_id"])
+                t = float(r["last_alert_time"] or 0.0)
+                prev = self._last_alert_mem.get(sid)
+                self._last_alert_mem[sid] = (max(t, prev[0]) if prev else t,
+                                             float(r.get("reputation_score") or 0.0))
+            self._last_alert_mem_ready = True
+            out["recent_senders"] = len(rows)
+        except Exception as e:
+            out["recent_senders"] = f"err:{type(e).__name__}"
+        try:
+            out["route_blocks"] = await self.load_route_block_snapshot()
+        except Exception as e:
+            out["route_blocks"] = f"err:{type(e).__name__}"
+        out["ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        return out
 
     async def is_duplicate(self, h: str) -> bool:
         async with self._hash_lock:
@@ -5363,13 +5441,20 @@ class EnhancedDatabase(LinkAccessMixin):
             cached = self._features_cache.get(key)
             if cached is not None and now < cached[0]:
                 return cached[1]
-            row = await self._fetchone("SELECT enabled FROM features WHERE key = ?", (key,))
-            enabled = bool(row["enabled"]) if row else self._features_defaults()[key]
-            ttl = max(5.0, float(os.getenv("FEATURES_CACHE_TTL", "30")))
-            self._features_cache[key] = (now + ttl, enabled)
-            return enabled
+            if cached is not None and _hp.cp_v2():
+                # v19.6.0: القيمة المنتهية فوراً + تحديث خلفي واحد
+                _hp.swr_spawn(f"feature:{key}", lambda: self._load_feature(key))
+                return cached[1]
+            return await self._load_feature(key)
         except Exception:
             return True
+
+    async def _load_feature(self, key: str) -> bool:
+        row = await self._fetchone("SELECT enabled FROM features WHERE key = ?", (key,))
+        enabled = bool(row["enabled"]) if row else self._features_defaults()[key]
+        ttl = max(5.0, float(os.getenv("FEATURES_CACHE_TTL", "30")))
+        self._features_cache[key] = (time.time() + ttl, enabled)
+        return enabled
 
     async def list_features(self) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
@@ -5550,6 +5635,13 @@ class EnhancedDatabase(LinkAccessMixin):
     def invalidate_sources_cache(self) -> None:
         self._sources_cache = None
 
+    async def _load_sources(self) -> set:
+        rows = await self._fetchall("SELECT chat_id FROM sources WHERE enabled = 1")
+        allowed_set = {int(r["chat_id"]) for r in rows}
+        ttl = max(5.0, float(os.getenv("SOURCES_CACHE_TTL", "30")))
+        self._sources_cache = (time.time() + ttl, allowed_set)
+        return allowed_set
+
     async def add_source(self, chat_id: int, username: str = "", title: str = "",
                          type_: str = "", added_by: str = "panel",
                          notes: str = "") -> bool:
@@ -5687,11 +5779,11 @@ class EnhancedDatabase(LinkAccessMixin):
             now = time.time()
             if self._sources_cache is not None and now < self._sources_cache[0]:
                 allowed_set = self._sources_cache[1]
+            elif self._sources_cache is not None and _hp.cp_v2():
+                allowed_set = self._sources_cache[1]
+                _hp.swr_spawn("sources", self._load_sources)
             else:
-                rows = await self._fetchall("SELECT chat_id FROM sources WHERE enabled = 1")
-                allowed_set = {int(r["chat_id"]) for r in rows}
-                ttl = max(5.0, float(os.getenv("SOURCES_CACHE_TTL", "30")))
-                self._sources_cache = (now + ttl, allowed_set)
+                allowed_set = await self._load_sources()
             if not allowed_set:
                 return True
             return int(chat_id) in allowed_set
@@ -5859,6 +5951,22 @@ class EnhancedDatabase(LinkAccessMixin):
 
     def invalidate_rules_cache(self) -> None:
         self._rules_cache = None
+
+    async def _enabled_rules(self) -> List[Dict[str, Any]]:
+        now = time.time()
+        if self._rules_cache is not None and now < self._rules_cache[0]:
+            return self._rules_cache[1]
+        if self._rules_cache is not None and _hp.cp_v2():
+            _hp.swr_spawn("rules", self._load_rules)
+            return self._rules_cache[1]
+        return await self._load_rules()
+
+    async def _load_rules(self) -> List[Dict[str, Any]]:
+        rules = await self.list_rules(limit=200)
+        rules = [r for r in rules if r.get("enabled")]
+        ttl = max(5.0, float(os.getenv("RULES_CACHE_TTL", "30")))
+        self._rules_cache = (time.time() + ttl, rules)
+        return rules
         try:
             pending = self._rule_hits_pending
             if pending:
@@ -5895,14 +6003,7 @@ class EnhancedDatabase(LinkAccessMixin):
     async def apply_rules(self, text: str, source_chat_id: int = 0,
                           sender_id: int = 0, confidence: float = 0.0) -> Optional[Dict[str, Any]]:
         try:
-            now = time.time()
-            if self._rules_cache is not None and now < self._rules_cache[0]:
-                rules = self._rules_cache[1]
-            else:
-                rules = await self.list_rules(limit=200)
-                rules = [r for r in rules if r.get("enabled")]
-                ttl = max(5.0, float(os.getenv("RULES_CACHE_TTL", "30")))
-                self._rules_cache = (now + ttl, rules)
+            rules = await self._enabled_rules()
             if not rules:
                 return None
             haystack = (text or "").lower()
@@ -5948,14 +6049,7 @@ class EnhancedDatabase(LinkAccessMixin):
         يُعطَّل بالكامل عند وجود أي منها. فشل-آمن: الخطأ = True (لا رفض مبكر).
         """
         try:
-            now = time.time()
-            if self._rules_cache is not None and now < self._rules_cache[0]:
-                rules = self._rules_cache[1]
-            else:
-                rules = await self.list_rules(limit=200)
-                rules = [r for r in rules if r.get("enabled")]
-                ttl = max(5.0, float(os.getenv("RULES_CACHE_TTL", "30")))
-                self._rules_cache = (now + ttl, rules)
+            rules = await self._enabled_rules()
             return any(str(r.get("action") or "").lower() == "allow" for r in rules)
         except Exception:
             return True
@@ -6014,11 +6108,17 @@ class EnhancedDatabase(LinkAccessMixin):
         now = time.time()
         if self._allowed_cache is not None and now < self._allowed_cache[0]:
             return self._allowed_cache[1], self._allowed_cache[2]
+        if self._allowed_cache is not None and _hp.cp_v2():
+            _hp.swr_spawn("allowed", self._load_allowed)
+            return self._allowed_cache[1], self._allowed_cache[2]
+        return await self._load_allowed()
+
+    async def _load_allowed(self) -> Tuple[set, set]:
         rows = await self._fetchall("SELECT entity_type, entity_id FROM allowed_entities")
         senders = {int(r["entity_id"]) for r in rows if r["entity_type"] == "sender"}
         chats = {int(r["entity_id"]) for r in rows if r["entity_type"] == "chat"}
         ttl = max(5.0, float(os.getenv("ALLOWED_CACHE_TTL", "30")))
-        self._allowed_cache = (now + ttl, senders, chats)
+        self._allowed_cache = (time.time() + ttl, senders, chats)
         return senders, chats
 
     async def is_sender_allowed(self, sender_id: int) -> bool:
@@ -6215,6 +6315,7 @@ class EnhancedDatabase(LinkAccessMixin):
                 for data in alerts_data:
                     sid = int(data[2])
                     ts = float(data[6])
+                    self.note_alert_time(sid, ts)
                     sender_to_latest_ts[sid] = max(sender_to_latest_ts.get(sid, 0.0), ts)
                     sender_counts[sid] = sender_counts.get(sid, 0) + 1
                 update_params = [
@@ -6246,6 +6347,7 @@ class EnhancedDatabase(LinkAccessMixin):
                 for data in alerts_data:
                     sid = int(data[2])
                     ts = float(data[6])
+                    self.note_alert_time(sid, ts)
                     sender_to_latest_ts[sid] = max(sender_to_latest_ts.get(sid, 0.0), ts)
                     sender_counts[sid] = sender_counts.get(sid, 0) + 1
                 update_params = [

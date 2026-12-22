@@ -196,6 +196,8 @@ import aiohttp
 from loguru import logger
 
 import latency_probe as _lp  # v19.6.0: قياس فقط
+import hotpath as _hp  # v19.6.0
+import os as _os_v196
 
 # v15.0: CFG لقراءة سقف TTL الفحص الاستباقي للعضوية
 # (ALERT_BOT_MEMBERSHIP_TTL_S) — كان الملف بلا وصول للإعدادات إطلاقاً.
@@ -1222,6 +1224,15 @@ class AlertBot:
         except Exception:
             return False
         now = time.time()
+        if _hp.cp_v2():
+            # v19.6.0: لقطة الحظر في الذاكرة — لا استعلام DB قبل الإرسال
+            try:
+                _fast = db.route_blocked_fast(int(sid), str(route))
+            except Exception:
+                _fast = None
+            if _fast is not None:
+                _lp.inc("send_route_check_mem")
+                return bool(_fast)
         try:
             c = self._v176_block_cache.get(_key)
             if c and (now - c[0]) < 60.0:
@@ -1311,14 +1322,57 @@ class AlertBot:
             async with self._session_lock:
                 if self._session is None or self._session.closed:
                     _tc = _lp.make_aiohttp_trace()
+                    _conn = None
+                    if _hp.cp_v2():
+                        # v19.6.0: الافتراضي 15 ث يغلق الاتصال بين التنبيهات
+                        # المتباعدة فيدفع كل تنبيه مصافحة TCP+TLS جديدة
+                        # (~2 RTT إضافية). اتصال دافئ = رحلة واحدة للإرسال.
+                        try:
+                            _ka = float(_os_v196.getenv("ALERT_HTTP_KEEPALIVE_S", "120") or 120)
+                        except Exception:
+                            _ka = 120.0
+                        _conn = aiohttp.TCPConnector(keepalive_timeout=max(15.0, _ka),
+                                                     ttl_dns_cache=600)
                     self._session = aiohttp.ClientSession(
+                        connector=_conn,
                         timeout=aiohttp.ClientTimeout(total=self.timeout),
                         trace_configs=[_tc] if _tc is not None else None,
                     )
         return self._session
 
+    def start_keepwarm(self) -> None:
+        """v19.6.0: getMe خفيف عند الخمول ليبقى اتصال Bot API دافئاً."""
+        if not _hp.cp_v2() or not self.token:
+            return
+        try:
+            period = float(_os_v196.getenv("ALERT_HTTP_KEEPWARM_S", "40") or 40)
+        except Exception:
+            period = 40.0
+        if period <= 0:
+            return
+        t = getattr(self, "_keepwarm_task", None)
+        if t is not None and not t.done():
+            return
+
+        async def _loop() -> None:
+            while True:
+                await asyncio.sleep(period / 2.0)
+                try:
+                    if time.time() - float(getattr(self, "_last_http_at", 0.0) or 0.0) >= period:
+                        await self._post("getMe", {})
+                        _lp.inc("http_keepwarm")
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+
+        self._keepwarm_task = asyncio.get_running_loop().create_task(_loop(), name="alert_keepwarm")
+
     async def aclose(self) -> None:
         """إغلاق الجلسة الدائمة — يُستدعى من main.stop."""
+        _kw = getattr(self, "_keepwarm_task", None)
+        if _kw is not None and not _kw.done():
+            _kw.cancel()
         if self._session is not None and not self._session.closed:
             try:
                 await self._session.close()
@@ -1458,6 +1512,7 @@ class AlertBot:
                 body = {"description": raw[:200]}
             _tctx["t_done"] = time.perf_counter()
             self._last_http = _lp.http_finish(_tctx, method)
+            self._last_http_at = time.time()
             return resp.status, body
 
     async def send_plain(
