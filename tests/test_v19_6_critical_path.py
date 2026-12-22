@@ -211,3 +211,22 @@ def test_swr_single_flight():
         await asyncio.sleep(0.05)
         assert n["c"] == 1
     asyncio.run(run())
+
+
+async def test_chat_profile_update_keeps_sources_cache(db, v2):
+    """تحديث بروفايل المحادثة (يجري مع كل تنبيه عبر _chat_info) لا يمس مجموعة
+    المصادر المفعّلة — فلا يُبطل كاشها ولا يُجبر تحقق التنبيه التالي على رحلة
+    DB حاجبة (قياس Render: enriched>validated P50 = 423ms قبل الإصلاح)."""
+    v2(True)
+    await db.add_source(-100777, title="a")
+    await db.add_source(-100779, title="b")
+    await db._load_sources()
+    assert await db.update_chat_profile(-100777, chat_username="newname", is_public=True)
+    calls = _count_db(db)
+    assert await db.is_source_allowed(-100777) is True
+    assert await db.is_source_allowed(-100778) is False
+    assert calls["n"] == 0
+    # إبطال الإدارة باقٍ حاجباً وفورياً
+    await db.set_source_enabled(-100777, False)
+    assert await db.is_source_allowed(-100777) is False
+    assert calls["n"] == 1

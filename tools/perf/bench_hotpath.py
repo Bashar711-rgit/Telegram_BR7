@@ -119,6 +119,12 @@ async def main(db_ms: float, net_ms: float, n_alerts: int, mode: str, tag: str):
     print('step: db connect', flush=True)
     db = database.EnhancedDatabase()
     assert await db.connect()
+    if os.getenv("HP_PROD_STATE", "").strip() in ("1", "true"):
+        # حالة DB المؤثرة على الإنتاج (لا تأتي من env): نطاق المصادر مفعّل
+        # ومجموعات الحمل مصادر مفعّلة — اكتُشفت بقياس Render (enriched>validated).
+        await db.set_feature_enabled("sources_scope", True, by="harness")
+        for _k in range(7):
+            await db.add_source(-1001000000000 - _k, title=f"g{_k}")
     db_calls = []
 
     def wrap(name):
@@ -260,7 +266,10 @@ async def main(db_ms: float, net_ms: float, n_alerts: int, mode: str, tag: str):
             "account_name": "H1", "owner_account": "H1",
             "sender_username": None if i % 3 == 0 else f"user_{i}",
             "sender_first_name": "طالب", "sender_last_name": "", "sender_type": "user",
-            "sender_access_hash": 1234 + i, "chat_username": None, "chat_title": "مجموعة",
+            "sender_access_hash": 1234 + i,
+            # مجموعات الإنتاج عامة (username) → _chat_info يحدّث بروفايلها كل تنبيه
+            "chat_username": (f"studygroup{i % 7}" if os.getenv("HP_PROD_STATE") else None),
+            "chat_title": "مجموعة",
             "chat_access_hash": 99, "topic_id": None, "receive_lag_ms": 0,
             "_lat": {"rx": now - 0.001, "recv": now},
         }

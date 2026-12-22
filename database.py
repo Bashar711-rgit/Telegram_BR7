@@ -5746,10 +5746,12 @@ class EnhancedDatabase(LinkAccessMixin):
                 except Exception:
                     changed = 0
             await self._commit()
-            try:
-                self.invalidate_sources_cache()
-            except Exception:
-                pass
+            # v19.6.0: لا إبطال لكاش المصادر هنا — الكاش يحمل مجموعة chat_id
+            # المفعّلة فقط (enabled = 1)، وهذه الدالة لا تغيّر enabled ولا تضيف
+            # صفوفاً (تحديث بروفايل فقط). الإبطال السابق كان يُطلق مع كل تنبيه
+            # (_chat_info) فيُجبر تحقق التنبيه التالي على إعادة تحميل حاجبة من
+            # DB — قياس Render: enriched>validated P50 = 423ms. إبطالات الإدارة
+            # (add/remove/set_source_enabled) باقية حاجبة كما هي.
             return bool(changed)
         except Exception as e:
             logger.debug(f"update_chat_profile skipped: {type(e).__name__}: {str(e)[:120]}")
