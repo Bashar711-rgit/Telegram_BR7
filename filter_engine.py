@@ -123,6 +123,9 @@ def _cfg(name: str, default: Any) -> Any:
 _PREFIX_CLITICS: Final[frozenset] = frozenset({
     "و", "ف", "ب", "ل", "ك",
     "ال", "وال", "بال", "فال", "كال", "لل", "ولل",
+    # v19.7.0: اسم الإشارة الخليجي «ها+ال» — «هالواجب»، «هالبحث»، «هالماده».
+    # ثلاثة أحرف = ضمن _MAX_CLITIC_LEN فلا يغيّر حدود البحث.
+    "هال",
 })
 
 _SENTINEL_CHARS: Final[frozenset] = frozenset(
@@ -1086,6 +1089,43 @@ class EnhancedFilter:
 
         self._dialect_pattern = None
         self._build_dialect_pattern()
+        # v19.7.0: استثناءات التجاهل — تُبنى بعد خريطة اللهجات لتطابق النص المنظّف
+        self._build_ignore_exceptions(kw)
+
+    def _build_ignore_exceptions(self, kw: Dict[str, Any]) -> None:
+        """v19.7.0: ignore_signals._exceptions — عبارات تحوي كلمة تجاهل قوية لكنها ليست
+        موضوعاً اجتماعياً/سياسياً («جامعه الملك سعود»، «المملكه»، «كم السعر»).
+        تُخفى قبل فحص مُشغّلات التجاهل فقط؛ لا تمس أي مطابقة أخرى. أي كلمة تجاهل
+        أخرى خارج العبارة تبقى فعّالة («سياره ... جامعه الملك» يُتجاهل كما كان)."""
+        self._ignore_exc_re = None
+        sig = kw.get("ignore_signals") if isinstance(kw, dict) else None
+        data = sig.get("_exceptions") if isinstance(sig, dict) else None
+        terms = data.get("terms") if isinstance(data, dict) else None
+        if not isinstance(terms, list):
+            return
+        variants: Set[str] = set()
+        for t in terms:
+            if not isinstance(t, str):
+                continue
+            n = " ".join(self._normalize_term(t).split())
+            if n:
+                variants.add(n)
+                variants.add(" ".join(self._apply_dialect_mapping(n).split()))
+        variants.discard("")
+        if not variants:
+            return
+        try:
+            self._ignore_exc_re = re.compile(
+                "|".join(re.escape(v) for v in sorted(variants, key=len, reverse=True))
+            )
+        except re.error as exc:
+            logger.error("Failed to compile ignore exceptions: {}", exc)
+
+    def _mask_ignore_exceptions(self, text: str) -> str:
+        rx = getattr(self, "_ignore_exc_re", None)
+        if rx is None or not text:
+            return text
+        return rx.sub(lambda m: " " * len(m.group(0)), text)
 
     # ------------------------------------------------------------------
     # v14.4 boundary-aware search helpers
@@ -1477,6 +1517,24 @@ class EnhancedFilter:
 
         return min(ad_score, 1.0), reasons
 
+    # v19.7.0: كلمات تسبق فعل الحل مباشرة فتلغي معناه: نوافٍ («ما لقيت»، «ماني لاقي»)
+    # وأدوات شرط («اذا لقيت احد يسوي الواجب بلغوني»، «لو حصلت احد»).
+    _RESOLUTION_NEGATORS = frozenset({
+        "ما", "مو", "مش", "لم", "لن", "مب", "ماني", "مانيب", "ماقد", "ماعمري", "اذا", "لو",
+    })
+
+    def _negated_before(self, text: str, pos: int) -> bool:
+        """True إذا كانت الكلمة السابقة مباشرة لـ pos نافياً أو أداة شرط (مع «و/ف» و«ما قد»)."""
+        toks = text[:pos].split()
+        if not toks:
+            return False
+        tok = toks[-1]
+        if tok == "قد" and len(toks) >= 2:
+            tok = toks[-2]
+        if tok in self._RESOLUTION_NEGATORS:
+            return True
+        return len(tok) > 2 and tok[0] in "وف" and tok[1:] in self._RESOLUTION_NEGATORS
+
     def _detect_negation(self, text: str, intent_pos: Optional[int]) -> Tuple[bool, float, List[str]]:
         if not getattr(CFG, "NEGATION_ENABLED", True):
             return (False, 0.0, [])
@@ -1495,10 +1553,23 @@ class EnhancedFilter:
             return False
 
         # 1) Resolution phrases
-        resolution_match = self._search_first_valid(self._resolution_trie, text)
+        # v19.7.0: عبارة الحل المسبوقة مباشرة بنافٍ («ما لقيت حل»، «وما خلصت»، «للحين
+        # ما لقيت احد») تعني أن المشكلة قائمة — لا تُحتسب حلاً. بقية السلوك كما هو:
+        # أول مطابقة صالحة (غير منفية) بترتيب الموضع.
+        _res_hits = [
+            (_rw, _rwt, _rpos)
+            for _rw, _rwt, _rpos in self._search_all_valid(self._resolution_trie, text)
+            if not self._negated_before(text, _rpos)
+        ]
+        resolution_match = _res_hits[0] if _res_hits else None
         if resolution_match:
             res_phrase, _, res_pos = resolution_match
-            if intent_pos is not None and intent_pos > res_pos:
+            # v19.7.0: «الطلب» الواقع داخل عبارة حل («لقيت احد يسوي البحث») مفعولٌ للحل
+            # وليس طلباً جديداً → حل كامل.
+            _inside_res = intent_pos is not None and any(
+                _p <= intent_pos < _p + len(_w) for _w, _x, _p in _res_hits
+            )
+            if intent_pos is not None and intent_pos > res_pos and not _inside_res:
                 logger.debug("Resolution phrase '{}' found but intent appears later; not fully negated", res_phrase)
                 return True, 0.2, [f"resolution_phrase_with_new_request: {res_phrase}"]
             return True, 1.0, [f"resolution_phrase: {res_phrase}"]
@@ -1817,7 +1888,8 @@ class EnhancedFilter:
                 None, None,
             )
 
-        if self._search_first_valid(self._ignore_strong_trie, cleaned):
+        _ign_text = self._mask_ignore_exceptions(cleaned)
+        if self._search_first_valid(self._ignore_strong_trie, _ign_text):
             return (
                 self._convert_result(
                     self._result("ignore", 0.0, ["ignore_pattern"], original_text=original_text),
@@ -1875,7 +1947,7 @@ class EnhancedFilter:
         if not keyword:
             result = FilterResult()
             result.original_text = original
-            if self._search_first_valid(self._ignore_trie, cleaned):
+            if self._search_first_valid(self._ignore_trie, _ign_text):
                 result.valid = False
                 result.reason = "ignore_pattern"
                 return (
@@ -2236,10 +2308,11 @@ class EnhancedFilter:
                 try:
                     if not clause or len(clause) < 4:
                         continue
+                    _ign_clause = self._mask_ignore_exceptions(clause)
                     if (
-                        self._search_first_valid(self._ignore_strong_trie, clause)
+                        self._search_first_valid(self._ignore_strong_trie, _ign_clause)
                         or self._search_first_valid(self._spam_trie, clause)
-                        or self._search_first_valid(self._ignore_trie, clause)
+                        or self._search_first_valid(self._ignore_trie, _ign_clause)
                     ):
                         continue
 

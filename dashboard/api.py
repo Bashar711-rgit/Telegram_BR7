@@ -129,6 +129,18 @@ def _fmt_uptime(seconds: int) -> str:
     return f"{m}د"
 
 
+def _stamp_base_version(kw: Dict[str, Any]) -> None:
+    """v19.7.0: يختم النسخة المحفوظة بإصدار الأساس الذي اشتُقّت منه — بدونه يُعاد الدمج
+    عند كل إقلاع فيُرجع ما حذفه المشرف. _meta لا تراه اللوحة كوحدة (مفتاح _)."""
+    try:
+        ver = _base_keywords_version()
+        if ver:
+            meta = kw.get("_meta") if isinstance(kw.get("_meta"), dict) else {}
+            kw["_meta"] = {**meta, "version": ver}
+    except Exception:
+        pass
+
+
 def _iter_units(kw: Dict[str, Any]) -> Dict[str, List[str]]:
     """يستخرج وحدات أوراق (قوائم نصية) من الفئات العليا المسموح بها فقط."""
     units: Dict[str, List[str]] = {}
@@ -727,7 +739,8 @@ class DashboardAPI:
         custom = bool(await self._custom_keywords_row())
         return {"units": units, "runtime_weights": _runtime_weights(),
                 "meta": {"version": str((KEYWORDS or {}).get("_meta", {}).get("version", ""))
-                         if isinstance((KEYWORDS or {}).get("_meta"), dict) else ""},
+                         if isinstance((KEYWORDS or {}).get("_meta"), dict)
+                         else (_base_keywords_version() or "")},
                 "custom_active": custom,
                 "note": ("التعديل يعمل على قوائم الكلمات (وحدات أوراق) ويُطبَّق فوراً على المحرك الحقيقي "
                          "وتُحفظ لتبقى بعد إعادة التشغيل. أوزان التقييم الجارية تُدار من env "
@@ -783,6 +796,7 @@ class DashboardAPI:
                 raise DashboardHTTPError(400, {"error": f"unit_not_editable:{p[:40]}"})
             changed += len(clean)
 
+        _stamp_base_version(new_kw)
         payload = _json.dumps(new_kw, ensure_ascii=False)
         if len(payload.encode("utf-8")) > MAX_IMPORT_BYTES:
             raise DashboardHTTPError(400, {"error": "payload_too_large"})
@@ -828,6 +842,7 @@ class DashboardAPI:
                 applied += len(clean)
         if applied == 0:
             raise DashboardHTTPError(400, {"error": "no_editable_units_found"})
+        _stamp_base_version(new_kw)
         await self._apply_keywords(new_kw)
         await _audit(self.db, "dashboard.keywords_import", "keywords", "",
                      new_value=f"applied={applied}")
@@ -2814,44 +2829,101 @@ def _ver_tuple(v: Any) -> tuple:
         return (0,)
 
 
+_KW_NORM_MAP = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ة": "ه", "ى": "ي", "ئ": "ي", "ؤ": "و"})
+
+
+def _kw_norm(term: Any) -> str:
+    """تطبيع مقارنة المصطلحات (نفس توحيد المحرك للألف/التاء/الياء) — للدمج بلا تكرار."""
+    return " ".join(str(term).strip().lower().translate(_KW_NORM_MAP).split())
+
+
+def _base_keywords_version() -> Optional[str]:
+    """رقم إصدار keywords.json في المستودع. config.KEYWORDS لا يحمل _meta (تُرشَّح
+    الفئات عند التحميل) — لذلك يُقرأ الملف الخام. هذا كان سبب عدم الدمج إطلاقاً."""
+    try:
+        raw = _json.loads((PROJECT_DIR / "keywords.json").read_text(encoding="utf-8"))
+        meta = raw.get("_meta") if isinstance(raw, dict) else None
+        return str(meta.get("version")) if isinstance(meta, dict) and meta.get("version") else None
+    except Exception:
+        return None
+
+
 def merge_base_keywords(custom: Dict[str, Any], base: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """v19.4.0: نسخة اللوحة المحفوظة كانت تستبدل keywords.json كاملاً عند الإقلاع،
-    فلا تصل مصطلحات الإصدارات الأحدث للإنتاج. إن كانت نسخة الأساس أحدث
-    (_meta.version) تُضاف لـ academic_objects المجموعات والمصطلحات الجديدة فقط
-    (اتحاد بلا تكرار) مع إبقاء تعديلات اللوحة، ثم يُحدَّث رقم الإصدار — فلا
-    يتكرر الدمج إلا عند ترقية لاحقة للأساس.
+    """v19.7.0: دمج نسخة اللوحة المحفوظة مع keywords.json الأحدث في المستودع.
+
+    النسخة المحفوظة = لقطة من الأساس وقت الحفظ + قوائم عدّلها المشرف (اللوحة لا تعدّل
+    إلا قوائم الأوراق داخل EDITABLE_TOP_CATEGORIES). لذلك عند ترقية الأساس:
+      * قوائم الأوراق القابلة للتحرير → اتحاد بلا تكرار (تطبيع عربي): قائمة المشرف كما
+        هي ثم مصطلحات الأساس الجديدة. إضافات المشرف لا تضيع أبداً.
+      * كل ما عداها (أوزان، خرائط اللهجة، النفي، السياق، القوالب، الاستثناءات…) → من
+        الأساس، لأنه غير قابل للتحرير ونسخته المحفوظة قديمة فقط.
+      * وحدة مخصصة اختفى مسارها من الأساس → تُعاد بمصطلحاتها المخصصة فقط (غير الموجودة
+        في الأساس) حتى لا تُكرَّر مصطلحات الأساس بوزن قديم.
+    لا دمج إن كان إصدار النسخة ≥ الأساس (حذف المشرف بعد آخر حفظ يبقى محذوفاً).
+    ملاحظة: النسخ المحفوظة قبل v19.7.0 بلا _meta → تُدمج، فمصطلح حذفه المشرف قبلها يعود مرة.
     """
     import copy as _copy
 
     if base is None:
-        from config import KEYWORDS as base  # type: ignore
+        from config import KEYWORDS as _base_kw  # type: ignore
+        base = dict(_base_kw or {})
     base = base or {}
-    bver = (base.get("_meta") or {}).get("version")
+    bmeta = base.get("_meta") if isinstance(base.get("_meta"), dict) else {}
+    bver = bmeta.get("version") or _base_keywords_version()
     cmeta = custom.get("_meta") if isinstance(custom.get("_meta"), dict) else {}
-    if _ver_tuple(bver) <= _ver_tuple(cmeta.get("version")):
+    if not bver or _ver_tuple(bver) <= _ver_tuple(cmeta.get("version")):
         return custom
-    out = _copy.deepcopy(custom)
-    b_ao = base.get("academic_objects") or {}
-    c_ao = out.setdefault("academic_objects", {})
-    added = 0
-    for grp, bdata in b_ao.items():
-        if not isinstance(bdata, dict) or "terms" not in bdata:
+
+    out = _copy.deepcopy({k: v for k, v in base.items() if k != "_meta"})
+    for k, v in custom.items():  # مفاتيح عليا موجودة في النسخة فقط — لا تُفقد
+        if k != "_meta" and k not in out:
+            out[k] = _copy.deepcopy(v)
+
+    base_units = _iter_units(base)
+    base_terms = {_kw_norm(t) for lst in base_units.values() for t in lst}
+    added = kept_custom = restored_units = 0
+    for path, c_list in _iter_units(custom).items():
+        parts = path.split(".")
+        parent: Any = out
+        for p in parts[:-1]:
+            parent = parent.get(p) if isinstance(parent, dict) else None
+        b_list = parent.get(parts[-1]) if isinstance(parent, dict) else None
+        if isinstance(b_list, list):
+            have = {_kw_norm(t) for t in c_list}
+            merged = list(c_list)
+            for t in b_list:
+                k = _kw_norm(t)
+                if isinstance(t, str) and k not in have:
+                    merged.append(t)
+                    have.add(k)
+                    added += 1
+            kept_custom += sum(1 for t in c_list if _kw_norm(t) not in base_terms)
+            parent[parts[-1]] = merged
             continue
-        cdata = c_ao.get(grp)
-        if not isinstance(cdata, dict) or not isinstance(cdata.get("terms"), list):
-            c_ao[grp] = _copy.deepcopy(bdata)
-            added += len(bdata.get("terms") or [])
+        only_custom = [t for t in c_list if _kw_norm(t) not in base_terms]
+        if not only_custom:
             continue
-        have = {str(t).strip().lower() for t in cdata["terms"]}
-        for t in bdata.get("terms") or []:
-            if str(t).strip().lower() not in have:
-                cdata["terms"].append(t)
-                have.add(str(t).strip().lower())
-                added += 1
-    out.setdefault("_meta", {})
-    if isinstance(out["_meta"], dict):
-        out["_meta"]["version"] = bver
-        out["_meta"]["merged_from_base"] = added
+        # أعد بناء المسار المفقود من بنية النسخة (مع مفاتيحها الوصفية) بالمصطلحات المخصصة فقط
+        node: Any = out
+        c_node: Any = custom
+        for i, p in enumerate(parts):
+            c_node = c_node.get(p) if isinstance(c_node, dict) else None
+            if i == len(parts) - 1:
+                if isinstance(node, dict):
+                    node[p] = only_custom
+                break
+            if not isinstance(node, dict):
+                break
+            if not isinstance(node.get(p), dict):
+                node[p] = {k: _copy.deepcopy(v) for k, v in (c_node or {}).items()
+                           if isinstance(c_node, dict) and k.startswith("_")}
+            node = node[p]
+        kept_custom += len(only_custom)
+        restored_units += 1
+
+    out["_meta"] = {"version": str(bver), "merged_from_base": added,
+                    "custom_terms_kept": kept_custom, "custom_units_restored": restored_units,
+                    "merged_over": cmeta.get("version") or "unversioned"}
     return out
 
 
@@ -2887,7 +2959,26 @@ async def hydrate_dashboard(bot: Any) -> None:
             data = _json.loads(val)
             if isinstance(data, dict):
                 try:
-                    data = merge_base_keywords(data)
+                    _merged = merge_base_keywords(data)
+                    if _merged is not data:
+                        from loguru import logger as _lg
+                        _mm = _merged.get("_meta") or {}
+                        _lg.info(
+                            f"dashboard: custom keywords merged with base v{_mm.get('version')} "
+                            f"(over {_mm.get('merged_over')}): +{_mm.get('merged_from_base')} base terms, "
+                            f"{_mm.get('custom_terms_kept')} custom terms kept, "
+                            f"{_mm.get('custom_units_restored')} custom units restored"
+                        )
+                    data = _merged
+                except Exception as _me:
+                    from loguru import logger as _lg
+                    _lg.warning(f"dashboard: keywords merge skipped: {type(_me).__name__}: {_me}")
+                # v19.7.0: config.KEYWORDS = النسخة الفعّالة — كما يفعل _apply_keywords — فتعرض
+                # اللوحة ما يعمل به المحرك فعلاً، ويبدأ أي حفظ لاحق منها لا من الأساس الخام.
+                try:
+                    from config import KEYWORDS as _KW
+                    _KW.clear()
+                    _KW.update(data)
                 except Exception:
                     pass
                 KW_FILE.write_text(_json.dumps(data, ensure_ascii=False), encoding="utf-8")

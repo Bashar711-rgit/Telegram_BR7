@@ -22,6 +22,7 @@ import asyncio
 import json as _json
 import os
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -534,6 +535,10 @@ class TestKeywordsAndPlayground:
         assert "استغاثة جديدة" in kw_now["help_expressions"]
         # مفاتيح الوصف للفئات المتداخلة لم تُمس
         assert "_weight_hint" in kw_now["intent_verbs"]["tier_1_high"]
+        # v19.7.0: النسخة المحفوظة مختومة بإصدار الأساس — فلا يُعاد دمجها عند كل إقلاع
+        _base_ver = _json.loads((Path(__file__).resolve().parent.parent / "keywords.json")
+                                .read_text(encoding="utf-8"))["_meta"]["version"]
+        assert kw_now["_meta"]["version"] == _base_ver
         # سجل تدقيق
         logs = await bot.db.get_audit_logs(limit=10)
         assert any("keywords_save" in str(l.get("action", "")) for l in logs)
@@ -553,12 +558,15 @@ class TestKeywordsAndPlayground:
 
     @pytest.mark.asyncio
     async def test_keywords_import_units(self, dash_env):
-        client, _ = dash_env
+        client, bot = dash_env
         await _login(client)
         payload = _json.dumps({"units": {"help_expressions": ["س1", "س2"]}})
         r = await _post(client, "/admin/api/keywords/import", {"json_text": payload})
         assert r.status == 200
         assert (await r.json())["applied"] == 2
+        row = await bot.db._fetchone(
+            "SELECT value FROM app_settings WHERE key = ?", ("dashboard:keywords_json",))
+        assert _json.loads(row["value"]).get("_meta", {}).get("version")  # v19.7.0: ختم الإصدار
 
     @pytest.mark.asyncio
     async def test_keywords_import_invalid_json(self, dash_env):
