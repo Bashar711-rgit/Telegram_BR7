@@ -124,9 +124,18 @@ class TestNegationOverhaul:
         r = await flt.analyze("النتائج ما طلعت متسقة وياليت احد يشرح لي التحليل الاحصائي")
         assert r["decision"] != "ignore", r
 
-    async def test_resolution_plus_new_request_capped(self, flt):
+    async def test_finished_part_plus_new_request_alerts(self, flt):
+        # v19.8.0 (keywords v16.3.0) — قرار المالك: إنهاء جزء + طلب جديد صريح = تنبيه.
+        # «خلصت» المفردة لم تعد عبارة حل (فخ: تسقط «خلصت المحاضرة… احد يشرح لي»).
         r = await flt.analyze("خلصت الواجب الاول والحين ابي احد يحل لي الواجب الثاني")
-        assert r["decision"] != "accept", r
+        assert r["decision"] == "accept", r
+
+    async def test_real_resolution_still_not_accepted(self, flt):
+        # الحل الحقيقي (وجد من يساعده) يبقى بلا تنبيه
+        for text in ("خلاص لقيت احد يسوي البحث شكرا", "تم حل الواجب شكرا للجميع",
+                     "خلاص ما عاد لها داعي الله يجزاكم خير"):
+            r = await flt.analyze(text)
+            assert r["decision"] != "accept", (text, r)
 
 
 @pytest.mark.asyncio

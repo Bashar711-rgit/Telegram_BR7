@@ -52,7 +52,8 @@ async def _decision(flt, text: str) -> str:
 # ═══════════════════════════════════════════════════════════════════════
 def test_keywords_version_and_adopted_v16_1_content():
     kw = _kw()
-    assert kw["_meta"]["version"] == "16.2.0"
+    ver = tuple(int(x) for x in kw["_meta"]["version"].split("."))
+    assert ver >= (16, 2, 0)                                  # v16.3.0 (v19.8.0) يبني فوقه
     assert any("v16.1.0" in str(x) for x in kw["_meta"]["fixes_changelog"])
     ao = kw["academic_objects"]
     for grp in ("video_editing", "translation_writing", "subjects_english",       # من v16.1
@@ -347,7 +348,7 @@ def test_merge_reads_base_version_from_file(monkeypatch):
     custom = {"help_expressions": ["فزعه", "استغاثه مخصصه"]}
     out = merge_base_keywords(custom)                        # base=None → config + نسخة الملف
     assert out is not custom
-    assert out["_meta"]["version"] == "16.2.0"
+    assert out["_meta"]["version"] == _kw()["_meta"]["version"]
     assert "استغاثه مخصصه" in out["help_expressions"]
     avail = {_n(t) for t in out["implicit_request_patterns"]["availability_question"]}
     assert _n("منو يعرف") in avail                           # مصطلحات الأساس الجديدة وصلت
@@ -389,9 +390,9 @@ async def test_hydrate_merges_unversioned_copy_and_syncs_config(db, monkeypatch,
 
     assert reloaded == [str(api.KW_FILE)]
     written = json.loads(api.KW_FILE.read_text(encoding="utf-8"))
-    assert written["_meta"]["version"] == "16.2.0"
+    assert written["_meta"]["version"] == _kw()["_meta"]["version"]
     assert "استغاثه من اللوحه" in written["help_expressions"]     # إضافة المشرف باقية
     base_help = {_n(t) for t in _kw()["help_expressions"]}
     assert base_help <= {_n(t) for t in written["help_expressions"]}  # والأساس الجديد وصل
-    assert config.KEYWORDS["_meta"]["version"] == "16.2.0"        # اللوحة = المحرك
+    assert config.KEYWORDS["_meta"]["version"] == _kw()["_meta"]["version"]  # اللوحة = المحرك
     assert "استغاثه من اللوحه" in config.KEYWORDS["help_expressions"]

@@ -2837,15 +2837,42 @@ def _kw_norm(term: Any) -> str:
     return " ".join(str(term).strip().lower().translate(_KW_NORM_MAP).split())
 
 
-def _base_keywords_version() -> Optional[str]:
-    """رقم إصدار keywords.json في المستودع. config.KEYWORDS لا يحمل _meta (تُرشَّح
-    الفئات عند التحميل) — لذلك يُقرأ الملف الخام. هذا كان سبب عدم الدمج إطلاقاً."""
+def _base_keywords_meta() -> Dict[str, Any]:
+    """_meta الخام لـ keywords.json في المستودع ({} عند أي فشل). config.KEYWORDS لا يحمل
+    _meta (تُرشَّح الفئات عند التحميل) — لذلك يُقرأ الملف نفسه."""
     try:
         raw = _json.loads((PROJECT_DIR / "keywords.json").read_text(encoding="utf-8"))
         meta = raw.get("_meta") if isinstance(raw, dict) else None
-        return str(meta.get("version")) if isinstance(meta, dict) and meta.get("version") else None
+        return meta if isinstance(meta, dict) else {}
     except Exception:
-        return None
+        return {}
+
+
+def _base_keywords_version() -> Optional[str]:
+    """رقم إصدار keywords.json في المستودع (من الملف الخام — غيابه عن config.KEYWORDS
+    كان سبب عدم الدمج إطلاقاً)."""
+    ver = _base_keywords_meta().get("version")
+    return str(ver) if ver else None
+
+
+def _removed_terms_between(removed: Any, custom_ver: Any, base_ver: Any) -> Dict[str, set]:
+    """v19.8.0: المحذوفات المقصودة من الأساس (_meta.removed_terms = {إصدار: {مسار: [مصطلحات]}})
+    التي تخص نسخة محفوظة أقدم منها: custom_ver < إصدار الحذف ≤ base_ver → {مسار: {مصطلح مطبّع}}.
+    نسخة مختومة بإصدار ≥ الحذف لا تُمس: ما أعاده المشرف بعد الحذف قرار واعٍ يبقى."""
+    out: Dict[str, set] = {}
+    if not isinstance(removed, dict):
+        return out
+    cv, bv = _ver_tuple(custom_ver), _ver_tuple(base_ver)
+    for ver, paths in removed.items():
+        if str(ver).startswith("_") or not isinstance(paths, dict):
+            continue
+        rv = _ver_tuple(ver)
+        if rv == (0,) or not (cv < rv <= bv):
+            continue
+        for path, terms in paths.items():
+            if isinstance(terms, list):
+                out.setdefault(str(path), set()).update(_kw_norm(t) for t in terms if isinstance(t, str))
+    return out
 
 
 def merge_base_keywords(custom: Dict[str, Any], base: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -2859,8 +2886,12 @@ def merge_base_keywords(custom: Dict[str, Any], base: Optional[Dict[str, Any]] =
         الأساس، لأنه غير قابل للتحرير ونسخته المحفوظة قديمة فقط.
       * وحدة مخصصة اختفى مسارها من الأساس → تُعاد بمصطلحاتها المخصصة فقط (غير الموجودة
         في الأساس) حتى لا تُكرَّر مصطلحات الأساس بوزن قديم.
+      * v19.8.0 — محذوفات الأساس المقصودة (_meta.removed_terms): الاتحاد وحده كان يعيد
+        كل مصطلح حذفه الأساس عمداً (فخ/تلوث) ما دامت النسخة المحفوظة تحويه. تُطرح من
+        قوائم النسخة قبل الاتحاد إن كانت النسخة أقدم من إصدار الحذف فقط.
     لا دمج إن كان إصدار النسخة ≥ الأساس (حذف المشرف بعد آخر حفظ يبقى محذوفاً).
-    ملاحظة: النسخ المحفوظة قبل v19.7.0 بلا _meta → تُدمج، فمصطلح حذفه المشرف قبلها يعود مرة.
+    ملاحظة: النسخ المحفوظة قبل v19.7.0 بلا _meta → تُدمج، فمصطلح حذفه المشرف قبلها يعود مرة
+    (إلا إن كان الأساس قد حذفه أيضاً).
     """
     import copy as _copy
 
@@ -2869,10 +2900,13 @@ def merge_base_keywords(custom: Dict[str, Any], base: Optional[Dict[str, Any]] =
         base = dict(_base_kw or {})
     base = base or {}
     bmeta = base.get("_meta") if isinstance(base.get("_meta"), dict) else {}
+    if not bmeta:  # config.KEYWORDS بلا _meta → الإصدار والمحذوفات من الملف الخام معاً
+        bmeta = _base_keywords_meta()
     bver = bmeta.get("version") or _base_keywords_version()
     cmeta = custom.get("_meta") if isinstance(custom.get("_meta"), dict) else {}
     if not bver or _ver_tuple(bver) <= _ver_tuple(cmeta.get("version")):
         return custom
+    tombs = _removed_terms_between(bmeta.get("removed_terms"), cmeta.get("version"), bver)
 
     out = _copy.deepcopy({k: v for k, v in base.items() if k != "_meta"})
     for k, v in custom.items():  # مفاتيح عليا موجودة في النسخة فقط — لا تُفقد
@@ -2881,8 +2915,13 @@ def merge_base_keywords(custom: Dict[str, Any], base: Optional[Dict[str, Any]] =
 
     base_units = _iter_units(base)
     base_terms = {_kw_norm(t) for lst in base_units.values() for t in lst}
-    added = kept_custom = restored_units = 0
+    added = kept_custom = restored_units = tombstoned = 0
     for path, c_list in _iter_units(custom).items():
+        dead = tombs.get(path)
+        if dead:
+            live = [t for t in c_list if _kw_norm(t) not in dead]
+            tombstoned += len(c_list) - len(live)
+            c_list = live
         parts = path.split(".")
         parent: Any = out
         for p in parts[:-1]:
@@ -2923,6 +2962,7 @@ def merge_base_keywords(custom: Dict[str, Any], base: Optional[Dict[str, Any]] =
 
     out["_meta"] = {"version": str(bver), "merged_from_base": added,
                     "custom_terms_kept": kept_custom, "custom_units_restored": restored_units,
+                    "tombstoned": tombstoned,
                     "merged_over": cmeta.get("version") or "unversioned"}
     return out
 
@@ -2967,7 +3007,8 @@ async def hydrate_dashboard(bot: Any) -> None:
                             f"dashboard: custom keywords merged with base v{_mm.get('version')} "
                             f"(over {_mm.get('merged_over')}): +{_mm.get('merged_from_base')} base terms, "
                             f"{_mm.get('custom_terms_kept')} custom terms kept, "
-                            f"{_mm.get('custom_units_restored')} custom units restored"
+                            f"{_mm.get('custom_units_restored')} custom units restored, "
+                            f"{_mm.get('tombstoned', 0)} removed by base tombstones"
                         )
                     data = _merged
                 except Exception as _me:
