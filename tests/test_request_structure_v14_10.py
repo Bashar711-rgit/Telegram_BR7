@@ -92,7 +92,8 @@ async def test_lookalike_not_alerted(flt, text):
 @pytest.mark.asyncio
 async def test_seeking_without_task_goes_to_review_not_ignore(flt):
     """الشك يذهب للمراجعة: شخص + فعل لصالح المتكلم بلا مهمة معروفة."""
-    r = await flt.analyze("تكفون احد يعدل لي السيفي")
+    # (v16.1: «السيفي» صار مهمة معروفة، فالمثال هنا طلب بلا مهمة)
+    r = await flt.analyze("تكفون احد يوصلني بكرة الصبح")
     assert r["decision"] == "review"
     assert "structure: seeking_agent_no_task" in r["reasons"]
 
@@ -127,3 +128,101 @@ def test_fast_gate_rescues_structure_only_request(flt):
     assert gate.build_from_filter(flt)
     verdict, meta = gate.evaluate("كم تاخذ على حل الكويز؟")
     assert verdict == "analyze", meta
+
+
+# ═══════════ keywords v16.1.0 — مفردات موسّعة + صيغ «من/مين يسوي» + إنجليزي ═══════════
+
+VOCAB_REQUESTS = [
+    "من يسوي بحث؟",
+    "مين يكتب تقرير",
+    "من يصمم لوقو",
+    "من يسوي كيس استدي",
+    "احد يسوي case study",
+    "مين يحل اسايمنت",
+    "من يسوي بروبوزل",
+    "مين يسوي مونتاج فيديو",
+    "احد يعدل لي فيديو بالبريمير",
+    "احد يقدر يمنتج لي فيديو دقيقتين",
+    "مين يعرف فوتوشوب يصمم لي بوستر",
+    "ابغى احد يسوي لي ريزيوم",
+    "احد يترجم لي ابستراكت",
+    "محتاجة بارافريز لبحثي نسبة الاقتباس عالية",
+    "مين يعرف يسوي داشبورد باور بي اي",
+    "اشتي احد يصمم لي لوقو لمشروعي",
+    "عايز حد يعمل لي بريزنتيشن",
+    "بكم تسوين كيس استدي؟",
+]
+
+ENGLISH_REQUESTS = [
+    "need someone to do my assignment asap",
+    "can anyone help me with my calculus homework",
+    "looking for someone to write my research paper",
+    "who can do a case study for nursing?",
+]
+
+VOCAB_NOT_ALERTS = [
+    "ابي اشوف الفيديوهات اللي نزلت",          # يريد أن يفعل هو
+    "احتاج اشتري لابتوب يشغل البريمير",
+    "ابغى انام بعد الاسايمنت هذا",
+    "محتاج انام ساعتين قبل الاختبار",
+    "ابي اتعلم بايثون من الصفر وش تنصحوني؟",   # طلب نصيحة
+    "ابي رايكم في اللوجو حقي",
+    "الدكتور يبي البحث بتنسيق ابا",              # تكليف من الدكتور
+    "الدكتورة تبي الريفلكشن بكرة",
+    "تعرفون متى يفتح التسجيل في كورس الانجلش؟",  # سؤال معلومة
+    "مين يحضر محاضرة الماركتنق بكرة؟",           # سؤال حضور
+    "سويت مونتاج لفيديو رحلتنا وطلع رهيب",
+    "خلصت البروبوزل وسلمته الحمدلله",
+    "نسوي لكم مونتاج احترافي وتصاميم سوشل ميديا تواصل واتساب",
+    "we offer assignment help dm me",
+    "we provide case study and essay writing contact us",
+    "i finished my assignment finally",
+    "من يسوي كذا بالقروب يطلع",
+    "التسليم بعد ساعتين وانا ما بديت في التقرير",  # «بديت» ليست «بدي»
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", VOCAB_REQUESTS)
+async def test_vocab_request_accepted(flt, text):
+    r = await flt.analyze(text)
+    assert r["decision"] == "accept", (text, r["reasons"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ENGLISH_REQUESTS)
+async def test_english_request_accepted(flt, text):
+    r = await flt.analyze(text)
+    assert r["decision"] == "accept", (text, r["reasons"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", VOCAB_NOT_ALERTS)
+async def test_vocab_lookalike_not_alerted(flt, text):
+    r = await flt.analyze(text)
+    assert r["decision"] != "accept", (text, r["reasons"])
+
+
+def test_keywords_file_is_normalized():
+    """قاعدة الملف: الإنجليزي بأحرف صغيرة (المحرك لا يوحّد حالة الأحرف في المفردات)،
+    وصيغ availability_question مطبّعة عربياً."""
+    import json
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "keywords.json")
+    k = json.load(open(path, encoding="utf-8"))
+    bad = []
+    for g, v in k["academic_objects"].items():
+        if isinstance(v, dict):
+            for t in v.get("terms", []):
+                if t != t.lower():
+                    bad.append((g, t))
+    for t in k["implicit_request_patterns"]["availability_question"]:
+        if any(c in t for c in "أإآةىئؤ"):
+            bad.append(("availability_question", t))
+    assert not bad, bad
+
+
+def test_english_signal_rejects_ads():
+    from filter_engine import english_request_signal
+    assert english_request_signal("need someone to do my assignment")
+    assert not english_request_signal("we offer assignment help, need someone? dm me")
+    assert not english_request_signal("the exam was hard")

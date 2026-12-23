@@ -9,6 +9,8 @@ v14.10.0 (طبقة فوق v14.5.1 — نص الإصدار المشترك لم ي
 * سقوف إلى review: عارض خدمة (اللي يبي … يكلمني)، كلام منقول، نيابة عن
   غائب، مساعدة منتهية، سؤال معلومة، طلب دعاء، «من يعرف X» بلا منفّذ.
 * fast_gate يستدعي _structure_signal قبل الرفض حتى لا تضيع هذه الطلبات.
+* (مع keywords v16.1) طلب إنجليزي صريح يتجاوز فلتر اللغة؛ سقوف جديدة: فعل للمتكلم
+  نفسه (ابي اشوف)، طلب رأي، تكليف من الدكتور، سؤال حضور، «تعرفون متى…».
 
 v14.5.1 — correction pass (fixes for regressions found in v14.5.0):
 * Analyzer stats: every early-exit path now increments `rejected` +
@@ -227,18 +229,25 @@ _SEEK_AGENT = (
 )
 # فعل مضارع غائب/مخاطب موجّه للمتكلم: يسويلي، يساعدني، يحل لي، يضبطه لي
 _BENEFICIARY_VERB = (
-    rf"(?:(?!يعني|تعني)[يت][{_AR}]{{2,}}(?:ني|لي|لنا)"
+    rf"(?:(?!يعني|تعني|تنصح|ينصح|تقترح|يقترح|تقول|يقول|تذكر|يذكر)[يت][{_AR}]{{2,}}(?:ني|لي|لنا)"
     rf"|[يت][{_AR}]{{2,}}(?:ه|ها|هم)?\s+(?:لي|معي|لنا|معنا|عني))"
 )
 # P1: شخص + (حتى كلمتين) + فعل لصالح المتكلم
+# «من/اللي/الي» كثيراً ما تكون حرف جر أو اسم موصول عام ← الفعل يليها مباشرة
+_SEEK_AGENT_LOOSE = r"(?:من|اللي|الي)"
+_SEEK_AGENT_STRICT = (
+    r"(?:احد|حد|حدا|شخص|واحد|وحده|مين|مختص|متخصص|متخصصه"
+    r"|مصمم|مصممه|مبرمج|مبرمجه|مدرس|مدرسه|معلم|معلمه|مترجم|خبير|خبيره)"
+)
 _SEEK_P1_RE = re.compile(
-    rf"(?:^|\s)[وف]?{_SEEK_AGENT}(?:\s+\S+){{0,2}}?\s+{_BENEFICIARY_VERB}{_END}"
+    rf"(?:^|\s)[وف]?(?:{_SEEK_AGENT_STRICT}(?:\s+\S+){{0,2}}?|{_SEEK_AGENT_LOOSE}(?:\s+(?:يقدر|تقدر|يعرف|تعرف|فاضي|فاضيه|عنده وقت|يحب|ممكن))?)"
+    rf"\s+{_BENEFICIARY_VERB}{_END}"
 )
 # P2: شخص + فعل غائب (بلا «لي») — يُقبل فقط مع مهمة أكاديمية (عند القرار)
 _SEEK_P2_AGENT = r"(?:احد|حد|حدا|شخص|واحد|وحده|مين)"
 _SEEK_P2_RE = re.compile(
     rf"(?:^|\s)(?:فيه|في|يوجد|هل)?\s*{_SEEK_P2_AGENT}(?:\s+(?:يقدر|تقدر|يعرف|تعرف|ممكن|فاضي))?"
-    rf"\s+(?!يعرف|تعرف|يدري|تدري|يعلم|يقول|تقول|يعني)ي[{_AR}]{{2,}}{_END}"
+    rf"\s+(?!يعرف|تعرف|يدري|تدري|يعلم|يقول|تقول|يعني|يحضر|يروح|يداوم|يسكن|يجي|يوم)ي[{_AR}]{{2,}}{_END}"
 )
 # P3: سؤال سعر موجّه لمنفّذ: بكم تسوون / كم تاخذ
 _SEEK_PRICE_RE = re.compile(
@@ -292,6 +301,42 @@ _PAST_HELP_RE = re.compile(
     r"(?:^|\s)ساعد(?:ني|تني|وني)\s+(?:صديقي|صديقتي|زميلي|زميلتي|اخوي|اختي|خويي|صاحبي|صاحبتي|الدكتور|الدكتوره|المعيد)"
     r"|(?:^|\s)(?:امس|البارحه|اليوم الصبح)\s+(?:\S+\s+){0,2}?ساعد(?:ني|تني|وني)" + _END
 )
+# فعل إرادة + فعل للمتكلم نفسه: «ابي اشوف»، «احتاج اشتري»، «ابغى انام» — يريد
+# أن يفعل هو، لا أن يُفعل له. الفعل الثاني يُتحقق منه في المحرك (ليس مهمة أكاديمية).
+_SELF_ACTION_RE = re.compile(
+    r"(?:^|\s)(?:ابي|ابغي|ابغا|ابا|احتاج|محتاج|محتاجه|اريد|ودي|بغيت|حاب|حابه|حابب|نفسي|اشتي|بدي"
+    r"|عايز|عايزه|نبي|نبغي|نحتاج)\s+(?:اني\s+|ان\s+)?(?P<v>[ان][\u0621-\u064A]{2,5})" + _END
+)
+# طلب رأي/نصيحة لا تنفيذ
+_OPINION_RE = re.compile(
+    r"(?:^|\s)(?:رايكم|رايك|نصيحتكم|نصيحتك|تنصحوني|تنصحني|تنصحون|اقتراحاتكم|تجاربكم|يستاهل)" + _END
+)
+# طلب منسوب لسلطة: «الدكتور يبي البحث…» — تكليف لا طلب خدمة
+_AUTHORITY_RE = re.compile(
+    r"(?:^|\s)(?:الدكتور|الدكتوره|الدكتوره|الاستاذ|الاستاذه|المعلم|المعلمه|المشرف|المشرفه|المعيد|المعيده|دكتورنا|دكتورتنا)"
+    r"\s+(?:يبي|تبي|يبغي|تبغي|يبا|تبا|يبيه|تبيه|طلب|طلبت|يقول|تقول|قال|قالت|يريد|تريد|حدد|حددت)" + _END
+)
+# سؤال حضور/اجتماعي: «مين يحضر المحاضرة؟»، «احد رايح الجامعه؟»
+_SOCIAL_Q_RE = re.compile(
+    r"(?:^|\s)(?:مين|من|احد|حد)\s+(?:يحضر|بيحضر|حاضر|رايح|رايحه|يروح|بيروح|يداوم|بيداوم|جاي|بيجي|نازل|معي في|معاي في|يسكن|ساكن)" + _END
+)
+# سؤال معلومة بصيغة «تعرفون متى…»
+_INFO_Q2_RE = re.compile(
+    r"(?:^|\s)(?:تعرفون|تدرون|احد يعرف|مين يعرف|حد يعرف|احد يدري|مين يدري|من يعرف)\s+(?:\S+\s+)?"
+    r"(?:متي|وين|كم|ليش|وش|ايش|شلون|كيف|هل|اي ساعه|اي يوم|موعد|اسم)" + _END
+)
+# طلب بالإنجليزي (رسالة إنجليزية كاملة): عبارة طلب صريحة
+_EN_REQUEST_RE = re.compile(
+    r"\b(?:need(?:s)?\s+(?:someone|somebody|help|a\s+tutor|assistance)|looking\s+for\s+(?:someone|somebody|a\s+tutor|help)"
+    r"|(?:can|could)\s+(?:anyone|anybody|someone|somebody)|anyone\s+(?:who\s+can|can|able\s+to|help)"
+    r"|someone\s+(?:who\s+can|to\s+(?:do|write|make|solve|help|finish|edit|design|translate))"
+    r"|who\s+can\s+(?:do|help|write|make|solve|edit|design|translate)|help\s+me\s+(?:with|in|on)"
+    r"|(?:do|write|make|solve|finish)\s+my|(?:hire|pay)\s+someone)\b"
+)
+_EN_AD_RE = re.compile(
+    r"\b(?:we\s+(?:offer|provide|do|write|can\s+do)|our\s+services|dm\s+(?:me|us)|contact\s+us|message\s+us"
+    r"|order\s+now|best\s+prices?|affordable|guaranteed)\b"
+)
 _JOB_AD_RE = re.compile(r"(?:راتب|رواتب|دوام|وظيفه|وظايف|توظيف|السيره الذاتيه)")
 
 
@@ -320,7 +365,17 @@ def detect_request_structure(norm_text: str) -> Dict[str, bool]:
         "provider_solicit": bool(_PROVIDER_SOLICIT_RE.search(t)),
         "third_party": bool(_THIRD_PARTY_RE.search(t)),
         "past_help": bool(_PAST_HELP_RE.search(t)),
+        "opinion": bool(_OPINION_RE.search(t)),
+        "authority": bool(_AUTHORITY_RE.search(t)),
+        "social_q": bool(_SOCIAL_Q_RE.search(t)),
+        "info_q2": bool(_INFO_Q2_RE.search(t)),
     }
+
+
+def english_request_signal(text: str) -> bool:
+    """رسالة بالإنجليزي فيها عبارة طلب صريحة وليست إعلاناً (تتجاوز فلتر اللغة فقط)."""
+    t = (text or "").lower()
+    return bool(_EN_REQUEST_RE.search(t)) and not _EN_AD_RE.search(t)
 
 
 def _first_match_pos(norm_text: str) -> Optional[Tuple[str, int]]:
@@ -1725,6 +1780,18 @@ class EnhancedFilter:
                 return value
         return 0.9
 
+    def _self_action(self, cleaned: str) -> bool:
+        """«ابي اشوف» — فعل الإرادة يتبعه فعل للمتكلم (ليس مهمة أكاديمية ولا «احد»)."""
+        acad = self._academic_objects_all
+        for m in _SELF_ACTION_RE.finditer(cleaned or ""):
+            v = m.group("v")
+            if v.startswith(("احد", "اي")) or v in acad or ("ال" + v) in acad:
+                continue
+            if any(a.startswith(v) for a in ("اسايمنت", "انفوجرافيك", "ابستراكت", "اختبار", "اسئله")):
+                continue
+            return True
+        return False
+
     def _structure_signal(self, cleaned: str) -> bool:
         """v14.10.0: هل في النص بنية طلب يقبلها المحرك دون شجرة؟ (للبوابة السريعة)"""
         try:
@@ -1793,6 +1860,11 @@ class EnhancedFilter:
                     cleaned, _cfg("PREFILTER_MIN_WORDS", 1), CFG.PREFILTER_MAX_EMOJIS,
                     emoji_exempt=getattr(self, "_neutral_emoji", set()),
                 )
+                # v14.10.0: طلب إنجليزي صريح (need someone to do my assignment)
+                # يتجاوز رفض النسبة العربية فقط — بقية الفحوص كما هي.
+                if (not ok and reason == "low_arabic_ratio"
+                        and english_request_signal(cleaned)):
+                    ok = True
                 if not ok:
                     async with self._stats_lock:
                         self._stats["prefilter_rejected"] += 1
@@ -1820,7 +1892,7 @@ class EnhancedFilter:
                 self._stats["processed"] += 1
 
             is_arabic, arabic_ratio = self._is_arabic(cleaned)
-            if CFG.LANGUAGE_FILTER and not is_arabic:
+            if CFG.LANGUAGE_FILTER and not is_arabic and not english_request_signal(cleaned):
                 return self._result("ignore", 0.0, ["non_arabic"], original_text=original_text)
 
             spam_score = await self._spam_score(cleaned)
@@ -1954,7 +2026,8 @@ class EnhancedFilter:
         except Exception:
             _rs = {k: False for k in ("seek_strong", "seek_weak", "resource", "reported",
                                        "info_q", "prayer", "knowledge_q", "job_ad",
-                                       "provider_solicit", "third_party", "past_help")}
+                                       "provider_solicit", "third_party", "past_help",
+                                       "opinion", "authority", "social_q", "info_q2")}
         structure_anchored = False
 
         intent_word = intent_match[0] if intent_match else None
@@ -2291,6 +2364,13 @@ class EnhancedFilter:
                 result.confidence = max(result.confidence, _rev_thr + 0.05)
                 result.decision = "review"
                 result.reasons.append("structure: seeking_agent_no_task")
+        # طلب إنجليزي صريح + مهمة (assignment/case study…) — الأوزان الإنجليزية
+        # منخفضة عمداً، فالبنية هنا هي الدليل.
+        if (_clean_ctx and result.decision != "accept" and academic_word
+                and english_request_signal(cleaned)):
+            result.confidence = max(result.confidence, _acc_thr)
+            result.decision = "accept"
+            result.reasons.append("structure: english_request_task")
         if structure_anchored:
             result.reasons.append("structure_anchor")
         if (
@@ -2342,6 +2422,16 @@ class EnhancedFilter:
                 _cap = "capped: third_party_request"
             elif _rs["past_help"]:
                 _cap = "capped: past_help_narrative"
+            elif _rs["authority"] and not _has_seek:
+                _cap = "capped: authority_assignment"
+            elif _rs["social_q"] and not _has_seek:
+                _cap = "capped: social_question"
+            elif _rs["info_q2"] and not _has_seek:
+                _cap = "capped: information_question"
+            elif _rs["opinion"] and not _has_seek:
+                _cap = "capped: opinion_request"
+            elif not _has_seek and help_match is None and self._self_action(cleaned):
+                _cap = "capped: self_action"
             elif _rs["prayer"] and not _has_seek:
                 _cap = "capped: prayer_request"
             elif _rs["info_q"] and not _has_seek:
