@@ -403,6 +403,19 @@ class FastGate:
                             return "analyze", meta
                     except Exception:
                         pass
+            # ── v14.10.0 rescue: بنية الطلب (شخص + فعل لصالح المتكلم، طلب
+            # مورد، طلب تواصل/سعر) مصدر قبول في المحرك لا يمر عبر الشجرات —
+            # فحص regex رخيص قبل أي رفض حتى لا تُقتل هذه الطلبات هنا.
+            if flt is not None:
+                ss = getattr(flt, "_structure_signal", None)
+                if ss is not None:
+                    try:
+                        if ss(cleaned):
+                            self.rescued_structure = getattr(self, "rescued_structure", 0) + 1
+                            meta["reason"] = "rescue_structure"
+                            return "analyze", meta
+                    except Exception:
+                        pass
             # ══ الرفض الفوري — مكافئ لـno_keyword تماماً ══
             self.fast_rejected += 1
             self.rejected_saved_ms += scan_ms  # مسح البوابة نفسه (المقارنة عند القياس)

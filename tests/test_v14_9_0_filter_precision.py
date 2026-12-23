@@ -120,8 +120,12 @@ class TestShortRequestFloor:
     async def test_short_indirect_request_gets_review(self, flt):
         """«احد يقدر يساعدني بالحل» (4 كلمات) — marker + فعل مساعدة → review."""
         result = await flt.analyze("احد يقدر يساعدني بالحل")
-        assert result["decision"] == "review"
-        assert "f04: short_request_floor" in (result.get("reasons") or [])
+        # v14.10.0: كانت review عبر أرضية F-04؛ الآن بنية «شخص + فعل لصالح
+        # المتكلم + مهمة (حل)» ترفعها إلى قبول — الحد الأدنى يبقى review.
+        assert result["decision"] in ("review", "accept")
+        reasons = result.get("reasons") or []
+        assert ("f04: short_request_floor" in reasons
+                or "structure: seeking_agent_task" in reasons)
 
     @pytest.mark.asyncio
     async def test_4_word_marker_help_request(self, flt):

@@ -2,6 +2,14 @@
 """
 filter_engine.py — v14.5.1
 
+v14.10.0 (طبقة فوق v14.5.1 — نص الإصدار المشترك لم يتغير) — بنية الطلب:
+* detect_request_structure(): «شخص + فعل لصالح المتكلم» (احد يسوي لي)،
+  «مطلوب + منفّذ»، سؤال سعر لمنفّذ (بكم تسوون)، طلب مورد (احد عنده ملخص).
+  مصدر كلمة مفتاحية جديد + أرضية قبول مع مهمة أكاديمية، ومراجعة بدونها.
+* سقوف إلى review: عارض خدمة (اللي يبي … يكلمني)، كلام منقول، نيابة عن
+  غائب، مساعدة منتهية، سؤال معلومة، طلب دعاء، «من يعرف X» بلا منفّذ.
+* fast_gate يستدعي _structure_signal قبل الرفض حتى لا تضيع هذه الطلبات.
+
 v14.5.1 — correction pass (fixes for regressions found in v14.5.0):
 * Analyzer stats: every early-exit path now increments `rejected` +
   (`ignored` or `review`) — previously only `processed` grew for the vast
@@ -201,6 +209,129 @@ def _expand_al_variants(terms: Set[str]) -> Set[str]:
         for combo in itertools.product(*options):
             out.add(" ".join(combo))
     return out
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# v14.10.0 — «دراسة دالة اكتشاف الطلبات»: بنية الطلب لا كلماته
+# ═══════════════════════════════════════════════════════════════════════
+# أقوى دليل على طلب حقيقي (مقاس على مجموعة التقييم) هو التركيب النحوي
+# «شخص + فعل غائب لصالح المتكلم» (احد يسوي لي / مين يساعدني): يفرّق
+# الطالب عن المعلن («نسوي لكم» — متكلم/جمع) وعن المنتهي («سويت»). الكشف
+# على النص المطبّع (ا/ه/ي) الذي يُنتجه _clean. كلها تعمل فوق المحرك
+# الحالي (أرضيات وسقوف للقرار) ولا تغيّر الأوزان.
+_AR = "\u0621-\u064A"
+_END = r"(?=\s|$|[؟?.,،!:؛])"
+_SEEK_AGENT = (
+    r"(?:احد|حد|حدا|شخص|واحد|وحده|مين|من|اللي|الي|مختص|متخصص|متخصصه"
+    r"|مصمم|مصممه|مبرمج|مبرمجه|مدرس|مدرسه|معلم|معلمه|مترجم|خبير|خبيره)"
+)
+# فعل مضارع غائب/مخاطب موجّه للمتكلم: يسويلي، يساعدني، يحل لي، يضبطه لي
+_BENEFICIARY_VERB = (
+    rf"(?:(?!يعني|تعني)[يت][{_AR}]{{2,}}(?:ني|لي|لنا)"
+    rf"|[يت][{_AR}]{{2,}}(?:ه|ها|هم)?\s+(?:لي|معي|لنا|معنا|عني))"
+)
+# P1: شخص + (حتى كلمتين) + فعل لصالح المتكلم
+_SEEK_P1_RE = re.compile(
+    rf"(?:^|\s)[وف]?{_SEEK_AGENT}(?:\s+\S+){{0,2}}?\s+{_BENEFICIARY_VERB}{_END}"
+)
+# P2: شخص + فعل غائب (بلا «لي») — يُقبل فقط مع مهمة أكاديمية (عند القرار)
+_SEEK_P2_AGENT = r"(?:احد|حد|حدا|شخص|واحد|وحده|مين)"
+_SEEK_P2_RE = re.compile(
+    rf"(?:^|\s)(?:فيه|في|يوجد|هل)?\s*{_SEEK_P2_AGENT}(?:\s+(?:يقدر|تقدر|يعرف|تعرف|ممكن|فاضي))?"
+    rf"\s+(?!يعرف|تعرف|يدري|تدري|يعلم|يقول|تقول|يعني)ي[{_AR}]{{2,}}{_END}"
+)
+# P3: سؤال سعر موجّه لمنفّذ: بكم تسوون / كم تاخذ
+_SEEK_PRICE_RE = re.compile(
+    rf"(?:^|\s)(?:بكم|كم سعر|كم الحساب)\s+(?:ت[{_AR}]{{2,}}|ي[{_AR}]{{2,}}|{_SEEK_AGENT}){_END}"
+    rf"|(?:^|\s)كم\s+(?:تاخذ|تاخذون|تاخذين|تبي|تبون|تبين|ياخذ){_END}"
+)
+# P4: «مطلوب» + منفّذ (مطلوب مصمم / مطلوب شخص)
+_SEEK_WANTED_RE = re.compile(
+    r"(?:^|\s)مطلوب\s+(?:شخص|احد|حد|مختص|متخصص|متخصصه|مصمم|مصممه|مبرمج|مبرمجه"
+    r"|مدرس|مدرسه|معلم|معلمه|مترجم|خبير|خبيره|كاتب|محلل|مدقق)" + _END
+)
+# P5: طلب تواصل من غائب: يكلمني / يراسلني / يتواصل معي (الإعلان يقول «راسلني»)
+_SEEK_CONTACT_RE = re.compile(
+    rf"(?:^|\s)(?:[يت](?:كلم|راسل|خاطب|تواصل)(?:ني|نا)|[يت]تواصل\s+معي){_END}"
+)
+# R: طلب مورد (قرار المالك 2026-12-23: الملخصات والملفات مطلوبة)
+_RESOURCE_NOUNS = (
+    r"(?:ملخص|ملخصات|تلخيص|ملف|ملفات|سلايد|سلايدات|شرح|شروحات|اسئله|نماذج|تجميعات"
+    r"|مذكره|مذكرات|كتاب|محاضرات|تسجيل|تسجيلات|بنك اسئله|حلول|حل)"
+)
+_RESOURCE_RE = re.compile(
+    rf"(?:^|\s)(?:فيه\s+|في\s+)?(?:احد|حد|مين|من|اللي|الي)\s+(?:عنده|عندها|عندكم|معه|معاه|معها)"
+    rf"(?:\s+\S+){{0,1}}?\s+(?:ال)?{_RESOURCE_NOUNS}{_END}"
+)
+# ── سقوف السياق: ما يبدو طلباً وليس طلباً من المتكلم ← مراجعة لا تنبيه ──
+_REPORTED_RE = re.compile(
+    r"(?:^|\s)(?:قال|قالت|يقول|تقول|قالو|قالوا)(?:\s+لي)?(?:\s+\S+){0,2}?\s*:"
+    r"|(?:^|\s)(?:قال|قالت)\s+لي\s+(?:زميلي|زميلتي|صديقي|صديقتي|صاحبي|اخوي|اختي|خويي)"
+)
+_INFO_Q_RE = re.compile(
+    r"(?:^|\s)(?:ابي|ابغى|ابغي|ودي|بغيت|حاب|حابه|ممكن|لو سمحتم|لو سمحت)\s+(?:اعرف|نعرف|استفسر)" + _END
+)
+_PRAYER_RE = re.compile(r"(?:ادعوا\s*لي|ادعولي|ادعو\s+لي|دعواتكم|ادعيلي|ادعوو)")
+_KNOWLEDGE_Q_RE = re.compile(
+    r"(?:^|\s)(?:من|مين|احد|حد)\s+(?:يعرف|يدري|تعرف|تدري)\s+(?!احد|حد|شخص|مين|واحد|وحده|ي[\u0621-\u064A]{2,})"
+)
+# «اي احد يبي بحث يكلمني» / «اللي يحتاج مساعدة يراسلني» — صيغة عارض خدمة:
+# (من يريد) + … + (يتواصل/يكلمني/خاص). المحتاج لا يطلب ممن «يريد» أن يتواصل.
+_PROVIDER_SOLICIT_RE = re.compile(
+    r"(?:^|\s)(?:اي احد|اي حد|اي شخص|كل من|كل اللي|اللي|الي|من|مين)\s+"
+    r"(?:يبي|يبغى|يبغي|يبا|حاب|حابه|يحتاج|تحتاج|محتاج|محتاجه|تبي|تبغى|يريد|تريد|ودّه|وده)"
+    r"(?:\s+\S+){0,6}?\s+(?:[يت]تواصل|[يت]كلمني|[يت]راسلني|[يت]خاطبني|خاص|واتس|واتساب|الخاص)" + _END
+)
+# طلب نيابة عن غائب: «صديقتي تقول تبي احد يحل لها» ← مراجعة
+_THIRD_PARTY_RE = re.compile(
+    r"(?:^|\s)(?:صديقتي|صديقي|زميلي|زميلتي|اختي|اخوي|خويي|خويتي|صاحبي|صاحبتي|بنت خالتي|ولد عمي)"
+    r"\s+(?:تقول|يقول|تبي|يبي|تبغى|يبغى|تحتاج|يحتاج|محتاجه|محتاج|تدور|يدور)" + _END
+)
+# مساعدة منتهية: «ساعدني صديقي» (فاعل بعد الفعل) / «امس ساعدني…»
+_PAST_HELP_RE = re.compile(
+    r"(?:^|\s)ساعد(?:ني|تني|وني)\s+(?:صديقي|صديقتي|زميلي|زميلتي|اخوي|اختي|خويي|صاحبي|صاحبتي|الدكتور|الدكتوره|المعيد)"
+    r"|(?:^|\s)(?:امس|البارحه|اليوم الصبح)\s+(?:\S+\s+){0,2}?ساعد(?:ني|تني|وني)" + _END
+)
+_JOB_AD_RE = re.compile(r"(?:راتب|رواتب|دوام|وظيفه|وظايف|توظيف|السيره الذاتيه)")
+
+
+def detect_request_structure(norm_text: str) -> Dict[str, bool]:
+    """كشف بنية الطلب على نص مطبّع (ناتج EnhancedFilter._clean).
+
+    يعيد أعلاماً مستقلة؛ القرار يُبنى منها في _analyze_core_sync:
+      seek_strong — شخص + فعل لصالح المتكلم، أو مطلوب + منفّذ، أو طلب تواصل
+      seek_weak   — شخص + فعل غائب، أو سؤال سعر (يحتاج مهمة أكاديمية)
+      resource    — «احد عنده ملخص/ملف…»
+      reported / info_q / prayer / knowledge_q — سقوف إلى مراجعة
+      job_ad      — إشارات وظيفة (تمنع أرضية القبول)
+    """
+    t = norm_text or ""
+    return {
+        "seek_strong": bool(
+            _SEEK_P1_RE.search(t) or _SEEK_WANTED_RE.search(t) or _SEEK_CONTACT_RE.search(t)
+        ),
+        "seek_weak": bool(_SEEK_P2_RE.search(t) or _SEEK_PRICE_RE.search(t)),
+        "resource": bool(_RESOURCE_RE.search(t)),
+        "reported": bool(_REPORTED_RE.search(t)),
+        "info_q": bool(_INFO_Q_RE.search(t)),
+        "prayer": bool(_PRAYER_RE.search(t)),
+        "knowledge_q": bool(_KNOWLEDGE_Q_RE.search(t)),
+        "job_ad": bool(_JOB_AD_RE.search(t)),
+        "provider_solicit": bool(_PROVIDER_SOLICIT_RE.search(t)),
+        "third_party": bool(_THIRD_PARTY_RE.search(t)),
+        "past_help": bool(_PAST_HELP_RE.search(t)),
+    }
+
+
+def _first_match_pos(norm_text: str) -> Optional[Tuple[str, int]]:
+    """أول موضع لبنية طلب (للاستخدام ككلمة مفتاحية في المسار الكامل)."""
+    best: Optional[Tuple[str, int]] = None
+    for rx in (_SEEK_P1_RE, _SEEK_WANTED_RE, _SEEK_CONTACT_RE, _RESOURCE_RE,
+               _SEEK_P2_RE, _SEEK_PRICE_RE):
+        m = rx.search(norm_text or "")
+        if m and (best is None or m.start() < best[1]):
+            best = (m.group(0).strip(), m.start())
+    return best
 
 
 @dataclass(slots=True)
@@ -1594,6 +1725,14 @@ class EnhancedFilter:
                 return value
         return 0.9
 
+    def _structure_signal(self, cleaned: str) -> bool:
+        """v14.10.0: هل في النص بنية طلب يقبلها المحرك دون شجرة؟ (للبوابة السريعة)"""
+        try:
+            rs = detect_request_structure(cleaned)
+            return bool(rs["seek_strong"] or rs["seek_weak"] or rs["resource"])
+        except Exception:
+            return True  # فشل-آمن: حلّل كاملاً
+
     def _fuzzy_intent_fallback(self, cleaned: str) -> Optional[Tuple[str, float, int]]:
         if not self._fuzzy_enabled or not cleaned.strip():
             return None
@@ -1809,6 +1948,14 @@ class EnhancedFilter:
 
         indirect_match = self._search_first_valid(self._indirect_trie, cleaned)
         implicit_match = self._search_first_valid(self._implicit_trie, cleaned)
+        # v14.10.0: بنية الطلب (انظر detect_request_structure)
+        try:
+            _rs = detect_request_structure(cleaned)
+        except Exception:
+            _rs = {k: False for k in ("seek_strong", "seek_weak", "resource", "reported",
+                                       "info_q", "prayer", "knowledge_q", "job_ad",
+                                       "provider_solicit", "third_party", "past_help")}
+        structure_anchored = False
 
         intent_word = intent_match[0] if intent_match else None
         intent_pos = intent_match[2] if intent_match else None
@@ -1829,6 +1976,13 @@ class EnhancedFilter:
             implicit_match[0] if implicit_match else None
         )
         help_anchored = False
+        if not keyword and (_rs["seek_strong"] or _rs["seek_weak"] or _rs["resource"]):
+            _sm = _first_match_pos(cleaned)
+            if _sm is not None:
+                keyword, intent_pos = _sm[0], _sm[1]
+                intent_weight = _cfg("STRUCTURE_INTENT_WEIGHT", 0.75)
+                is_implicit = True
+                structure_anchored = True
         if not keyword:
             result = FilterResult()
             result.original_text = original
@@ -2111,6 +2265,34 @@ class EnhancedFilter:
             result.confidence = max(result.confidence, 0.42)
             result.decision = "review"
             result.reasons.append("f04: short_request_floor")
+        # ═══ v14.10.0: أرضيات بنية الطلب ═══
+        # شخص + فعل لصالح المتكلم + مهمة أكاديمية = طلب واضح → قبول.
+        # بلا مهمة، أو بنية ضعيفة بلا مهمة → مراجعة (قرار المالك: الشك
+        # يذهب للمراجعة لا للتجاهل). لا أرضية مع نفي أو عرض تجاري أو وظيفة.
+        _clean_ctx = (offer_score == 0 and not is_negated and not _rs["job_ad"]
+                      and not _rs["provider_solicit"])
+        _acc_thr = _cfg("CONFIDENCE_ACCEPT_THRESHOLD", 0.65)
+        _rev_thr = _cfg("CONFIDENCE_REVIEW_THRESHOLD", 0.40)
+        # أرضية المراجعة تتسامح مع إشارة عرض واحدة (offer=1، مثل «يكلمني خاص»):
+        # القاعدة الصارمة F-01 تقتل offer>=2 لاحقاً على أي حال.
+        if (offer_score <= 1 and not is_negated and not _rs["job_ad"]
+                and not _rs["provider_solicit"] and not _clean_ctx and _rs["seek_strong"] and result.decision == "ignore"):
+            result.confidence = max(result.confidence, _rev_thr + 0.05)
+            result.decision = "review"
+            result.reasons.append("structure: seeking_agent_weak_offer_signal")
+        if _clean_ctx and result.decision != "accept":
+            if _rs["resource"] or ((_rs["seek_strong"] or _rs["seek_weak"]) and academic_word):
+                result.confidence = max(result.confidence, _acc_thr)
+                result.decision = "accept"
+                result.reasons.append(
+                    "structure: resource_request" if _rs["resource"] else "structure: seeking_agent_task")
+            elif _rs["seek_strong"]:
+                # (أرضية المراجعة فقط — تُفحص شروطها في الشرط الخارجي)
+                result.confidence = max(result.confidence, _rev_thr + 0.05)
+                result.decision = "review"
+                result.reasons.append("structure: seeking_agent_no_task")
+        if structure_anchored:
+            result.reasons.append("structure_anchor")
         if (
             result.decision == "accept"
             and academic_word in getattr(self, "_expert_words", set())
@@ -2145,6 +2327,32 @@ class EnhancedFilter:
                         result.reasons.append(
                             "capped: rescore_respects_resolution_ceiling"
                         )
+
+        # ═══ v14.10.0: سقوف السياق — يشبه الطلب وليس طلباً من المتكلم ═══
+        # كلام منقول / سؤال معلومة / طلب دعاء / «من يعرف X» بلا منفّذ:
+        # قبول ← مراجعة (لا تجاهل: الشك يذهب للمراجعة).
+        if result.decision == "accept":
+            _has_seek = _rs["seek_strong"] or _rs["resource"]
+            _cap = None
+            if _rs["provider_solicit"]:
+                _cap = "capped: provider_solicitation"
+            elif _rs["reported"]:
+                _cap = "capped: reported_speech"
+            elif _rs["third_party"]:
+                _cap = "capped: third_party_request"
+            elif _rs["past_help"]:
+                _cap = "capped: past_help_narrative"
+            elif _rs["prayer"] and not _has_seek:
+                _cap = "capped: prayer_request"
+            elif _rs["info_q"] and not _has_seek:
+                _cap = "capped: information_question"
+            elif (_rs["knowledge_q"] and not _has_seek and not intent_word
+                  and help_match is None):
+                _cap = "capped: knowledge_question"
+            if _cap:
+                result.decision = "review"
+                result.confidence = min(result.confidence, max(_cfg("CONFIDENCE_ACCEPT_THRESHOLD", 0.65) - 0.01, 0.0))
+                result.reasons.append(_cap)
 
         # ═══ v14.9.0 (F-01): القاعدة الصارمة — عرض تجاري صريح يتجاوز الثقة ═══
         # تُطبّق بعد كل مسارات الرفع (review floor + clause_rescore) حتى لا
