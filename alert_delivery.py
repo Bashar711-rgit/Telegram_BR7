@@ -480,3 +480,107 @@ async def finalize_receipt(
             )
         except Exception as e:
             logger.debug(f"finalize receipt (failed) skipped: {type(e).__name__}")
+
+
+# ══ v19.6.1: معالجة صف الـoutbox بأمان (إصلاح عامل إعادة التسليم) ═══════
+
+OUTBOX_EXPIRED = "OUTBOX_EXPIRED"
+HOLD_EXPIRED_NO_BOT = "HOLD_EXPIRED_NO_BOT"
+
+
+def _bot_available(alert_bot: Any) -> bool:
+    return bool(alert_bot is not None and getattr(alert_bot, "enabled", False)
+                and getattr(alert_bot, "membership_ok", None) is not False)
+
+
+async def process_outbox_row(
+    row: Dict[str, Any],
+    *,
+    db: Any,
+    alert_bot: Any,
+    grace_s: float,
+    max_age_s: float,
+    now: Optional[float] = None,
+) -> str:
+    """صف مسحوب من الـoutbox (claim_alerts_for_delivery) → نتيجة مقروءة.
+
+    الترتيب مقصود:
+    1. صف أقدم من max_age_s لا يُرسل أبداً: FAILED_FINAL بسبب مقروء وقابل
+       لإعادة الإرسال من اللوحة (التنبيه المتأخر ضار — معيار المالك؛ كان صف
+       واحد عالقاً 3 أيام وسيُرسل للقناة لو أُصلح الاستيراد وحده).
+    2. PLANNED ضمن عمر الأمان: يُعاد PLANNED كما كان (المسار المتزامن حي).
+    3. HELD_NO_BOT والبوت غائب: يُعاد HELD_NO_BOT ويُنتظر حتى انتهاء العمر.
+    4. غير ذلك: تسليم عبر deliver_alert بالمواصفة المحفوظة.
+    الحالة السابقة تُقرأ من `_prev_state` (السحب يحوّلها إلى SENDING).
+    """
+    msg_hash = str(row.get("message_hash") or "")
+    if not msg_hash:
+        return "skip_no_hash"
+    now = time.time() if now is None else float(now)
+    prev = str(row.get("_prev_state") or row.get("delivery_state") or "")
+    try:
+        age = now - float(row.get("timestamp") or 0.0)
+    except Exception:
+        age = float("inf")
+    bot_ok = _bot_available(alert_bot)
+
+    if age > float(max_age_s):
+        err = HOLD_EXPIRED_NO_BOT if (prev == STATE_HELD_NO_BOT and not bot_ok) else OUTBOX_EXPIRED
+        await db.finalize_alert_delivery(
+            msg_hash, delivery_state=STATE_FAILED_FINAL,
+            final_transport="none", last_error_class=err)
+        logger.warning(
+            f"[DELIVERY] hash={msg_hash} state=FAILED_FINAL err={err} "
+            f"age={age:.0f}s prev={prev or '-'} — not sent (stale > {float(max_age_s):.0f}s); "
+            f"resendable from dashboard")
+        return "expired"
+
+    if prev == STATE_PLANNED and age < float(grace_s):
+        await db.finalize_alert_delivery(
+            msg_hash, delivery_state=STATE_PLANNED, final_transport=None,
+            last_error_class=row.get("last_error_class") or None)
+        return "planned_in_grace"
+
+    if prev == STATE_HELD_NO_BOT and not bot_ok:
+        await db.finalize_alert_delivery(
+            msg_hash, delivery_state=STATE_HELD_NO_BOT,
+            final_transport=row.get("final_transport") or None,
+            last_error_class=row.get("last_error_class") or None)
+        return "held_waiting"
+
+    spec: Optional[AlertSpec] = None
+    spec_raw = await db.get_alert_spec(msg_hash)
+    if spec_raw:
+        spec = AlertSpec.from_json(spec_raw)
+    if spec is None:
+        spec = AlertSpec(message_hash=msg_hash)
+    elif not getattr(spec, "message_hash", ""):
+        import dataclasses as _dc
+        spec = _dc.replace(spec, message_hash=msg_hash)
+    data = {k: v for k, v in row.items() if k != "_prev_state"}
+    receipt = await deliver_alert(
+        spec,
+        alert_bot=alert_bot,
+        data=data,
+        analysis=None,
+        send_kwargs=dict(
+            msg_link=row.get("msg_link") or None,
+            group_link=row.get("group_link") or None,
+            chat_username=row.get("chat_username") or None,
+            sender_username=row.get("sender_username") or None,
+        ),
+        db=db,
+        account_name="outbox",
+    )
+    if receipt.ok:
+        await db.finalize_alert_delivery(
+            msg_hash,
+            delivery_state=STATE_DELIVERED_FULL,
+            final_transport=receipt.transport,
+            bot_message_id=receipt.bot_message_id,
+            buttons_delivered=receipt.buttons_delivered,
+        )
+        return "delivered"
+    # HELD/RETRY/FAILED تُكتب كما هي (كان HELD يبقى SENDING حتى انتهاء القفل)
+    await finalize_receipt(receipt, db=db, message_hash=msg_hash)
+    return f"not_delivered_{str(receipt.state or '').lower()}"

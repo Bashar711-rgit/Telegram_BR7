@@ -2368,90 +2368,50 @@ class EnhancedTelegramBot:
             interval = 10
         grace = max(30, int(getattr(CFG, "ALERT_OUTBOX_PLANNED_GRACE_S", 120) or 120))
         batch = max(1, int(getattr(CFG, "ALERT_OUTBOX_BATCH_LIMIT", 10) or 10))
+        # v19.6.1: لا يُرسل العامل صفاً أقدم من نافذة الإمهال (نفس عمر HELD_NO_BOT
+        # القائم) — ALERT_OUTBOX_MAX_AGE_S يضبطها صراحة (مثلاً 60 لمعيار الدقيقة).
+        hold_s = max(30, int(getattr(CFG, "ALERT_BOT_HOLD_SECONDS", 180) or 180))
+        try:
+            max_age = float(os.getenv("ALERT_OUTBOX_MAX_AGE_S", "") or 0) or float(hold_s)
+        except Exception:
+            max_age = float(hold_s)
         await asyncio.sleep(min(interval, 15))
         while self.is_running:
             try:
-                alert_bot = getattr(self, "alert_bot", None)
-                rows = await self.db.claim_alerts_for_delivery(
-                    limit=batch, lease_seconds=max(60, interval * 6))
-                from alert_delivery import (
-                    deliver_alert as _da,
-                    finalize_receipt as _fr,
-                    STATE_HELD_NO_BOT as _ST_HELD,
-                    STATE_PLANNED as _ST_PLANNED,
-                )
-                for row in rows:
-                    try:
-                        msg_hash = str(row.get("message_hash") or "")
-                        if not msg_hash:
-                            continue
-                        state = str(row.get("delivery_state") or "")
-                        bot_ok = bool(alert_bot and getattr(alert_bot, "enabled", False)
-                                      and getattr(alert_bot, "membership_ok", None) is not False)
-                        if state == _ST_HELD and not bot_ok:
-                            # البوت ما زال غائباً — إن انتهى الإمهال → فشل نهائي صادق
-                            held_at = float(row.get("timestamp") or 0)
-                            hold_s = max(30, int(getattr(CFG, "ALERT_BOT_HOLD_SECONDS", 180) or 180))
-                            if time.time() - held_at > hold_s:
-                                await self.db.finalize_alert_delivery(
-                                    msg_hash, delivery_state="FAILED_FINAL",
-                                    final_transport="none",
-                                    last_error_class="HOLD_EXPIRED_NO_BOT")
-                                logger.warning(
-                                    f"[DELIVERY] hash={msg_hash} state=FAILED_FINAL "
-                                    f"err=HOLD_EXPIRED_NO_BOT (resendable from dashboard)")
-                            continue
-                        spec_raw = await self.db.get_alert_spec(msg_hash)
-                        if isinstance(spec_raw, dict):
-                            # v18.0.1: get_alert_spec يعيد dict مفكوكاً لا كائن
-                            # AlertSpec — تمريره كما هو كان يفجّر AttributeError
-                            # عند spec.message_hash داخل deliver_alert فيُبتلع
-                            # في except الصف ويبقى الصف SENDING إلى الأبد.
-                            spec_raw = _AS.from_json(spec_raw)
-                        if not spec_raw:
-                            from alert_plan import AlertSpec as _AS
-                            spec_raw = _AS.from_json(None)
-                        if spec_raw is None:
-                            from alert_plan import AlertSpec as _AS
-                            spec_raw = _AS(message_hash=msg_hash)
-                        if state == _ST_PLANNED and time.time() - float(row.get("timestamp") or 0) < grace:
-                            # ضمن عمر الأمان — المسار المتزامن قد يكون ما زال حياً
-                            await self.db.finalize_alert_delivery(
-                                msg_hash, delivery_state="PLANNED",
-                                final_transport=None,
-                                last_error_class=row.get("last_error_class") or None)
-                            continue
-                        receipt = await _da(
-                            spec_raw,
-                            alert_bot=alert_bot,
-                            data=dict(row),
-                            analysis=None,
-                            send_kwargs=dict(
-                                msg_link=row.get("msg_link") or None,
-                                group_link=row.get("group_link") or None,
-                                chat_username=row.get("chat_username") or None,
-                                sender_username=row.get("sender_username") or None,
-                            ),
-                            db=self.db,
-                            account_name="outbox",
-                        )
-                        if receipt.ok:
-                            await self.db.finalize_alert_delivery(
-                                msg_hash,
-                                delivery_state="DELIVERED_FULL",
-                                final_transport=receipt.transport,
-                                bot_message_id=receipt.bot_message_id,
-                                buttons_delivered=receipt.buttons_delivered,
-                            )
-                        elif receipt.state != _ST_HELD:
-                            await _fr(receipt, db=self.db, message_hash=msg_hash)
-                    except Exception as row_err:
-                        logger.debug(f"outbox row skipped: {type(row_err).__name__}: {str(row_err)[:120]}")
+                await self._alert_outbox_poll_once(
+                    batch=batch, lease_seconds=max(60, interval * 6),
+                    grace_s=grace, max_age_s=max_age)
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.debug(f"alert outbox loop error (fail-safe): {type(e).__name__}: {e}")
             await asyncio.sleep(interval)
+
+    async def _alert_outbox_poll_once(self, *, batch: int, lease_seconds: float,
+                                      grace_s: float, max_age_s: float) -> Dict[str, int]:
+        """v19.6.1: دورة سحب واحدة للـoutbox (قابلة للاختبار).
+
+        كانت معالجة الصف هنا تستدعي AlertSpec قبل استيراده (UnboundLocalError
+        مع كل صف له مواصفات — يُبتلع في debug ويبقى الصف SENDING إلى الأبد)،
+        وشرطا PLANNED/HELD لا يتحققان لأن السحب يحوّل الحالة إلى SENDING.
+        المعالجة الآن في alert_delivery.process_outbox_row بالحالة السابقة.
+        """
+        from alert_delivery import process_outbox_row as _por
+        outcomes: Dict[str, int] = {}
+        rows = await self.db.claim_alerts_for_delivery(
+            limit=batch, lease_seconds=lease_seconds, planned_grace_s=grace_s)
+        alert_bot = getattr(self, "alert_bot", None)
+        for row in rows:
+            try:
+                res = await _por(row, db=self.db, alert_bot=alert_bot,
+                                 grace_s=grace_s, max_age_s=max_age_s)
+            except Exception as row_err:
+                res = "error"
+                logger.warning(
+                    f"[DELIVERY] outbox row {str(row.get('message_hash') or '')[:16]} "
+                    f"failed: {type(row_err).__name__}: {str(row_err)[:120]}")
+            outcomes[res] = outcomes.get(res, 0) + 1
+        return outcomes
 
     async def _membership_canary_loop(self) -> None:
         """══ v17.5 (مواصفة §8 — كاناري العضوية) ═══

@@ -4961,58 +4961,78 @@ class EnhancedDatabase(LinkAccessMixin):
     # صف SENDING الحي (قفله مستقبلي) لا يُسحب بفضل شرط lease_until.
     _OUTBOX_CLAIM_STATES = ("PLANNED", "SENDING", "RETRY_WAIT", "HELD_NO_BOT")
 
-    async def claim_alerts_for_delivery(self, *, limit: int = 1, lease_seconds: float = 60.0) -> List[Dict[str, Any]]:
+    async def claim_alerts_for_delivery(self, *, limit: int = 1, lease_seconds: float = 60.0,
+                                        planned_grace_s: float = 0.0) -> List[Dict[str, Any]]:
         """v17.5 (مواصفة §8): سحب ذرّي لصفوف الـoutbox بلا تعارض —
         UPDATE ... WHERE (lease_until IS NULL OR lease_until<?) ثم لا
-        متابعة إلا إن كان rowcount==1 لكل صف. مفتاح منع التكرار: message_hash."""
+        متابعة إلا إن كان rowcount==1 لكل صف. مفتاح منع التكرار: message_hash.
+
+        v19.6.1 (إصلاح عامل إعادة التسليم):
+        * planned_grace_s > 0: صف PLANNED أحدث من عمر الأمان لا يُسحب إطلاقاً —
+          المسار المتزامن قد يكون ما زال يرسله (كان شرط الإمهال داخل العامل
+          ميتاً لأن السحب يحوّل الحالة إلى SENDING قبل إعادتها).
+        * كل صف مسحوب يحمل `_prev_state` = حالته قبل السحب.
+        * PostgreSQL: شرط القفل يقارن بالآن (كان يقارن بالقفل الجديد $1 فيُسحب
+          الصف المؤجَّر من جديد في كل دورة)، والتوقف عند أول سحب فارغ (كان يكرر
+          الاستعلام limit مرة بلا نتيجة).
+        """
         out: List[Dict[str, Any]] = []
         try:
             now = time.time()
             lease_until = now + max(10.0, float(lease_seconds or 60.0))
+            planned_cutoff = now - max(0.0, float(planned_grace_s or 0.0))
             states = self._OUTBOX_CLAIM_STATES
             state_clause = "delivery_state IN (" + ", ".join("?" * len(states)) + ")"
             pg_state_clause = "delivery_state IN (" + ", ".join(
-                f"${i + 2}" for i in range(len(states))) + ")"
+                f"${i + 3}" for i in range(len(states))) + ")"
+            pg_cutoff_ref = f"${len(states) + 3}"
             for _ in range(max(1, int(limit or 1))):
                 claimed: Optional[Dict[str, Any]] = None
                 if self.db_type == "sqlite":
                     row = await self._fetchone(
-                        "SELECT id FROM alerts WHERE " + state_clause +
+                        "SELECT id, delivery_state FROM alerts WHERE " + state_clause +
                         " AND (lease_until IS NULL OR lease_until < ?) "
                         "AND (next_attempt_at IS NULL OR next_attempt_at <= ?) "
+                        "AND NOT (delivery_state = 'PLANNED' AND timestamp > ?) "
                         "ORDER BY timestamp ASC LIMIT 1",
-                        (*states, now, now),
+                        (*states, now, now, planned_cutoff),
                     )
                     row_id = (row or {}).get("id")
                     if row_id is None:
                         break
+                    prev_state = (row or {}).get("delivery_state")
                     cursor = await self._execute(
                         "UPDATE alerts SET delivery_state = 'SENDING', lease_until = ?, "
                         "delivery_attempts = COALESCE(delivery_attempts, 0) + 1 "
-                        "WHERE id = ? AND " + state_clause +
-                        " AND (lease_until IS NULL OR lease_until < ?)",
-                        (lease_until, row_id, *states, now),
+                        "WHERE id = ? AND delivery_state = ? "
+                        "AND (lease_until IS NULL OR lease_until < ?)",
+                        (lease_until, row_id, prev_state, now),
                     )
                     if not (cursor.rowcount or 0):
-                        continue  # سُحب من مسار آخر — لا متابعة
+                        continue  # سُحب أو تغيّر من مسار آخر — لا متابعة
                     claimed = await self._fetchone(
                         "SELECT * FROM alerts WHERE id = ?", (row_id,)
                     )
+                    if claimed:
+                        claimed = dict(claimed)
+                        claimed["_prev_state"] = prev_state
                 else:
-                    claimed = await self._pool.fetchrow(
-                        "UPDATE alerts SET delivery_state = 'SENDING', lease_until = $1, "
-                        "delivery_attempts = COALESCE(delivery_attempts, 0) + 1 "
-                        "WHERE id = (SELECT id FROM alerts WHERE " + pg_state_clause +
-                        " AND (lease_until IS NULL OR lease_until < $1) "
-                        # v18.0.1: كان $5 هنا (آخر حالة claims) والصحيح $6 = now —
-                        # asyncpg كان يرفض العبارة (عدد الوسائط 6 مقابل مراجع حتى $5)
-                        # والاستثناء يُبتلع في except → عامل الـoutbox لم يسحب أي صف
-                        # على PostgreSQL يوماً.
-                        "AND (next_attempt_at IS NULL OR next_attempt_at <= $6) "
-                        "ORDER BY timestamp ASC FOR UPDATE SKIP LOCKED LIMIT 1) "
-                        "RETURNING *",
-                        lease_until, *states, now,
+                    rec = await self._pool.fetchrow(
+                        "WITH c AS ("
+                        "SELECT id, delivery_state AS prev_state FROM alerts WHERE " + pg_state_clause +
+                        " AND (lease_until IS NULL OR lease_until < $2) "
+                        "AND (next_attempt_at IS NULL OR next_attempt_at <= $2) "
+                        "AND NOT (delivery_state = 'PLANNED' AND timestamp > " + pg_cutoff_ref + ") "
+                        "ORDER BY timestamp ASC LIMIT 1 FOR UPDATE SKIP LOCKED) "
+                        "UPDATE alerts AS a SET delivery_state = 'SENDING', lease_until = $1, "
+                        "delivery_attempts = COALESCE(a.delivery_attempts, 0) + 1 "
+                        "FROM c WHERE a.id = c.id "
+                        "RETURNING a.*, c.prev_state AS _prev_state",
+                        lease_until, now, *states, planned_cutoff,
                     )
+                    if rec is None:
+                        break
+                    claimed = dict(rec)
                 if claimed:
                     out.append(dict(claimed))
             return out
