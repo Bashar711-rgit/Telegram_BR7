@@ -230,3 +230,91 @@ async def test_chat_profile_update_keeps_sources_cache(db, v2):
     await db.set_source_enabled(-100777, False)
     assert await db.is_source_allowed(-100777) is False
     assert calls["n"] == 1
+
+
+async def test_antispam_watch_record_off_critical_path(db, v2):
+    """إدراج المرسل في قائمة المراقبة لا ينتظر كتابة DB داخل مسار التنبيه
+    (قياس Render: reanalyzed>label = 749ms لتنبيه أُدرج مرسله للتو). القرار
+    من الذاكرة كما كان، والسجل يصل DB خلفياً. CRITICAL_PATH_V2=false =
+    الانتظار القديم حرفياً."""
+    from antispam import AntiSpamEngine
+    written = []
+
+    async def slow_record_watch(sid, **kw):
+        await asyncio.sleep(0.3)
+        written.append(sid)
+    db.record_watch = slow_record_watch
+
+    async def burst(eng, sid):
+        await eng.observe(sid, -1001, "ابي حل واجب الرياضيات", ts=time.time())
+        t0 = time.perf_counter()
+        action, info = await eng.observe(sid, -1001, "مين يحل لي واجب الفيزياء", ts=time.time())
+        return action, info, (time.perf_counter() - t0) * 1000.0
+
+    v2(True)
+    eng = AntiSpamEngine()
+    eng._db = db
+    action, info, ms = await burst(eng, 5550001)
+    assert action == "watch" and info.get("watch_reasons")
+    assert 5550001 in eng._watch          # القرار في الذاكرة فوراً
+    assert ms < 150, ms                   # بلا انتظار الـ300ms
+    for _ in range(40):
+        if written:
+            break
+        await asyncio.sleep(0.02)
+    assert written == [5550001]           # السجل وصل DB خلفياً
+
+    v2(False)
+    eng2 = AntiSpamEngine()
+    eng2._db = db
+    action, _, ms_old = await burst(eng2, 5550002)
+    assert action == "watch" and ms_old >= 290, ms_old
+    assert written == [5550001, 5550002]
+
+
+async def test_sender_label_snapshot_expiry_no_db_wait(db, v2, monkeypatch):
+    """بعد انتهاء عمر لقطة التصنيفات (6 ساعات) كان كل مرسل جديد ينتظر رحلة DB
+    داخل مسار التنبيه. الآن: تُخدم اللقطة وتُحدَّث خلفياً مرة واحدة، والتصنيف
+    الجديد يظهر بعد التحديث. كتابة مباشرة أثناء رحلة التحديث لا تُمحى."""
+    v2(True)
+    assert await db.set_sender_label(7001, "مكرر")
+    await db.preload_sender_labels()
+    # تصنيف كُتب من عملية أخرى (اللوحة) مباشرة في DB — لا يعرفه الكاش
+    await db._execute(
+        "INSERT INTO sender_labels (sender_id, label, labeled_by, labeled_by_id, "
+        "created_at, updated_at) VALUES (?, ?, '', 0, ?, ?)",
+        (7002, "سبام", time.time(), time.time()))
+    await db._commit()
+    db._sender_label_full_ts = time.time() - 10 * 86400   # اللقطة منتهية
+    calls = _count_db(db)
+    assert await db.get_sender_label(7002) is None        # تُخدم اللقطة فوراً
+    assert await db.get_sender_label(7003) is None
+    assert (await db.get_sender_label(7001))["label"] == "مكرر"
+    for _ in range(50):
+        if hotpath.pending_refreshes() == 0 and calls["n"]:
+            break
+        await asyncio.sleep(0.02)
+    assert calls["n"] == 1                                # تحديث خلفي واحد فقط
+    assert (await db.get_sender_label(7002))["label"] == "سبام"
+
+    # سباق: كتابة مباشرة تلتزم أثناء رحلة SELECT التحديث لا تُمحى
+    orig_fetchall = db._fetchall
+
+    async def slow_fetchall(*a, **k):
+        rows = await orig_fetchall(*a, **k)
+        assert await db.set_sender_label(7004, "جديد")
+        return rows
+    monkeypatch.setattr(db, "_fetchall", slow_fetchall)
+    await db.preload_sender_labels()
+    assert (await db.get_sender_label(7004))["label"] == "جديد"
+    assert (await db.get_sender_label(7002))["label"] == "سبام"
+
+
+async def test_sender_label_snapshot_expiry_v2_off_keeps_db_read(db, v2):
+    """CRITICAL_PATH_V2=false: السلوك القديم حرفياً (قراءة DB للمرسل المجهول)."""
+    v2(False)
+    await db.preload_sender_labels()
+    db._sender_label_full_ts = time.time() - 10 * 86400
+    calls = _count_db(db)
+    assert await db.get_sender_label(7010) is None
+    assert calls["n"] == 1

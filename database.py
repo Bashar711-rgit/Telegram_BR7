@@ -394,6 +394,9 @@ class EnhancedDatabase(LinkAccessMixin):
         self._sender_label_cache: Dict[int, Optional[Dict[str, Any]]] = {}
         self._sender_label_full: bool = False
         self._sender_label_full_ts: float = 0.0
+        # v19.6.0: زمن آخر كتابة مباشرة لكل مرسل — التحديث الخلفي للقطة لا
+        # يمحو تصنيفاً كُتب أثناء رحلة SELECT الخاصة به.
+        self._sender_label_wt_ts: Dict[int, float] = {}
 
         self._queue_notify: Optional[asyncio.Event] = None
 
@@ -6856,6 +6859,18 @@ class EnhancedDatabase(LinkAccessMixin):
         if self._sender_label_full and (
                 time.time() - self._sender_label_full_ts) < self._label_snapshot_ttl():
             return None
+        if self._sender_label_full:
+            # v19.6.0 (المسار الحرج): بعد انتهاء عمر اللقطة (6 ساعات افتراضياً)
+            # كان كل مرسل جديد ينتظر رحلة DB (~405ms على الإنتاج) داخل مسار
+            # التنبيه. الآن: اللقطة المنتهية تُخدم فوراً وتُحدَّث كاملة بمهمة
+            # خلفية واحدة. الكتابات المحلية مباشرة (write-through) فلا تتأخر.
+            try:
+                import hotpath as _hp
+                if _hp.cp_v2():
+                    _hp.swr_spawn("sender_labels", self.preload_sender_labels)
+                    return None
+            except Exception:
+                pass
         try:
             row = await self._fetchone(
                 "SELECT * FROM sender_labels WHERE sender_id = ?", (sid,))
@@ -6933,6 +6948,7 @@ class EnhancedDatabase(LinkAccessMixin):
         بعدها get_sender_label لا يلمس DB إطلاقاً لمرسل غير مصنف أو مصنف.
         فشل-آمن: عند الفشل يبقى المسار القديم (استعلام لكل مرسل + كاش).
         """
+        t0 = time.time()
         try:
             rows = await self._fetchall(
                 "SELECT * FROM sender_labels WHERE label IS NOT NULL AND label <> ''")
@@ -6947,10 +6963,20 @@ class EnhancedDatabase(LinkAccessMixin):
                     fresh[sid] = dict(r)
             except Exception:
                 continue
+        # v19.6.0: كتابة مباشرة التزمت بعد بدء SELECT قد لا تظهر في نتيجته —
+        # تبقى قيمتها الحالية (تصنيف أو إزالة). ما التزم قبله تعكسه النتيجة.
+        wt = self.__dict__.setdefault("_sender_label_wt_ts", {})
+        for _sid, _ts in list(wt.items()):
+            if _ts >= t0:
+                if _sid in self._sender_label_cache:
+                    fresh[_sid] = self._sender_label_cache.get(_sid)
+            else:
+                wt.pop(_sid, None)
+        n_labeled = sum(1 for v in fresh.values() if v)
         self._sender_label_cache = fresh
         self._sender_label_full = True
         self._sender_label_full_ts = time.time()
-        return len(fresh)
+        return n_labeled
 
     async def set_sender_label(
         self, sender_id: int, label: str, labeled_by: str = "",
@@ -6984,6 +7010,7 @@ class EnhancedDatabase(LinkAccessMixin):
             )
             await self._commit()
             # v19.2.0: write-through — الرسالة التالية للمرسل تحمل التصنيف فوراً
+            self._sender_label_wt_ts[sid] = float(_t.time())
             self._remember_sender_label(sid, {
                 "sender_id": sid, "label": lbl,
                 "labeled_by": str(labeled_by or "")[:80],

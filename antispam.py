@@ -450,6 +450,28 @@ class AntiSpamEngine:
         return True
 
     # ── نقطة الدخول: مراقبة رسالة جديدة ────────────────────────────────────
+    def _persist_in_background(self, factory: Any, *, kind: str) -> bool:
+        """v19.6.0: كتابة سجلّ غير مؤثر في القرار خارج المسار الحرج.
+
+        True = جُدولت خلفياً (أو أُسقطت تحت ضغط طابور الكتابات الخلفية كأي
+        كتابة تحليلية — تُحصى في bg_write_dropped). False = المستدعي ينتظر
+        الكتابة كما كان (CRITICAL_PATH_V2=false، أو DB بلا طابور خلفي).
+        """
+        try:
+            import hotpath as _hp
+            if not _hp.cp_v2():
+                return False
+        except Exception:
+            return False
+        submit = getattr(self._db, "submit_bg_write", None)
+        if not callable(submit):
+            return False
+        try:
+            submit(factory, kind=kind)
+            return True
+        except Exception:
+            return False
+
     async def observe(self, sender_id: Any, chat_id: Any, text: str, ts: Optional[float] = None) -> Tuple[str, Dict]:
         now = float(ts if ts is not None else time.time())
         info: Dict[str, Any] = {"sender_id": sender_id, "chat_id": chat_id}
@@ -569,16 +591,24 @@ class AntiSpamEngine:
                     f"duration={CFG.ANTISPAM_WATCH_DURATION_SECONDS}s"
                 )
                 if self._db is not None:
-                    try:
-                        await self._db.record_watch(
-                            sid,
-                            reason="؛ ".join(watch_reasons),
-                            evidence={"chats": len({r[1] for r in act.records if now - r[0] <= 600})},
-                            watch_until=now + max(60, CFG.ANTISPAM_WATCH_DURATION_SECONDS),
-                        )
-                    except Exception as e:
-                        self.stats["errors"] += 1
-                        logger.debug(f"AntiSpam: record_watch failed: {e}")
+                    _w_reason = "؛ ".join(watch_reasons)
+                    _w_evidence = {"chats": len({r[1] for r in act.records if now - r[0] <= 600})}
+                    _w_until = now + max(60, CFG.ANTISPAM_WATCH_DURATION_SECONDS)
+
+                    async def _record_watch() -> None:
+                        try:
+                            await self._db.record_watch(
+                                sid, reason=_w_reason, evidence=_w_evidence, watch_until=_w_until,
+                            )
+                        except Exception as e:
+                            self.stats["errors"] += 1
+                            logger.debug(f"AntiSpam: record_watch failed: {e}")
+
+                    # v19.6.0 (المسار الحرج): قرار المراقبة في الذاكرة (self._watch
+                    # أعلاه) — صف DB سجلّ للوحة فقط. كان الانتظار هنا داخل مسار
+                    # التنبيه نفسه (القياس الحي: 749ms لتنبيه مرسله أُدرج للتو).
+                    if not self._persist_in_background(_record_watch, kind="antispam_watch"):
+                        await _record_watch()
                 info["watch_reasons"] = watch_reasons
                 return "watch", info
 
