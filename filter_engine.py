@@ -53,6 +53,8 @@ from __future__ import annotations
 
 import asyncio
 import copy                     # v14.5.1 — deep copy cache hits
+import os
+from bisect import bisect_left as _bisect_left  # v19.9.0: الشجرة المضغوطة
 import hashlib
 import math
 import re
@@ -98,8 +100,14 @@ except ImportError:
     logger.warning("rapidfuzz not installed – fuzzy matching disabled")
 
 try:
-    from langdetect import detect, DetectorFactory
+    from langdetect import DetectorFactory
     DetectorFactory.seed = 0
+    try:
+        # v19.9.0: نفس قرار langdetect بت-ببت بذاكرة ≈19MB بدل ≈64MB (مقاس)
+        # وبلا 87.6 ألف قائمة يتتبعها GC — يسقط للأصلي حرفياً عند أي فشل.
+        from lang_compact import detect
+    except Exception:  # pragma: no cover — مسار احتياطي
+        from langdetect import detect
     LANGDETECT_AVAILABLE = True
 except ImportError:
     LANGDETECT_AVAILABLE = False
@@ -401,15 +409,40 @@ class TrieNode:
         self.weight: float = 1.0
 
 
+def _trie_compact_enabled() -> bool:
+    """v19.9.0: TRIE_COMPACT=false يعيد شجرة TrieNode الأصلية حرفياً."""
+    return os.getenv("TRIE_COMPACT", "true").strip().lower() not in ("0", "false", "no", "off")
+
+
 class WeightedTrie:
-    """Unchanged matching algorithm, with variable names corrected."""
+    """Unchanged matching algorithm, with variable names corrected.
+
+    v19.9.0 — تمثيل مضغوط بنفس الخوارزمية ونفس النتائج:
+    كانت كل محرف من كل متغير كلمة عقدة TrieNode + dict أبناء (~300 بايت
+    للعقدة؛ ~160 ألف عقدة مع ملف v16.3.0 ≈ 47.8MB، و~23.8MB مع v16.1). الآن:
+    قائمة مرتبة بنفس كائنات الكلمات + جدول الحرف الأول → نطاق، والتقدم
+    حرفاً حرفاً بنفس شرطي الشجرة بالضبط:
+      * «استمر» ⇔ توجد كلمة تبدأ بـ text[s:s+d]  (عقدة موجودة)
+      * «طابق»  ⇔ text[s:s+d] كلمة               (is_end)
+    في قائمة مرتبة، أصغر كلمة ≥ P (bisect_left) تبدأ بـ P إن وُجدت أي كلمة
+    تبدأ بـ P، وتساويها إن كانت P كلمة — فالترتيب والنتائج والكائنات
+    المعادة (word) مطابقة للأصل. السقوف (1000 بداية، 60 عمقاً، بادئة ≤3
+    حروف عربية) كما هي.
+    """
 
     def __init__(self, words: Set[str], weights: Optional[Dict[str, float]] = None) -> None:
         self._root = TrieNode()
         self._max_word_len = 0
         self._words = words
         self._weights = weights or {}
-        self._build()
+        self._compact = _trie_compact_enabled()
+        self._sorted: List[str] = []
+        self._first: Dict[str, Tuple[int, int]] = {}
+        self._wsnap: Optional[Dict[str, float]] = None
+        if self._compact:
+            self._build_compact()
+        else:
+            self._build()
 
     def _build(self) -> None:
         for word in self._words:
@@ -425,9 +458,81 @@ class WeightedTrie:
             node.weight = self._weights.get(word, 1.0)
             self._max_word_len = max(self._max_word_len, len(word))
 
+    def _build_compact(self) -> None:
+        # نفس كائنات الكلمات (لا نسخ) — مرتبة بنقطة الترميز كما يقارن str
+        ws = sorted({w for w in self._words if w})
+        self._sorted = ws
+        self._max_word_len = max(map(len, ws), default=0)
+        # الوزن لقطة وقت البناء كما في الأصل (node.weight)
+        self._wsnap = {w: self._weights.get(w, 1.0) for w in ws} if self._weights else None
+        first: Dict[str, List[int]] = {}
+        for idx, w in enumerate(ws):
+            r = first.get(w[0])
+            if r is None:
+                first[w[0]] = [idx, idx + 1]
+            else:
+                r[1] = idx + 1
+        self._first = {c: (r[0], r[1]) for c, r in first.items()}
+
+    def _weight_of(self, word: str) -> float:
+        snap = self._wsnap
+        return 1.0 if snap is None else snap.get(word, 1.0)
+
+    def _walk_compact(self, text: str, start: int, end_limit: int,
+                      out: Optional[List[Tuple[str, float, int]]]) -> Optional[Tuple[str, float, int]]:
+        """مسير بداية واحدة. out=None ⇒ أول تطابق (search_first)، وإلا تُلحق كل التطابقات.
+
+        ثابت الحلقة: w = أصغر كلمة تبدأ بـ text[start:start+d] (d العمق الحالي).
+        """
+        r = self._first.get(text[start])
+        if r is None:
+            return None
+        lo, hi = r
+        W = self._sorted
+        w = W[lo]
+        d = 1
+        while True:
+            if len(w) == d:                     # w == text[start:start+d] ⇒ is_end
+                if out is None:
+                    return (w, self._weight_of(w), start)
+                out.append((w, self._weight_of(w), start))
+            if start + d >= end_limit:          # نفس سقف range(start, end_limit)
+                return None
+            c = text[start + d]
+            if len(w) > d:
+                wc = w[d]
+                if wc == c:                     # w تبقى الأصغر للبادئة الأطول
+                    d += 1
+                    continue
+                if wc > c:                      # لا كلمة تبدأ بـ P+c (كانت ستسبق w)
+                    return None
+            p = text[start:start + d + 1]
+            lo = _bisect_left(W, p, lo + 1, hi)
+            if lo >= hi:
+                return None
+            w = W[lo]
+            if not w.startswith(p):             # لا عقدة ابن ⇒ break
+                return None
+            d += 1
+
     def search_first(self, text: str) -> Optional[Tuple[str, float, int]]:
         limit = min(len(text), 1000)
         max_depth = min(self._max_word_len + 1, 60)
+        if self._compact:
+            first = self._first
+            if not first:
+                return None
+            n = len(text)
+            for start in range(limit):
+                # فحص الجدول قبل دالة البادئة (كلاهما نقي — الترتيب لا يغير النتيجة)
+                if text[start] not in first:
+                    continue
+                if _run_of_arabic_before(text, start) > _MAX_CLITIC_LEN:
+                    continue
+                hit = self._walk_compact(text, start, min(start + max_depth, n), None)
+                if hit is not None:
+                    return hit
+            return None
         for start in range(limit):
             if _run_of_arabic_before(text, start) > _MAX_CLITIC_LEN:
                 continue
@@ -452,6 +557,18 @@ class WeightedTrie:
         results: List[Tuple[str, float, int]] = []
         limit = min(len(text), 1000)
         max_depth = min(self._max_word_len + 1, 60)
+        if self._compact:
+            first = self._first
+            if not first:
+                return results
+            n = len(text)
+            for start in range(limit):
+                if text[start] not in first:
+                    continue
+                if _run_of_arabic_before(text, start) > _MAX_CLITIC_LEN:
+                    continue
+                self._walk_compact(text, start, min(start + max_depth, n), results)
+            return results
         for start in range(limit):
             if _run_of_arabic_before(text, start) > _MAX_CLITIC_LEN:
                 continue

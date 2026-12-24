@@ -833,6 +833,12 @@ _alerted_messages: LRUCache = LRUCache(maxsize=20000)
 
 _RECENT_INPUT_SENDERS_MAX = 500
 _RECENT_INPUT_SENDERS_TTL = 600.0
+# v19.9.0: مخازن الجلب المسبق (_rr_prefetch/_facts_prefetch) تُستهلك فقط عند
+# الإرسال (~1-3% من رسائل الخط) — الباقي كان يبقى حتى سقف 500 لكل حساب
+# (مهام منتهية + نتائجها يتتبعها GC). الطرد الآن بالعمر أيضاً: لا مدخل أقدم
+# من 120s يمكن استهلاكه (الطابور يُسقط ما انتظر > MAX_QUEUE_WAIT_SECONDS=60).
+_PREFETCH_TTL_S = 120.0
+_PREFETCH_MAX = 500
 _recent_input_senders: "OrderedDict[Tuple[int, int], Dict[str, Any]]" = OrderedDict()
 _post_capable_accounts: Set[str] = set()
 _target_membership_warned: Set[str] = set()
@@ -3279,17 +3285,42 @@ class EnhancedAccountMonitor:
                 return
             if not data.get("has_text") or data.get("_recovered"):
                 return
-            store = self.__dict__.setdefault("_rr_prefetch", OrderedDict())
             key = (data.get("chat_id"), data.get("message_id"))
-            if key in store:
+            store = self.__dict__.get("_rr_prefetch")
+            if store is not None and key in store:
                 return
-            store[key] = asyncio.ensure_future(self._v177_realtime_resolve(data))
-            while len(store) > 500:
-                _k, _t = store.popitem(last=False)
-                if not _t.done():
-                    _t.cancel()
+            self._prefetch_put("_rr_prefetch", key,
+                               asyncio.ensure_future(self._v177_realtime_resolve(data)))
         except Exception:
             pass
+
+    def _prefetch_put(self, name: str, key: Any, task: "asyncio.Future") -> None:
+        """v19.9.0: إدراج مهمة جلب مسبق مع طرد الأقدم بالعمر (>120s) أو السقف.
+
+        القيمة (وقت الإدراج، المهمة)؛ الإدراج بترتيب الزمن فالأقدم في المقدمة.
+        المطرود غير المنتهي يُلغى (كالسابق عند تجاوز السقف).
+        """
+        store = self.__dict__.get(name)
+        if store is None:
+            store = self.__dict__[name] = OrderedDict()
+        now = time.monotonic()
+        store[key] = (now, task)
+        while store:
+            _k0, ent0 = next(iter(store.items()))
+            if len(store) > _PREFETCH_MAX or now - ent0[0] > _PREFETCH_TTL_S:
+                store.popitem(last=False)
+                if not ent0[1].done():
+                    ent0[1].cancel()
+            else:
+                break
+
+    def _prefetch_pop(self, name: str, key: Any) -> Optional["asyncio.Future"]:
+        """v19.9.0: سحب مهمة جلب مسبق (أو None) — نفس دلالة store.pop القديمة."""
+        store = self.__dict__.get(name)
+        if not store:
+            return None
+        ent = store.pop(key, None)
+        return ent[1] if ent is not None else None
 
     def _prefetch_facts(self, data: Dict[str, Any]) -> None:
         """v19.2.0: إطلاق _load_v176_facts خلفياً على نسخة بيانات منفصلة."""
@@ -3297,8 +3328,8 @@ class EnhancedAccountMonitor:
             if not data.get("has_text") or data.get("_recovered"):
                 return
             key = (data.get("chat_id"), data.get("message_id"))
-            store = self.__dict__.setdefault("_facts_prefetch", {})
-            if key in store:
+            store = self.__dict__.get("_facts_prefetch")
+            if store is not None and key in store:
                 return
             holder: Dict[str, Any] = {"topic_id": data.get("topic_id"),
                                       "message_id": data.get("message_id")}
@@ -3309,12 +3340,7 @@ class EnhancedAccountMonitor:
                     chat_id=int(data.get("chat_id") or 0))
                 return holder
 
-            store[key] = asyncio.ensure_future(_job())
-            if len(store) > 500:
-                for k in list(store.keys())[:250]:
-                    t = store.pop(k, None)
-                    if t is not None and not t.done():
-                        t.cancel()
+            self._prefetch_put("_facts_prefetch", key, asyncio.ensure_future(_job()))
         except Exception:
             pass
 
@@ -3322,8 +3348,7 @@ class EnhancedAccountMonitor:
                            chat_id: int) -> None:
         """v19.2.0: حقائق الوصول بسقف انتظار قصير — الحقائق اختيارية
         (غيابها = سلوك v17.5 حرفياً)، فلا تحجب إرسال التنبيه."""
-        store = self.__dict__.get("_facts_prefetch") or {}
-        task = store.pop((data.get("chat_id"), data.get("message_id")), None)
+        task = self._prefetch_pop("_facts_prefetch", (data.get("chat_id"), data.get("message_id")))
         try:
             cap = max(0.0, float(getattr(CFG, "ALERT_FACTS_WAIT_S", 0.3) or 0.0))
         except Exception:
@@ -5099,8 +5124,7 @@ class EnhancedAccountMonitor:
         # facts (ضمان زر مراسلة يفتح محادثة فعلاً — t.me عند توفر أي
         # يوزرنيم، وإلا سلّم tg://user المعتاد). فشل-آمن بمهلة سقفية.
         try:
-            _rr_task = (self.__dict__.get("_rr_prefetch") or {}).pop(
-                (data.get("chat_id"), data.get("message_id")), None)
+            _rr_task = self._prefetch_pop("_rr_prefetch", (data.get("chat_id"), data.get("message_id")))
             if _hp.cp_v2() and not data.get("_recovered"):
                 # v19.6.0: يُستخدم الحل إن اكتمل؛ وإلا يُكمل في الخلفية
                 # (يكتب الهوية في DB/الكاش للتنبيهات التالية) بلا حجب الإرسال.

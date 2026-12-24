@@ -391,6 +391,7 @@ class MemoryMonitor:
         self._history: Deque[int] = deque(maxlen=history_size)
         self._sustained_samples = sustained_samples
         self._growth_ratio = growth_ratio
+        self._min_window_growth = 0.02  # v19.9.0: ≥2% عبر النافذة = نمو حقيقي
         self._tracemalloc_enabled = False
         self._last_snapshot = None  # type: ignore[assignment]
 
@@ -440,7 +441,11 @@ class MemoryMonitor:
             recent = list(self._history)[-self._sustained_samples:]
             all_elevated = all(v > self._baseline * self._growth_ratio for v in recent)
             non_decreasing = all(b >= a * 0.98 for a, b in zip(recent, recent[1:]))
-            leak_suspected = all_elevated and non_decreasing
+            # v19.9.0: هضبة مسطحة «غير متناقصة» أيضاً — فكان الشك يبقى قائماً
+            # للأبد بعد امتلاء الكاشات (الإنتاج: تحذير + gc.collect() كامل كل
+            # 60s منذ 05:49). الشك الآن يتطلب نمواً فعلياً عبر النافذة.
+            grew = recent[-1] > recent[0] * (1.0 + self._min_window_growth)
+            leak_suspected = all_elevated and non_decreasing and grew
 
         result: Dict[str, Any] = {
             "current_mb": current // (1024 * 1024),
@@ -1818,6 +1823,87 @@ class EnhancedTelegramBot:
             section["error"] = type(e).__name__
         return section
 
+    def _memory_diag_snapshot(self) -> Dict[str, Any]:
+        """v19.9.0: أحجام الهياكل طويلة العمر للتحقق الحي من الذاكرة.
+
+        len() فقط (O(عدد الحسابات)) — بلا مسح للكومة. الحسابات بالرقم لا
+        بالاسم (المسار عام). كل حقل مستقل: فشل أحدها لا يُسقط البقية.
+        """
+        out: Dict[str, Any] = {}
+
+        def _n(obj: Any, attr: Optional[str] = None) -> Optional[int]:
+            try:
+                o = getattr(obj, attr) if attr else obj
+                return len(o) if o is not None else None
+            except Exception:
+                return None
+
+        try:
+            import lang_compact as _lc
+            out["lang_compact"] = _lc.stats()
+        except Exception:
+            out["lang_compact"] = None
+        try:
+            out["gc"] = {"count": list(gc.get_count()), "threshold": list(gc.get_threshold()),
+                         "frozen": gc.get_freeze_count()}
+        except Exception:
+            pass
+        try:
+            import task_util as _tu
+            out["tasks"] = {"bg_pending": _tu.pending_count(), "all": len(asyncio.all_tasks())}
+        except Exception:
+            pass
+        accounts = []
+        for i, m in enumerate(getattr(self, "monitors", None) or []):
+            row: Dict[str, Any] = {"acc": i, "connected": bool(getattr(m, "is_connected", False))}
+            c = getattr(m, "client", None)
+            if c is not None:
+                row["session_entities"] = _n(getattr(c, "session", None), "_entities")
+                row["entity_cache"] = _n(getattr(c, "_mb_entity_cache", None), "hash_map")
+                try:
+                    row["updates_queue"] = c._updates_queue.qsize()
+                except Exception:
+                    pass
+            d = getattr(m, "__dict__", {})
+            for attr in ("_rr_prefetch", "_facts_prefetch", "_processed_hashes", "_entity_cache",
+                         "_chat_cursors", "_media_tasks"):
+                if attr in d:
+                    row[attr.lstrip("_")] = _n(d.get(attr))
+            accounts.append(row)
+        out["accounts"] = accounts
+        caches: Dict[str, Any] = {}
+        try:
+            import monitors as _mon
+            for name in ("_early_delivery_dedup", "_alerted_messages", "_recent_input_senders",
+                         "_PRE_ANALYSIS"):
+                caches[name.lstrip("_")] = _n(getattr(_mon, name, None))
+        except Exception:
+            pass
+        try:
+            from sender_resolver import account_hash_store as _ahs
+            caches["account_hash_store"] = _n(_ahs, "_data")
+        except Exception:
+            pass
+        db = getattr(self, "db", None)
+        if db is not None:
+            for name in ("_sender_label_cache", "_last_alert_mem", "_can_send_alert_cache",
+                         "_blocked_senders_cache", "message_cache", "_member_cards"):
+                caches["db." + name.lstrip("_")] = _n(db, name)
+        flt = getattr(self, "filter", None)
+        if flt is not None:
+            for name in ("_text_cache", "_hash_cache"):
+                caches["filter." + name.lstrip("_")] = _n(flt, name)
+        try:
+            from unified_alerts.review_registry import _REG as _rr
+            caches["review_registry"] = _n(_rr, "_items")
+        except Exception:
+            pass
+        out["caches"] = caches
+        d = self.__dict__
+        out["monitor_gc"] = {"forced": int(d.get("_mm_gc_forced", 0)),
+                             "backoff_s": d.get("_mm_gc_backoff")}
+        return out
+
     async def _build_full_payload(self) -> Dict[str, Any]:
         """بناء حمولة /health/full كاملة — تُستدعى من حلقة اللقطة (كل 10s).
 
@@ -1842,6 +1928,8 @@ class EnhancedTelegramBot:
             "alert_stages": stage_latency.snapshot(),
             # v19.6.0: مجسات المسار الحرج — مئينات لكل مرحلة + بيئة التشغيل
             "latency_probe": __import__("latency_probe").snapshot(),
+            # v19.9.0: أحجام الهياكل طويلة العمر (تحقق حي من إصلاح الذاكرة)
+            "memory_diag": self._memory_diag_snapshot(),
             "fast_lane": self.fast_lane_stats(),
             "capture_engine": self._capture_engine_snapshot(),
             "db_migration": {k: v for k, v in (getattr(self, "_db_migration", None) or {}).items()
@@ -2700,20 +2788,46 @@ class EnhancedTelegramBot:
                     return
             logger.error("Main client failover: no connected/alive monitor client available")
 
+    def _memory_monitor_tick(self, mem: Dict[str, Any], now: float) -> bool:
+        """v19.9.0: تحذير مخنوق + gc.collect() كامل بمعدل محدود وتراجع أُسّي.
+
+        كان: تحذير + gc.collect() كامل كل GC_INTERVAL=60s ما دام الشك قائماً.
+        الإنتاج (سجلات Render + /health/full): التحذير كل دقيقة منذ 05:49
+        على قيمة ثابتة (248MB ثم 380MB)، و1,144 دورة جيل 2 خلال 21 ساعة،
+        كل واحدة تجمّد الحلقة p50 710ms (max 1.1s) على 0.15 vCPU؛ وآخر
+        gc.collect() في تنظيف memory_guard وجد 0 كائنات غير قابلة للوصول.
+        الآن: تحذير كل 15 دقيقة على الأكثر، وجمع قسري كل 15 دقيقة على
+        الأكثر يتضاعف تباعده حتى ساعة ما دام لا يحرر ≥5MB. يعيد True إن جُمع.
+        """
+        d = self.__dict__
+        if now - d.get("_mm_last_warn", -1e18) >= 900.0:
+            d["_mm_last_warn"] = now
+            logger.warning(
+                f"Sustained memory growth detected: current={mem.get('current_mb')}MB "
+                f"baseline={mem.get('baseline_mb')}MB peak={mem.get('peak_mb')}MB "
+                f"(elevated across {self.memory_monitor._sustained_samples} consecutive checks)"
+            )
+            for line in (mem.get("tracemalloc_top") or []):
+                logger.warning(f"  ↳ {line}")
+        if now < d.get("_mm_next_gc", 0.0):
+            return False
+        before = int(mem.get("current_mb") or 0)
+        after = self.memory_monitor.force_gc() // (1024 * 1024)
+        freed = before - int(after)
+        backoff = float(d.get("_mm_gc_backoff", 900.0))
+        backoff = 900.0 if freed >= 5 else min(backoff * 2.0, 3600.0)
+        d["_mm_gc_backoff"] = backoff
+        d["_mm_next_gc"] = now + backoff
+        d["_mm_gc_forced"] = int(d.get("_mm_gc_forced", 0)) + 1
+        return True
+
     async def _memory_monitor_loop(self) -> None:
         while self.is_running:
             try:
                 await asyncio.sleep(CFG.GC_INTERVAL)
                 mem = self.memory_monitor.check()
                 if mem.get("leak_suspected"):
-                    logger.warning(
-                        f"Sustained memory growth detected: current={mem['current_mb']}MB "
-                        f"baseline={mem['baseline_mb']}MB peak={mem['peak_mb']}MB "
-                        f"(elevated across {self.memory_monitor._sustained_samples} consecutive checks)"
-                    )
-                    for line in (mem.get("tracemalloc_top") or []):
-                        logger.warning(f"  ↳ {line}")
-                    self.memory_monitor.force_gc()
+                    self._memory_monitor_tick(mem, time.monotonic())
                 # M-15: disk/queue pressure is tracked independently of RAM.
                 # database.py's own _resource_pressure_check() already acts
                 # on this internally (emergency cleanup); here we just log
@@ -3771,6 +3885,16 @@ class EnhancedTelegramBot:
         # إلى جيل دائم لا يُمس دورة GC أصلاً — أقل scan لكل دورة GC لاحقة
         # (CPU أقل + churn أقل). بلا أي تأثير وظيفي — الأجسام المجمّدة
         # تبقى قابلة للاستخدام طبيعياً (الجديد فقط لا يدخل الجيل المجمد).
+        # v19.9.0: بناء كاشف اللغة المضغوط قبل التجميد — كان langdetect يُحمَّل
+        # كسولاً مع أول رسالة مختلطة (+64.6MB RSS و~300ms CPU للبناء مقاسة محلياً،
+        # بعد gc.freeze فتتتبع GC قوائمه الـ87.6 ألفاً في كل دورة كاملة).
+        # الآن ≈19MB، يُبنى في خيط (لا يحجب الحلقة)، ثم يُجمَّد مع أجسام الإقلاع.
+        try:
+            import lang_compact as _lc
+            if _lc.enabled() and await asyncio.to_thread(_lc.init_factory):
+                logger.info(f"lang_compact ready before gc.freeze: {_lc.stats()}")
+        except Exception as _lc_err:
+            logger.debug(f"lang_compact warm skipped: {type(_lc_err).__name__}: {_lc_err}")
         try:
             gc.collect()
             gc.freeze()

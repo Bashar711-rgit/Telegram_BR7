@@ -4117,10 +4117,13 @@ class EnhancedDatabase(LinkAccessMixin):
     async def cleanup_alert_fingerprints(self, max_age_seconds: int = 86400) -> int:
         cutoff = time.time() - max(1, max_age_seconds)
         try:
-            cur = await self._execute(
+            # v19.9.0: على Postgres يعيد _execute وسم الحالة نصاً («DELETE n»)
+            # فكان cur.rowcount يرمي AttributeError (الإنتاج: خطأ في السجل كل
+            # دورة وعدّاد 0 رغم تنفيذ الحذف). _execute_affected يعيد العدد لكلا
+            # المحركين.
+            deleted = await self._execute_affected(
                 "DELETE FROM alert_dedup WHERE last_seen < ?", (cutoff,)
             )
-            deleted = cur.rowcount or 0
             await self._commit()
             if deleted:
                 logger.debug(f"alert_dedup cleanup: {deleted} expired fingerprints removed")
