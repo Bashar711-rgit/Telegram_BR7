@@ -415,7 +415,7 @@ class TestOverviewAndAccounts:
         assert d["accounts"]["total"] == 1
         assert d["accounts"]["connected"] == 1
         assert "chart_24h" in d and len(d["chart_24h"]) == 24
-        assert d["bot_version"] == "19.9.0"
+        assert d["bot_version"] == "20.0.0"
         assert "staleness" in d
 
     @pytest.mark.asyncio
@@ -938,10 +938,10 @@ class TestVersion:
     def test_bot_version_bumped(self):
         # v18.3.0: بطاقة المشرفين — الترقية تُحدّث توقع الإصدار (اتفاق المشروع نفسه)
         from config import BOT_VERSION, BOT_CODENAME
-        assert BOT_VERSION == "19.9.0"
+        assert BOT_VERSION == "20.0.0"
         assert isinstance(BOT_CODENAME, str) and len(BOT_CODENAME) >= 10
 
     def test_dashboard_version_marker(self):
         from dashboard import DASHBOARD_VERSION
         # v18.3.0: توحيد الإصدار — لوحة والبوت بنفس النسخة المكتملة
-        assert DASHBOARD_VERSION == "19.9.0"
+        assert DASHBOARD_VERSION == "20.0.0"

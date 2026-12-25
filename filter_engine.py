@@ -61,6 +61,7 @@ import re
 import threading              # v14.5.1 — reload barrier
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Dict, Final, List, Optional, Set, Tuple
 
 from cachetools import LRUCache, TTLCache
@@ -89,6 +90,7 @@ from metrics import BoundedMetrics
 import latency_probe as _lp  # v19.6.0: قياس فقط
 import hotpath as _hp  # v19.6.0: مفتاح المسار الحرج
 from adaptive import AdaptiveWeights
+from request_frame import Frame, RequestFrameAnalyzer  # v20.0.0: مَن يخدم مَن
 
 FILTER_ENGINE_VERSION: Final[str] = "14.5.1"
 
@@ -172,20 +174,42 @@ def _run_of_arabic_before(text: str, start: int) -> int:
     return count
 
 
+@lru_cache(maxsize=64)  # النصوص المتداولة لرسالة واحدة (المنظّف + المقنّع + البنود)
+def valid_starts(text: str) -> Tuple[int, ...]:
+    """v20.0.0: كل المواضع التي يصدق فيها valid_word_boundary، بمسحة واحدة.
+
+    كان كل بحث (حتى 14 بحثاً للرسالة) يمشي في الشجرة من كل حرف ثم يرفض معظم
+    النتائج بفحص الحد. المواضع نفسها تُحسب الآن مرة وتُشارك بين كل الأشجار.
+    السقف 1000 هو سقف WeightedTrie.search_all نفسه.
+    """
+    out: List[int] = []
+    run = 0  # عدد الحروف العربية المتصلة قبل الموضع الحالي
+    for i, ch in enumerate(text[:1000]):
+        if run == 0 or (run <= _MAX_CLITIC_LEN and text[i - run:i] in _PREFIX_CLITICS):
+            out.append(i)
+        run = run + 1 if "\u0621" <= ch <= "\u064a" else 0
+    return tuple(out)
+
+
 _NEG_DELIMS = r"[\s.,!?؟،؛:;()\-/\"'«»…]"
 
 _NEG_PUNCT_BOUNDARY_RE = re.compile(r"[.,!?؟،؛:;()\-/\"'«»…]")
 
 
-def _boundary_regex(negs: List[str]) -> Optional[re.Pattern]:
-    """Compile a full-token alternation for negator phrases."""
+_NO_FRAME: Final = Frame()  # v20.0.0: REQUEST_FRAME=false ⇒ لا أدلة ⇒ القرار السابق
+
+
+def _boundary_regex(negs: List[str], conj: bool = False) -> Optional[re.Pattern]:
+    """Compile a full-token alternation for negator phrases.
+
+    conj (v20.0.0): يقبل واو/فاء العطف الملتصقة — «فما احتاج احد»، «وما ابي»."""
     negs = sorted({n for n in negs if n}, key=len, reverse=True)
     if not negs:
         return None
     body = "|".join(re.escape(n) for n in negs)
     try:
         return re.compile(
-            r"(?:(?<=^)|(?<=" + _NEG_DELIMS + r"))(?:"
+            r"(?:(?<=^)|(?<=" + _NEG_DELIMS + r"))" + ("[وف]?" if conj else "") + "(?:"
             + body + r")(?=$|" + _NEG_DELIMS + r")"
         )
     except re.error as exc:
@@ -283,6 +307,14 @@ class FilterResult:
         }
 
 
+async def _await_all(*coros: Any) -> List[Any]:
+    """v20.0.0: الأنماط الثابتة تُنفَّذ مباشرة في المسار السريع (cp_v2) بلا أي تعليق،
+    فإنشاء مهمة لكل نمط عبر gather كان 6 مهام ودورات حلقة زائدة لكل رسالة."""
+    if _hp.cp_v2():
+        return [await c for c in coros]
+    return list(await asyncio.gather(*coros))
+
+
 class Prefilter:
     """Prefilter with lowered default min_words to allow short high-signal requests."""
 
@@ -332,7 +364,7 @@ class Prefilter:
         if arabic_ratio < 0.1:
             return False, "low_arabic_ratio", metadata
 
-        has_url_match, has_phone_match = await asyncio.gather(
+        has_url_match, has_phone_match = await _await_all(
             safe_search_async(URL_PATTERN, text),
             safe_search_async(PHONE_PATTERN, text),
         )
@@ -407,6 +439,11 @@ class TrieNode:
         self.is_end: bool = False
         self.word: Optional[str] = None
         self.weight: float = 1.0
+
+
+def _request_frame_enabled() -> bool:
+    """v20.0.0: REQUEST_FRAME=false يعيد قرارات v19.9 حرفياً (الإطار + المسافة + النفي)."""
+    return os.getenv("REQUEST_FRAME", "true").strip().lower() not in ("0", "false", "no", "off")
 
 
 def _trie_compact_enabled() -> bool:
@@ -550,6 +587,34 @@ class WeightedTrie:
         _t_det = _lp.detect_enter()
         try:
             return self._search_all_impl(text)
+        finally:
+            _lp.detect_exit(_t_det)
+
+    def search_valid(self, text: str, first_only: bool = False) -> List[Tuple[str, float, int]]:
+        """v20.0.0: = [m for m in search_all(text) if valid_word_boundary(text, m[2])]
+        بنفس الترتيب والكائنات، لكن المسير يبدأ من المواضع الصالحة وحدها.
+        first_only ⇒ أول مطابقة فقط (قائمة من عنصر أو فارغة)."""
+        _t_det = _lp.detect_enter()
+        try:
+            if not self._compact:
+                hits = (m for m in self._search_all_impl(text) if valid_word_boundary(text, m[2]))
+                if first_only:
+                    m = next(hits, None)
+                    return [] if m is None else [m]
+                return list(hits)
+            results: List[Tuple[str, float, int]] = []
+            first = self._first
+            if not first:
+                return results
+            n = len(text)
+            max_depth = min(self._max_word_len + 1, 60)
+            out = None if first_only else results
+            for start in valid_starts(text):
+                if text[start] in first:
+                    hit = self._walk_compact(text, start, min(start + max_depth, n), out)
+                    if hit is not None:
+                        return [hit]
+            return results
         finally:
             _lp.detect_exit(_t_det)
 
@@ -1104,9 +1169,10 @@ class EnhancedFilter:
         pre_verb_terms = []
         if isinstance(pre_verb, dict):
             pre_verb_terms = [t for t in pre_verb.get("terms", []) if isinstance(t, str)]
-        self._pre_verb_pattern = _boundary_regex(pre_verb_terms)
+        _conj = _request_frame_enabled()
+        self._pre_verb_pattern = _boundary_regex(pre_verb_terms, _conj)
         post_clause_terms = post_clause if isinstance(post_clause, list) else []
-        self._post_clause_pattern = _boundary_regex(post_clause_terms)
+        self._post_clause_pattern = _boundary_regex(post_clause_terms, _conj)
 
         # Build final sets
         self.request_words: Set[str] = set(self._intent_verbs_all).union(self._request_phrases_all)
@@ -1208,6 +1274,9 @@ class EnhancedFilter:
         self._build_dialect_pattern()
         # v19.7.0: استثناءات التجاهل — تُبنى بعد خريطة اللهجات لتطابق النص المنظّف
         self._build_ignore_exceptions(kw)
+        # v20.0.0: إطار الطلب — جذوع الأفعال من الملف نفسه، فتتوسع معه
+        self._frame_on = _request_frame_enabled()
+        self._frames = RequestFrameAnalyzer(kw, self._normalize_term)
 
     def _build_ignore_exceptions(self, kw: Dict[str, Any]) -> None:
         """v19.7.0: ignore_signals._exceptions — عبارات تحوي كلمة تجاهل قوية لكنها ليست
@@ -1249,18 +1318,36 @@ class EnhancedFilter:
     # ------------------------------------------------------------------
     def _search_all_valid(self, trie: WeightedTrie, text: str) -> List[Tuple[str, float, int]]:
         """All trie matches that start at a word boundary (or after clitics)."""
-        return [
-            (word, weight, pos)
-            for (word, weight, pos) in trie.search_all(text)
-            if valid_word_boundary(text, pos)
-        ]
+        return trie.search_valid(text)
 
     def _search_first_valid(self, trie: WeightedTrie, text: str) -> Optional[Tuple[str, float, int]]:
         # v14.5.1: توقّف عند أول مطابقة صالحة بدل تجميع كل النتائج.
-        for word, weight, pos in trie.search_all(text):
-            if valid_word_boundary(text, pos):
-                return (word, weight, pos)
-        return None
+        hit = trie.search_valid(text, first_only=True)
+        return hit[0] if hit else None
+
+    # v20.0.0: لواحق (ضمير/جمع) تبقى معها الكلمة هي نفسها
+    _WORD_SUFFIXES: Final = frozenset({
+        "ه", "ها", "هم", "ي", "نا", "ك", "كم", "ين", "ون", "ات", "ان",
+    })
+
+    def _search_whole_word(self, trie: WeightedTrie, text: str) -> List[Tuple[str, float, int]]:
+        """مطابقات ككلمات كاملة (مع لاحقة ضمير/جمع) — لقوائم التجاهل والاستعجال.
+
+        الشجرة تتحقق من بداية الكلمة فقط؛ فكانت «بيع» تطابق «بيعرف» و«ذهب» تطابق
+        «ذهبت» و«لا» تطابق «لازم» فتُرفض الرسالة بـignore_pattern، وكانت «الان»
+        تطابق «الانجليزي» فيُعلَّم كل طلب إنجليزي «مستعجل».
+        """
+        if not self._frame_on:
+            return trie.search_valid(text, first_only=True)
+        out = []
+        for hit in trie.search_valid(text):
+            word, _w, pos = hit
+            i = end = pos + len(word)
+            while i < len(text) and "\u0621" <= text[i] <= "\u064a":
+                i += 1
+            if i == end or (len(word) > 2 and text[end:i] in self._WORD_SUFFIXES):
+                out.append(hit)
+        return out
 
     @staticmethod
     def _search_best(
@@ -1272,8 +1359,8 @@ class EnhancedFilter:
         best: Optional[Tuple[str, float, int]] = None
         best_key: Optional[Tuple[float, int]] = None
         seen: Set[str] = set()
-        for word, _static_weight, pos in trie.search_all(text):
-            if word in seen or not valid_word_boundary(text, pos):
+        for word, _static_weight, pos in trie.search_valid(text):
+            if word in seen:
                 continue
             seen.add(word)
             key = (weight_of(word), -pos)
@@ -1286,8 +1373,8 @@ class EnhancedFilter:
     ) -> Tuple[Optional[Tuple[str, float, int]], List[Tuple[str, float, int]]]:
         candidates = []
         seen: Set[str] = set()
-        for word, _w, pos in self._context_trie.search_all(text):
-            if word in seen or not valid_word_boundary(text, pos):
+        for word, _w, pos in self._context_trie.search_valid(text):
+            if word in seen:
                 continue
             seen.add(word)
             candidates.append((word, self._adaptive_academic.get(word, 0.7), pos))
@@ -1444,7 +1531,7 @@ class EnhancedFilter:
         score = 0.0
         if not text:
             return score
-        phone_m, urls, emojis, repeat_m = await asyncio.gather(
+        phone_m, urls, emojis, repeat_m = await _await_all(
             safe_search_async(PHONE_PATTERN, text),
             safe_findall_async(URL_PATTERN, text),
             safe_findall_async(EMOJI_PATTERN, text),
@@ -1487,12 +1574,6 @@ class EnhancedFilter:
         tokens = norm_text.split()
         if not tokens:
             return 0
-        # حارس سياق الطلب الشخصي الصادق: مزيج "ابغى/احتاج… + مساعدة/يساعدني…"
-        # = طالب يوصف وضعه بصيغة الجماعة — الأفعال الجماعية وصف لا عرض.
-        personal_frame = (
-            any(t in self._PERSONAL_REQUEST_TOKENS for t in tokens)
-            and any(t in self._HELP_SEEK_TOKENS for t in tokens)
-        )
         # البادئات العربية للعطف (w/f) تلحق بأول كلمة: "w-ahtaj" = و+احتاج،
         # لكن "واجبات" كلمة أصلية تبدأ بو — نفحص الصيغتين (خام + مجردة) معاً.
         forms = [(t, self._strip_conj_token(t)) for t in tokens]
@@ -1500,6 +1581,8 @@ class EnhancedFilter:
         def _any_in(terms) -> bool:
             return any((t in terms) or (b in terms) for t, b in forms)
 
+        # حارس سياق الطلب الشخصي الصادق: مزيج "ابغى/احتاج… + مساعدة/يساعدني…"
+        # = طالب يوصف وضعه بصيغة الجماعة — الأفعال الجماعية وصف لا عرض.
         personal_frame = (
             _any_in(self._PERSONAL_REQUEST_TOKENS)
             and _any_in(self._HELP_SEEK_TOKENS)
@@ -1742,6 +1825,9 @@ class EnhancedFilter:
                     dist = self._token_distance(text, neg_pos, intent_pos)
                     if dist > self.NEGATION_SCOPE_TOKENS:
                         continue
+                    if dist > 1 and m.group()[0] in "وف":
+                        # v20.0.0: «وما ذاكرت ابي ملخص» — النفي على «ذاكرت» لا على «ابي»
+                        continue
                     neg_score = 0.8 if dist <= 1 else 0.25
                     return True, neg_score, [f"pre_verb_negator: {m.group()}"]
                 return True, 0.8, [f"pre_verb_negator: {m.group()}"]
@@ -1784,6 +1870,37 @@ class EnhancedFilter:
                 return 0.8
             else:
                 return 0.5
+
+    @staticmethod
+    def _weighted_confidence(
+        intent: float, academic: float, grammar: float,
+        distance: float, urgent: bool, context_hits: int,
+    ) -> float:
+        """v20.0.0: المعادلة الموزونة في مكان واحد — كانت منسوخة في النواة وفي
+        _clause_rescore، فأي تعديل على إحداهما كان يفصل المسارين بصمت."""
+        parts = (
+            (intent, CFG.SCORE_WEIGHT_INTENT),
+            (academic, CFG.SCORE_WEIGHT_ACADEMIC),
+            (grammar, CFG.SCORE_WEIGHT_GRAMMAR),
+            (distance, CFG.SCORE_WEIGHT_DISTANCE),
+            (1.0 if urgent else 0.0, CFG.SCORE_WEIGHT_URGENCY),
+            (min(context_hits / 3.0, 1.0), CFG.SCORE_WEIGHT_CONTEXT),
+        )
+        total = sum(w for _v, w in parts) or 1.0
+        return max(0.0, min(1.0, sum(v * w for v, w in parts) / total))
+
+    def _object_distance(self, text: str, start: int, end: int, obj_pos: int, obj_len: int) -> float:
+        """v20.0.0: القرب بين عبارة النية [start,end) والاسم الأكاديمي.
+
+        عتبات keywords.json (0-3 / 4-7 / … / 16+) وحدتها الكلمات، بينما كان القياس
+        بالحروف ومن بداية العبارة إلى بداية الاسم؛ فعبارة نية من 16 حرفاً
+        («ابي احد يساعدني») كانت تأخذ 0.15 حتى والاسم يليها مباشرة.
+        """
+        if not self._frame_on:
+            return self._calculate_distance_score(start, obj_pos, len(text))
+        lo, hi = (end, obj_pos) if obj_pos >= start else (obj_pos + obj_len, start)
+        gap = text.count(" ", lo, hi) if hi > lo else 0
+        return self._calculate_distance_score(0, gap, len(text))
 
     def _get_length_modifier(self, token_count: int) -> float:
         for (start, end), value in self._length_modifier.items():
@@ -1828,6 +1945,73 @@ class EnhancedFilter:
                     weight = self._adaptive_intent.get(term, self._intent_weights.get(term, 0.7)) * 0.85
                     best, best_score = (term, weight, token_start), scored[1]
         return best
+
+    # «قريب من الجامعه»: الاسم الأكاديمي هنا مكان لا موضوع
+    _LOCATIVE_RE: Final = re.compile(
+        r"(?:قريب|قريبه|قريبين|قرب|جنب|بجنب|حول|حوالين|قدام|مقابل|يم|صوب)(?: من| ل)? (?:ال)?$"
+    )
+    _ABOUT_TOPIC_RE: Final = re.compile(
+        r"(?<!\w)(?:بحث|تقرير|مقال|مقاله|عرض|بوربوينت|بروجكت|مشروع|برزنتيشن|بوستر|ملخص|موضوع|تعبير)"
+        r"(?: \w+){0,2} عن (?=\w)"
+    )
+    _INSTITUTION_WORDS: Final = frozenset({"جامعه", "الجامعه", "كليه", "الكليه", "مدرسه", "المدرسه", "معهد"})
+    _LOCATIVE_FACTOR: Final[float] = 0.3
+
+    # v20.0.0 — دمج إطار الطلب (request_frame) في الدرجات
+    _FRAME_INTENT_WEIGHT: Final[Dict[int, float]] = {2: 0.85, 3: 0.95}
+    _IMPLIED_OBJECT_WEIGHT: Final[float] = 0.7
+    _NON_REQUEST_ROLES: Final = frozenset({"self", "info", "chatter", "other"})
+
+    def _intent_weight_of(self, term: str) -> float:
+        return self._adaptive_intent.get(term, self._intent_weights.get(term, 0.7))
+
+    def _is_place(self, text: str, word: str, pos: int) -> bool:
+        """«قريب من الجامعه» / «حقيبه للجامعه»: مكان أو وجهة، لا موضوع خدمة."""
+        before = text[:pos]
+        return self._LOCATIVE_RE.search(before) is not None or (
+            word in self._INSTITUTION_WORDS and before.endswith(("لل", "لل ")))
+
+    def _frame_has_object(self, frame: Frame, cleaned: str) -> bool:
+        """هل للطلب موضوع دراسي؟ اسم أكاديمي، أو مقدّم خدمة، أو فعل أكاديمي بطبيعته."""
+        if frame.names_provider or (frame.inherent and frame.strength >= 2):
+            return True
+        return self._search_first_valid(self._context_trie, cleaned) is not None
+
+    def frame_requests(self, cleaned: str) -> bool:
+        """للبوابة السريعة: هل يفتح إطار الطلب مدخلاً للمحرك بلا كلمة من القوائم؟"""
+        if not self._frame_on:
+            return False
+        frame = self._frames.analyze(cleaned)
+        return frame.role == "request" and self._frame_has_object(frame, cleaned)
+
+    def _request_outside_topic(self, frame: Frame, masked: str, cleaned: str) -> bool:
+        """v20.0.0: كلمة موضوع غير دراسي (سكن/حفله/سياره) لا تُسقط رسالة فيها طلب
+        دراسي مكتمل، ما دامت الكلمة خارج الطلب نفسه: قبله، أو بعد اسمه الأكاديمي
+        («بحث عن السيارات»). «ابي شقه قريبه من الجامعه» يبقى مرفوضاً: لا إطار فيه."""
+        if frame.role not in ("", "request"):
+            return False
+        topics = [pos for _w, _x, pos in self._search_whole_word(self._ignore_strong_trie, masked)]
+        about = self._ABOUT_TOPIC_RE.search(masked) if frame.need else None
+        if about is not None and topics and min(topics) > about.start() and not (
+            _NEG_PUNCT_BOUNDARY_RE.search(masked[about.start():max(topics)])
+        ):
+            return True   # «ابي بحث عن السيارات»: الكلمة موضوع البحث نفسه
+        if frame.role != "request" or frame.strength < 2:
+            return False
+        objects = [
+            p for w, _w, p in self._search_all_valid(self._context_trie, cleaned)
+            if self._academic_weights.get(w, 0.0) >= self._IMPLIED_OBJECT_WEIGHT
+        ]
+        if not objects and not (frame.inherent and frame.strength >= 3):
+            return False
+        for pos in topics:
+            if pos <= frame.pos:
+                continue
+            if not any(frame.pos <= p < pos for p in objects):
+                return False
+            if self._frames.needs_next(masked[:pos]):   # «… وابي سواق»: طلب آخر غير دراسي
+                return False
+        return True
 
     async def analyze(self, text: str) -> Dict[str, Any]:
         start = time.perf_counter()
@@ -2005,8 +2189,15 @@ class EnhancedFilter:
                 None, None,
             )
 
+        # v20.0.0: دور الرسالة (طلب/عرض/فعل ذاتي/استعلام) من تصريف الأفعال والضمائر
+        frame = self._frames.analyze(cleaned) if self._frame_on else _NO_FRAME
+        asks = frame.role == "request"
+
         _ign_text = self._mask_ignore_exceptions(cleaned)
-        if self._search_first_valid(self._ignore_strong_trie, _ign_text):
+        if (
+            self._search_whole_word(self._ignore_strong_trie, _ign_text)
+            and not self._request_outside_topic(frame, _ign_text, cleaned)
+        ):
             return (
                 self._convert_result(
                     self._result("ignore", 0.0, ["ignore_pattern"], original_text=original_text),
@@ -2026,10 +2217,19 @@ class EnhancedFilter:
                 None, None,
             )
 
-        intent_match = self._search_best(
-            self._request_trie, cleaned,
-            lambda t: self._adaptive_intent.get(t, self._intent_weights.get(t, 0.7)),
-        )
+        if frame.role == "offer" and frame.strength >= 2:
+            # «تبون احد يحل لكم؟» / «احل لك»: الشكل طلب والمستفيد هو القارئ ⇒ إعلان
+            return (
+                self._convert_result(
+                    self._result("ignore", 0.0, [f"commercial_offer: {frame.tags[0]}"],
+                                 original_text=original_text),
+                    is_arabic, arabic_ratio, 1.0, start,
+                ),
+                self._mark_rejected({}),
+                None, None,
+            )
+
+        intent_match = self._search_best(self._request_trie, cleaned, self._intent_weight_of)
         fuzzy_used = False
         stats_inc: Dict[str, int] = {}
         if intent_match is None:
@@ -2060,11 +2260,30 @@ class EnhancedFilter:
         ) or (
             implicit_match[0] if implicit_match else None
         )
+        if asks and not keyword and self._frame_has_object(frame, cleaned):
+            # عبارة طلب كاملة البنية لا تغطيها قوائم العبارات: «اللي يعرف يسوي
+            # بوربوينت يكلمني»، «رشحوا لي مدرسه»، «كم سعر حل واجب»
+            keyword = frame.trigger
+            intent_pos = frame.pos
+            is_implicit = True
+            # بلا وزن نية هنا: الدليل الناقص (strength 1) يُدخل الرسالة للتقييم ولا
+            # يرفعها وحده، والمكتمل يأخذ _FRAME_INTENT_WEIGHT في المسار الكامل
+        if keyword and frame.role in ("self", "info") and frame.strength >= 2:
+            # «ابي اشتري جوال» / «احد يعرف متى الاختبار»: كلمة طلب بلا طلب خدمة
+            return (
+                self._convert_result(
+                    self._result("ignore", 0.0, [f"non_request: {frame.tags[0]}"],
+                                 original_text=original_text),
+                    is_arabic, arabic_ratio, 0.0, start,
+                ),
+                self._mark_rejected(stats_inc),
+                None, None,
+            )
         help_anchored = False
         if not keyword:
             result = FilterResult()
             result.original_text = original
-            if self._search_first_valid(self._ignore_trie, _ign_text):
+            if self._search_whole_word(self._ignore_trie, _ign_text):
                 result.valid = False
                 result.reason = "ignore_pattern"
                 return (
@@ -2120,7 +2339,7 @@ class EnhancedFilter:
                 )
 
         # ── مسار كامل ────────────────────────────────────────────────
-        urgency_match = self._search_first_valid(self._urgency_trie, cleaned)
+        urgency_match = next(iter(self._search_whole_word(self._urgency_trie, cleaned)), None)
         boost_match = self._search_first_valid(self._boost_trie, cleaned)
         help_match = self._search_first_valid(self._help_trie, cleaned)
 
@@ -2132,7 +2351,17 @@ class EnhancedFilter:
         academic_pos = academic_match[2] if academic_match else None
         academic_weight = self._adaptive_academic.get(academic_word, 0.7) if academic_word else 0.0
 
+        if self._frame_on and academic_word and self._is_place(cleaned, academic_word, academic_pos):
+            academic_weight *= self._LOCATIVE_FACTOR
+
         is_negated, neg_score, neg_reasons = self._detect_negation(cleaned, intent_pos)
+        if is_negated and neg_score > 0.7 and asks and frame.survives_negation and not (
+            neg_reasons[0].startswith("resolution_phrase")
+        ):
+            # «ما ابي مكاتب، ابي طالبه تشرح لي»: النفي يخص الحاجة الأولى لا الطلب
+            neg_reasons = [f"negation_scoped: {neg_reasons[0]}"]
+            is_negated, neg_score = False, 0.0
+            intent_pos = frame.pos
         if is_negated and neg_score > 0.7:
             return (
                 self._convert_result(
@@ -2145,7 +2374,15 @@ class EnhancedFilter:
 
         # v14.9.0 (F-01): تُحسب مرة واحدة وتُمرَّر لكل نقاط الدمج
         offer_score = self.commercial_offer_score(cleaned)
+        if offer_score == 1 and asks and frame.strength >= 2:
+            # كلمة تواصل/سعر واحدة داخل طلب مكتمل («اللي يقدر يحل يجي خاص») هي
+            # وسيلة رد الطالب؛ العرض يظهر في الفاعل والمستفيد وقد خلا منهما الإطار
+            offer_score = 0
         ad_score, ad_reasons = self._detect_advertisement(cleaned, offer_score=offer_score)
+        if asks and frame.strength >= 2 and ad_score <= 0.3 and all(
+            r.startswith(("medium_ad_signal", "cta_signal")) for r in ad_reasons
+        ):
+            ad_score = 0.0  # «ابي مدرس بسعر مناسب»: ميزانية الطالب لا سعر معلن
         if ad_score > 0.6:
             return (
                 self._convert_result(
@@ -2165,6 +2402,22 @@ class EnhancedFilter:
                 self._mark_rejected(stats_inc),
                 None, None,
             )
+
+        intent_end = (intent_pos or 0) + len(keyword or "")
+        implied_object = False
+        if asks and frame.strength >= 2:
+            # الإطار المكتمل (منفّذ + فعل خدمة + مستفيد) دليل نية أقوى من كلمة مفردة،
+            # والقرب يُقاس من نهاية الإطار لا من أول كلمة نية في الرسالة
+            intent_weight = max(intent_weight, self._FRAME_INTENT_WEIGHT[frame.strength])
+            if intent_pos is None or frame.pos >= intent_pos:
+                intent_end = max(intent_end, frame.end)
+            if not academic_word and (
+                frame.names_provider or frame.tags[0] in ("need_material", "polite_material")
+                or (frame.inherent and frame.strength >= 3)
+            ):
+                # «احد يشرح لي؟» / «ابي معلمه لولدي»: الإطار نفسه يحمل الموضوع
+                academic_weight = self._IMPLIED_OBJECT_WEIGHT
+                implied_object = True
 
         score = CFG.SCORE_DIRECT_MATCH if intent_word else 0
         context_boost = min(len(context_matches) * 5, CFG.SCORE_CONTEXT_MAX)
@@ -2204,26 +2457,18 @@ class EnhancedFilter:
                 or self._search_first_valid(self._action_verbs_trie, cleaned)
                 or help_match
             )
-            grammar_score = 1.0 if grammar_match else 0.0
+            grammar_score = 1.0 if grammar_match or (asks and frame.strength >= 2) else 0.0
             if intent_pos is not None and academic_pos is not None:
-                distance_score = self._calculate_distance_score(intent_pos, academic_pos, len(cleaned))
+                distance_score = self._object_distance(
+                    cleaned, intent_pos, intent_end, academic_pos, len(academic_word))
+            elif implied_object:
+                distance_score = 1.0
             elif intent_word:
                 distance_score = 0.5
-            context_component = min(len(context_matches) / 3.0, 1.0)
-            urgency_component = 1.0 if urgent else 0.0
-            weight_sum = (
-                CFG.SCORE_WEIGHT_INTENT + CFG.SCORE_WEIGHT_ACADEMIC + CFG.SCORE_WEIGHT_GRAMMAR
-                + CFG.SCORE_WEIGHT_DISTANCE + CFG.SCORE_WEIGHT_URGENCY + CFG.SCORE_WEIGHT_CONTEXT
-            ) or 1.0
-            weighted_confidence = (
-                intent_weight * CFG.SCORE_WEIGHT_INTENT
-                + academic_weight * CFG.SCORE_WEIGHT_ACADEMIC
-                + grammar_score * CFG.SCORE_WEIGHT_GRAMMAR
-                + distance_score * CFG.SCORE_WEIGHT_DISTANCE
-                + urgency_component * CFG.SCORE_WEIGHT_URGENCY
-                + context_component * CFG.SCORE_WEIGHT_CONTEXT
-            ) / weight_sum
-            weighted_confidence = max(0.0, min(1.0, weighted_confidence))
+            weighted_confidence = self._weighted_confidence(
+                intent_weight, academic_weight, grammar_score, distance_score,
+                urgent, len(context_matches),
+            )
 
         if weighted_confidence is not None and not intent_word and is_implicit:
             result.confidence = weighted_confidence
@@ -2268,6 +2513,10 @@ class EnhancedFilter:
         if academic_word:
             relief = max(0.0, min(1.0, (academic_weight - 0.5) / 0.5))
             length_modifier = length_modifier + (1.0 - length_modifier) * relief
+        if asks and frame.strength >= 2 and (academic_word or implied_object):
+            # خصم القِصر سببه غموض الرسالة؛ إطار مكتمل بموضوع معروف أزال الغموض.
+            # «ابي احد يساعدني» بلا موضوع يبقى مخصوماً (مراجعة).
+            length_modifier = 1.0
         result.confidence *= length_modifier
 
         if is_negated:
@@ -2350,14 +2599,21 @@ class EnhancedFilter:
         ):
             result.decision = "review"
             result.reasons.append("capped: expert_only_context")
-        if result.decision == "accept" and any(
+        # «لقيت مدرس للفيزياء بس ابي مدرس كيمياء»: طلب جديد مكتمل في بند لاحق
+        new_request = asks and frame.strength >= 2 and frame.survives_negation and frame.later_clause
+        if result.decision == "accept" and not new_request and any(
             r.startswith(("resolution_phrase_with_new_request", "post_clause_with_new_request"))
             for r in result.reasons
         ):
             result.decision = "review"
             result.reasons.append("capped: resolution_with_new_request")
 
-        if CFG.CLAUSE_RESCORE_ENABLED and result.decision != "accept":
+        if frame.role in self._NON_REQUEST_ROLES and not (frame.role == "other" and academic_word):
+            # دليل غير قاطع على أنها ليست طلباً ⇒ تخفيض درجة واحدة لا حذف
+            if result.decision != "ignore":
+                result.decision = "review" if result.decision == "accept" else "ignore"
+                result.reasons.append(f"capped: non_request_{frame.role}")
+        elif CFG.CLAUSE_RESCORE_ENABLED and result.decision != "accept":
             _up = self._clause_rescore(cleaned)
             if _up is not None:
                 up_conf, up_reasons = _up
@@ -2366,7 +2622,7 @@ class EnhancedFilter:
                     result.decision = "accept"
                     result.reasons.extend(up_reasons)
                     result.score_details["clause_rescore"] = round(up_conf, 4)
-                    if any(
+                    if not new_request and any(
                         r.startswith((
                             "resolution_phrase_with_new_request",
                             "post_clause_with_new_request",
@@ -2427,19 +2683,13 @@ class EnhancedFilter:
                         continue
                     _ign_clause = self._mask_ignore_exceptions(clause)
                     if (
-                        self._search_first_valid(self._ignore_strong_trie, _ign_clause)
+                        self._search_whole_word(self._ignore_strong_trie, _ign_clause)
                         or self._search_first_valid(self._spam_trie, clause)
-                        or self._search_first_valid(self._ignore_trie, _ign_clause)
+                        or self._search_whole_word(self._ignore_trie, _ign_clause)
                     ):
                         continue
 
-                    c_match = self._search_best(
-                        self._request_trie,
-                        clause,
-                        lambda t: self._adaptive_intent.get(
-                            t, self._intent_weights.get(t, 0.7)
-                        ),
-                    )
+                    c_match = self._search_best(self._request_trie, clause, self._intent_weight_of)
                     if c_match is None:
                         c_match = self._fuzzy_intent_fallback(clause)
                     if c_match is None:
@@ -2480,30 +2730,18 @@ class EnhancedFilter:
                     ) else 0.0
 
                     if c_intent_pos is not None and c_academic is not None:
-                        c_distance = self._calculate_distance_score(
-                            c_intent_pos, c_academic[2], len(clause)
+                        c_distance = self._object_distance(
+                            clause, c_intent_pos, c_intent_pos + len(c_intent_word),
+                            c_academic[2], len(c_acad_word),
                         )
                     else:
                         c_distance = 0.5
 
-                    c_urgent = self._search_first_valid(self._urgency_trie, clause) is not None
-                    c_ctx_comp = min(len(c_ctx) / 3.0, 1.0)
-
-                    weight_sum = (
-                        CFG.SCORE_WEIGHT_INTENT + CFG.SCORE_WEIGHT_ACADEMIC
-                        + CFG.SCORE_WEIGHT_GRAMMAR + CFG.SCORE_WEIGHT_DISTANCE
-                        + CFG.SCORE_WEIGHT_URGENCY + CFG.SCORE_WEIGHT_CONTEXT
-                    ) or 1.0
-
-                    conf = (
-                        c_intent_weight * CFG.SCORE_WEIGHT_INTENT
-                        + c_acad_weight * CFG.SCORE_WEIGHT_ACADEMIC
-                        + c_grammar * CFG.SCORE_WEIGHT_GRAMMAR
-                        + c_distance * CFG.SCORE_WEIGHT_DISTANCE
-                        + (1.0 if c_urgent else 0.0) * CFG.SCORE_WEIGHT_URGENCY
-                        + c_ctx_comp * CFG.SCORE_WEIGHT_CONTEXT
-                    ) / weight_sum
-                    conf = max(0.0, min(1.0, conf))
+                    c_urgent = bool(self._search_whole_word(self._urgency_trie, clause))
+                    conf = self._weighted_confidence(
+                        c_intent_weight, c_acad_weight, c_grammar, c_distance,
+                        c_urgent, len(c_ctx),
+                    )
 
                     c_tokens = len(clause.split())
                     c_len_mod = self._get_length_modifier(c_tokens)

@@ -1,0 +1,682 @@
+#!/usr/bin/env python3
+"""
+request_frame.py — v20.0.0: إطار الطلب («مَن يخدم مَن؟»).
+
+المشكلة التي يحلها
+------------------
+المحرك يقيس *وجود* كلمة طلب وكلمة أكاديمية، ولا يقرأ العلاقة بينهما. لذلك
+كانت هذه الأزواج تأخذ الدرجة نفسها تقريباً:
+
+    «ابي احد يحل لي الواجب»   (طلب)   ×   «تبون احد يحل لكم الواجب»  (إعلان)
+    «اللي يقدر يحل واجب يكلمني» (طلب)  ×   «اللي يبي حل واجب يكلمني»  (إعلان)
+    «ابي احد يشرح لي الاحصاء» (طلب)   ×   «ابي احذف ماده الاحصاء»    (فعل ذاتي)
+
+الفرق ليس في الكلمات بل في تصريف الفعل والضمير: مَن الفاعل، ومَن المستفيد،
+ومَن صاحب الحاجة. هذه الطبقة تستخرج ذلك من شكل الكلمة (سابقة المضارع +
+الجذع + اللاحقة) ثم تعيد دوراً واحداً للرسالة:
+
+    request    المتكلم يحتاج من يخدمه          strength 1..3
+    offer      المتكلم يعرض/يحيل إلى خدمة       strength 1..2
+    self       المتكلم يريد أن يفعل بنفسه       («ابي اشتري / ابي احذف ماده»)
+    info       سؤال عن معلومة أو موعد           («احد يعرف متى الاختبار»)
+    chatter    نداء/تمنٍّ بلا أي طلب             («يا ليت الاختبار يتأجل»)
+    other      خدمة غير دراسية                  («ابي احد يغسل السياره»)
+    ""         لا دليل — يبقى قرار المحرك كما هو
+
+المبادئ
+-------
+* لا تتخذ قراراً وحدها: ترجع أدلة، والمحرك (filter_engine) يدمجها بدرجاته.
+* جذوع الأفعال تأتي من keywords.json (action_verbs/templates) فتتوسع معه؛
+  الثوابت هنا كلمات وظيفية مغلقة (ضمائر، موصولات، أدوات) لا قاموس مواضيع.
+* المدخل نص مطبَّع من EnhancedFilter._clean — لا تطبيع هنا.
+* نقية وفشل-آمنة: أي خطأ ⇒ إطار فارغ ⇒ سلوك المحرك السابق.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from functools import lru_cache
+from typing import Any, Dict, Final, FrozenSet, List, Optional, Set, Tuple
+
+# ─────────────────────────────────────────────────────────────────────────────
+# الكلمات الوظيفية (مغلقة) — مطبّعة: ا/ه/ي
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _s(words: str) -> FrozenSet[str]:
+    return frozenset(words.split())
+
+
+# حاجة المتكلم نفسه (أنا/نحن)
+NEED_SELF: Final = _s(
+    "ابي ابغي ابغا ابا ابيه ابيها ابغاه ابغاها احتاج احتاجه احتاجها محتاج محتاجه محتاجين محتاجتها "
+    "اريد اريده نريد نبي نبغي نبغا نحتاج ودنا بدي بدنا عايز عايزه عاوز عاوزه ادور بدور ندور "
+    "يبيلي يبيلنا بغيت باغي باغيه باغين اشتي اطلب نطلب مطلوب ناقصني يلزمني"
+)
+# رغبة أضعف: تصير طلباً فقط إن تبعها منفّذ («ودي احد يشرح») لا وحدها
+WISH: Final = _s("ودي نفسي ياليت ليت ياريت اتمني نتمني حاب حابه")
+# حاجة المخاطَب (أنت/أنتم) — لا يقولها طالب عن نفسه
+NEED_YOU_SG: Final = _s("تبي تبين تبغي تبغين تبغا تحتاج تحتاجين تريد تريدين تدور تدورين بدك")
+NEED_YOU_PL: Final = _s("تبون تبغون تحتاجون تريدون تدورون بدكم")
+# حاجة الغائب — تصف المتكلم عبر قريب («اختي تحتاج») أو جمهوراً («اللي يحتاج»)
+NEED_THIRD: Final = _s(
+    "يبي يبغي يبغا يريد يحتاج يدور يبون يبغون يريدون يحتاجون يدورون محتاج محتاجه محتاجين "
+    "تبي تبغي تحتاج تدور تريد بحاجه وده ودها ضعيف ضعيفه وضعيف وضعيفه ناقصه"
+)
+_THIRD_WISH: Final = _s("حاب حابه حابين يرغب راغب")
+KIN: Final = _s(
+    "اختي اخوي اخي اخواني خواتي ولدي بنتي عيالي اولادي بناتي ابني زوجتي زوجي امي ابوي خالي عمي "
+    "صديقي صديقتي زميلي زميلتي خويي صاحبي صاحبتي قريبي قريبتي"
+)
+# منفّذ غير معيّن: «احد/مين/شخص...»
+INDEF: Final = _s("احد حد حدا احدا مين منو مينو شخص واحد وحده طالب طالبه")
+REL: Final = _s("اللي الي الذي التي")
+UNIVERSAL: Final = _s("اي كل لكل لاي للي لمن كلمن")
+# قدرة/صفة تجعل «احد ...» سؤالاً عن منفّذ
+ABILITY: Final = _s(
+    "يقدر تقدر يقدرون يعرف تعرف يعرفون بيعرف بيقدر بتعرف بتقدر ايعرف ايقدر يستطيع يفهم تفهم "
+    "فاهم فاهمه فاضي فاضيه مستعد مستعده ممكن"
+)
+SKILLED: Final = _s(
+    "فاهم فاهمه شاطر شاطره متمكن متمكنه متخصص متخصصه مختص مختصه خبير خبيره ضليع يفهم تفهم "
+    "تخصصه تخصصها ممتاز كويس"
+)
+# أسماء من يُطلب للخدمة (تُكمَّل من templates.expert)
+PROVIDER_BASE: Final = _s(
+    "مدرس مدرسه معلم معلمه خصوصي خصوصيه مختص مختصه متخصص متخصصه مترجم مترجمه مصمم مصممه "
+    "مبرمج مبرمجه مدقق محلل تيوتر"
+)
+# «دكتور/استاذ/مهندس» أدوار جامعية وطبية — ليست دليلاً على طلب خدمة
+_NOT_PROVIDER: Final = _s("دكتور استاذ مهندس كاتب مراجع موجه معيد مدرب فاهم شاطر متمكن محترف خبير")
+
+SEEK: Final = _s(
+    "رشحوا رشحولي رشحو رشح ترشحون دلوني دلونا دلني يدلني انصحوني انصحني تنصحوني تنصحون ارشدوني "
+    "تعرفون تعرفين القي الاقي نلاقي احصل نلقي جرب جربتوا جربتو"
+)
+NEGATORS: Final = _s("ما مو مش لا لم لن مب ماني مانيب ليس غير بدون محد وما ومو ولا فما ولم")
+FOUND: Final = _s("لقيت لقينا حصلت حصلنا وجدت لقيته لقيتها جاني ساعدني جربت")
+_CONDITION: Final = _s("اذا لو")
+# ما يسبق فعل المتكلم فيجعله وصفاً/عجزاً/نية لا عرضاً: «كيف احل»، «ما عرفت اسوي»
+GOVERNORS: Final = NEED_SELF | WISH | NEGATORS | _s(
+    "كيف شلون كيفيه طريقه اقدر نقدر اعرف نعرف قادر قادره عارف عارفه عرفت قدرت فهمت لحقت حاولت احاول "
+    "عجزت لازم قاعد قاعده جالس جالسه كنت كنا بديت ابدا نبدا عشان علشان اني اننا قبل بعد لين حتي لما "
+    "يوم وانا خلوني خلونا ممكن مفروض المفروض عيزت اعجز نسيت تعبت طفشت كسلان اخلص متي وين وش ايش شنو شو"
+)
+LEARN: Final = _s("كيف شلون كيفيه")
+FAILED: Final = _s(
+    "فهمت افهم فاهم فاهمه فاهمين عرفت اعرف عارف عارفه قدرت اقدر قادر قادره استطع استوعبت مستوعب ضبط ضبطت لحقت"
+)
+STRUGGLE: Final = _s("ضايع ضايعه تايه تايهه متوهق متوهقه متورط متورطه طحت عجزت عيزت مزنوق مزنوقه واقف واقفه")
+HELP_NOUN: Final = _s("مساعده فزعه معاونه توضيح")
+# مورد دراسي يُطلب مباشرة («بنات ملخص الاحصاء؟»)
+RESOURCE: Final = _s(
+    "ملخص ملخصات تلخيص شرح شروحات حل حلول تجميعات نماذج نموذج سلايدات ملزمه ملازم مذكره مراجع مثال "
+    "امثله كتاب مساعده فزعه بحث بحوث تقرير واجب واجبات مشروع عرض بوربوينت"
+)
+# وحدة دراسية يُطلب حلها/شرحها: «ابي حل كتاب الاحياء»، «ممكن شرح الدرس»
+STUDY_UNIT: Final = _s(
+    "كتاب كتب فصل فصول اسئله سؤال تمارين تمرين صفحه صفحات وحده درس دروس ماده منهج واجب واجبات كويز "
+    "اختبار اختبارات اسايمنت تكليف"
+)
+POLITE: Final = _s("ممكن سمحت سمحتوا سمحتي امكن عندكم")
+URGENT: Final = _s("ضروري عاجل مستعجل مستعجله بسرعه")
+WORK_ITEM: Final = _s("واجب واجبات بحث بحوث مشروع مشاريع تقرير تقارير رساله اسايمنت تكليف عرض بوربوينت")
+MATERIAL: Final = _s(
+    "ملخص ملخصات تلخيص شرح شروحات حل حلول تجميعات نماذج نموذج سلايدات ملزمه ملازم مذكره مراجع امثله كتاب مساعده فزعه"
+)
+WH: Final = _s("متي وين اين كم هل ايش وش شنو شو ليش لماذا اي موعد اخر اذا ان انه")
+PRICE_ASK: Final = _s("سعر السعر تاخذ تاخذون ياخذ ياخذون تكلف يكلف التكلفه تكلفه الساعه بكم")
+# أفعال ذاتية: المتكلم يفعل بنفسه — «ابي اشتري / ابي اعرف / ودي اسافر»
+SELF_VERBS: Final = _s(
+    "اعرف اشتري ابيع احجز اسافر انام اروح ارجع اطلع ادخل احذف اسحب انسحب احول انقل انتقل اغير ابدل اسجل "
+    "انجح اتخرج اتزوج استاجر اخذ اجيب العب ارتاح اجلس اشوف اسمع ارفع اداوم اغيب احضر اكل اشرب اركب "
+    "اسال اتوظف اشتغل اقدم انزل افتح اضيف اعدي اخلص اسلم"
+)
+# أفعال ذاتية قد تخفي حاجة («ابي اخلص الواجب بكره»): تخفيض درجة لا رفض
+SELF_SOFT: Final = _s("اخلص اسلم اقدم انجح اتخرج ارفع اجيب اخذ اشوف احضر اعدي اضيف")
+OTHER_VERBS_OK: Final = _s("يدرس يعطي يعطيني يعطينا يبي يبغي")
+VOCATIVE: Final = _s("شباب بنات ياشباب يابنات جماعه ياجماعه تكفون تكفي تكفين تكفا فضلكم فضلك")
+# أحداث يُحكى عنها ولا تُطلب
+EVENT: Final = _s(
+    "اختبار اختبارات امتحان امتحانات كويز ميد فاينل محاضره محاضرات دوام جدول درجه درجات معدل تخصص "
+    "جامعه كليه تخرج ترم اجازه حضور غياب حرمان دكتور دكتوره شعبه"
+)
+CONTACT: Final = _s(
+    "تواصل تواصلوا يتواصل خاص الخاص للخاص بالخاص خاصي راسلني راسلوني يراسلني يكلمني كلمني كلموني يجيني "
+    "يجي يرسل يرسلي يرسلني واتس واتساب للتواصل"
+)
+REFERRAL: Final = _s("انصحكم انصحك وانصحكم رقمه رقمها حسابه حسابها")
+READY: Final = _s("موجود موجوده موجودين حاضر حاضرين جاهز جاهزين متواجد متواجدين")
+_SPEAKER: Final = _s("انا احنا حنا نحن")
+_REASSURE: Final = re.compile(
+    r"(?<!\w)(?:خلها علي|خلها علينا|خلوها علينا|خلوها علي|لا تشيل هم|لا تشيلون هم|لا تتعب نفسك|"
+    r"لا تحاتي|لا تحاتون|نحن هنا|تحت امركم|في خدمتكم)"
+)
+_SELF_TOK: Final = _s("لي لنا معي معنا معاي عني عنا")
+_YOU_TOK: Final = _s("لك لكم لج عنك عنكم معك معكم")
+_OTHER_TOK: Final = _s("له لها لهم")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# التصريف: سابقة المضارع + جذع + لاحقة
+# ─────────────────────────────────────────────────────────────────────────────
+# السابقة → الشخص: 1 = المتكلم، 3 = غيره («تسوي» هي/أنتِ — كلاهما ليس المتكلم)
+_PREFIXES: Final[Tuple[Tuple[str, int], ...]] = (
+    ("بن", 1), ("با", 1), ("بي", 3), ("بت", 3), ("اي", 3), ("هي", 3), ("حي", 3), ("هت", 3),
+    ("ا", 1), ("ن", 1), ("ي", 3), ("ت", 3),
+)
+_BENEF: Final[Dict[str, str]] = {
+    "لي": "S", "لنا": "S", "ني": "S", "نا": "S",
+    "لك": "Y", "لكم": "Y", "لج": "Y", "ك": "Y", "كم": "Y",
+    "له": "O", "لها": "O", "لهم": "O",
+}
+
+
+def _suffix_table() -> Dict[str, str]:
+    """كل لاحقة مسموحة → المستفيد ("" بلا مستفيد). مثال: «ه»+«لي» ⇒ S."""
+    out: Dict[str, str] = {}
+    for num in ("", "و", "ون", "وا", "ي", "ين"):
+        for obj in ("", "ه", "ها", "هم"):
+            out.setdefault(num + obj, "")
+            for b, who in _BENEF.items():
+                out.setdefault(num + obj + b, who)
+    return out
+
+
+_SUFFIX: Final[Dict[str, str]] = _suffix_table()
+
+# جذوع لازمة غير موجودة بصيغة المضارع في keywords.json
+_EXTRA_STEMS: Final = _s("دقق صحح علم جاوب قوي اسس فزع عاون")
+# مضارع عام لا يدل وحده على خدمة
+_ABILITY_STEMS: Final = _s("قدر عرف")
+# أفعال يقولها الطالب عن دراسته («ادرس محاسبه»، «افهم») — لا تكون عرضاً إلا بمستفيد مخاطَب
+_OWN_STUDY_STEMS: Final = _s("درس فهم علم خلص قدم سلم حضر رفع ناقش تابع ضبط رتب عمل فزع قوي نفذ")
+# أفعال أكاديمية بطبيعتها: «احد يشرح لي؟» مفهوم بلا اسم مادة
+INHERENT_STEMS: Final = _s("شرح حل لخص ترجم درس برمج صحح")
+_IMPERATIVE_SELF: Final = ("ولي", "ولنا", "وني", "ونا", "يني", "ني", "يلي")
+
+_TOKEN_RE: Final = re.compile(r"[\u0621-\u064Aa-z0-9_]+|[،؛,;.!؟?\n:]")
+_PUNCT: Final = frozenset("،؛,;.!؟?\n:")
+_CONTRAST: Final = _s("بس لكن لكنه لكنها")
+_POSSESS_YOU: Final = re.compile(
+    r"^(?:ب|ل|في|وال|و)?(?:واجب|واجبات|بحث|بحوث|ابحاث|مشروع|مشاريع|تقرير|تقارير|رسالت|رسايل|اطروحت|"
+    r"اختبار|اختبارات|دراست|ماد|مادت|مواد|عرض|عروض|تخرج|ترجمت|اسايمنت)(?:ك|كم|كن|ج)$"
+)
+
+
+# كلمات تبدأ بواو/فاء أصلية («فهمت/فاهم/واجب/ودي»): لا تُجرَّد سابقتها
+_KNOWN: Final[FrozenSet[str]] = (
+    NEED_SELF | WISH | NEED_YOU_SG | NEED_YOU_PL | NEED_THIRD | KIN | INDEF | REL | UNIVERSAL | ABILITY
+    | SKILLED | PROVIDER_BASE | SEEK | NEGATORS | FOUND | GOVERNORS | FAILED | STRUGGLE | HELP_NOUN
+    | RESOURCE | WORK_ITEM | WH | PRICE_ASK | SELF_VERBS | VOCATIVE | EVENT | CONTACT | READY
+)
+
+
+def _noun(tok: str) -> str:
+    """الاسم بلا أداة تعريف/جر: «بالواجب/للواجب/الواجب» → «واجب»."""
+    for pre in ("بال", "وال", "ال", "لل"):
+        if tok.startswith(pre) and len(tok) - len(pre) >= 2:
+            return tok[len(pre):]
+    return tok
+
+
+def _kin(tok: str) -> bool:
+    return tok in KIN or (tok[:1] in "لو" and tok[1:] in KIN)
+
+
+def _bare(tok: str) -> str:
+    """إزالة واو/فاء العطف: «وابي» → «ابي»، مع إبقاء «واجب» و«فهمت» كما هي."""
+    return tok[1:] if len(tok) > 3 and tok[0] in "وف" and tok not in _KNOWN else tok
+
+
+@dataclass(slots=True)
+class Frame:
+    role: str = ""
+    strength: int = 0
+    trigger: str = ""
+    pos: int = -1            # بداية الدليل في النص
+    end: int = -1            # نهايته (لحساب المسافة إلى الاسم الأكاديمي)
+    self_benefit: bool = False
+    inherent: bool = False   # فعل أكاديمي بطبيعته (يشرح/يحل...)
+    need: bool = False       # في الرسالة حاجة صريحة للمتكلم
+    names_provider: bool = False      # «مدرس/مصمم/مترجم» مذكور في الإطار
+    survives_negation: bool = False   # النافي في الرسالة لا يحكم هذا الطلب
+    later_clause: bool = False        # الطلب في بند بعد البند الأول
+    tags: List[str] = field(default_factory=list)
+
+
+_EMPTY: Final = Frame()
+
+
+class RequestFrameAnalyzer:
+    """محلل بلا حالة قابلة للتغيير بعد البناء — آمن بين الخيوط."""
+
+    def __init__(self, keywords: Optional[Dict[str, Any]] = None, normalize=None) -> None:
+        norm = normalize or (lambda x: x)
+        kw = keywords if isinstance(keywords, dict) else {}
+        verbs: Set[str] = set()
+        av = kw.get("action_verbs") or {}
+        tp = kw.get("templates") or {}
+        for src in (av.get("core"), tp.get("action")):
+            if isinstance(src, list):
+                verbs.update(norm(v).strip() for v in src if isinstance(v, str))
+        stems: Set[str] = set(_EXTRA_STEMS)
+        for v in verbs:
+            if " " in v or len(v) < 3 or v[0] not in "يت":
+                continue
+            stem = v[1:]
+            for suf in ("لي", "ني", "نا"):
+                if stem.endswith(suf) and len(stem) - len(suf) >= 2:
+                    stem = stem[: -len(suf)]
+                    break
+            stems.add(stem)
+        # «عد» يتطابق مع «بعد/تعد» العامة؛ «قدر/عرف» قدرة لا خدمة
+        self._stems: FrozenSet[str] = frozenset(stems - _ABILITY_STEMS - {"عد"})
+        self._stem_lens: Tuple[int, ...] = tuple(sorted({len(x) for x in self._stems}, reverse=True))
+        experts = {norm(e).strip() for e in (tp.get("expert") or []) if isinstance(e, str)}
+        self._providers: FrozenSet[str] = frozenset(
+            PROVIDER_BASE | {e for e in experts if e and " " not in e} - _NOT_PROVIDER
+        )
+        self._verb = lru_cache(maxsize=4096)(self._parse_verb)
+
+    # ── التصريف ──────────────────────────────────────────────────────────
+    def _parse_verb(self, tok: str) -> Optional[Tuple[int, str, str]]:
+        """«يسويلي» → (3, "سوي", "S")، «نحلها لكم»[0] → (1, "حل", "")، وإلا None."""
+        for form in ((tok, tok[1:]) if len(tok) > 4 and tok[0] in "وف" else (tok,)):
+            for pre, person in _PREFIXES:
+                if not form.startswith(pre):
+                    continue
+                rest = form[len(pre):]
+                for n in self._stem_lens:
+                    if len(rest) < n:
+                        continue
+                    stem = rest[:n]
+                    if stem in self._stems:
+                        ben = _SUFFIX.get(rest[n:])
+                        if ben is not None and not (person == 1 and rest[n:] in ("ي", "ين", "ون", "وا", "و")):
+                            return person, stem, ben
+                    # «يسوون/تسوولي»: الياء الأخيرة تسقط قبل واو الجماعة
+                    if stem.endswith("و") and stem + "ي" in self._stems:
+                        ben = _SUFFIX.get(rest[n:])
+                        if ben is not None and rest[n:n + 1] == "و":
+                            return person, stem + "ي", ben
+        return None
+
+    def _is_other_verb(self, nxt: List[str]) -> bool:
+        """«احد يغسل / احد يوصلني»: منفّذ لفعل ليس من أفعال الخدمة الدراسية."""
+        for t in nxt:
+            if t in ABILITY:
+                continue
+            return (len(t) >= 4 and t[0] == "ي" and t not in _KNOWN and t not in OTHER_VERBS_OK
+                    and self._verb(t) is None)
+        return False
+
+    def _imperative_to_self(self, tok: str) -> Optional[str]:
+        """«ساعدوني/اشرحولي/علموني» → الجذع. أمر للجماعة + مستفيد هو المتكلم."""
+        for suf in _IMPERATIVE_SELF:
+            if tok.endswith(suf):
+                base = tok[: -len(suf)]
+                for cand in (base, base[1:] if base.startswith("ا") else base):
+                    if cand in self._stems:
+                        return cand
+        return None
+
+    # ── التحليل ──────────────────────────────────────────────────────────
+    def analyze(self, text: str) -> Frame:
+        try:
+            return self._analyze(text) if text else _EMPTY
+        except Exception:  # noqa: BLE001 — فشل-آمن: المحرك يكمل كما كان
+            return _EMPTY
+
+    def _analyze(self, text: str) -> Frame:
+        clauses: List[Tuple[List[str], List[int]]] = []
+        toks: List[str] = []
+        poss: List[int] = []
+        question = False
+        for m in _TOKEN_RE.finditer(text):
+            t = m.group(0)
+            if t in _PUNCT or t in _CONTRAST:
+                question = question or t in "؟?"
+                if toks:
+                    clauses.append((toks, poss))
+                    toks, poss = [], []
+                continue
+            toks.append(t)
+            poss.append(m.start())
+        if toks:
+            clauses.append((toks, poss))
+        if not clauses:
+            return _EMPTY
+
+        best_req: Optional[Frame] = None
+        offer = 0
+        offer_tag = ""
+        offer_clause = req_clause = -1
+        info = self_act = 0
+        kin = need = wish = voc = event = resource = material = possess = contact = other = False
+        for ci, (tk, ps) in enumerate(clauses):
+            after = clauses[ci + 1][0] if ci + 1 < len(clauses) else []
+            kin = kin or any(_kin(t) for t in tk)
+            r = self._clause_request(tk, ps, after, kin, question)
+            if r is not None and (best_req is None or r.strength > best_req.strength):
+                best_req, req_clause = r, ci
+            o, tag = self._clause_offer(tk, kin)
+            if o > offer:
+                offer, offer_tag, offer_clause = o, tag, ci
+            for i, t in enumerate(tk):
+                b = _bare(t)
+                nx = tk[i + 1] if i + 1 < len(tk) else ""
+                if b in NEED_SELF:
+                    need = True
+                elif b in WISH:
+                    wish = True
+                elif b in VOCATIVE:
+                    voc = True
+                if (b in NEED_SELF or b in WISH) and nx in SELF_VERBS:
+                    self_act = max(self_act, 1 if nx in SELF_SOFT else 2)
+                if t in ("اعرف", "يعرف", "تعرفون", "تعرفين", "يدري") and nx in WH or (
+                    i <= 1 and t in ("متي", "موعد")
+                ):
+                    info = 2
+                elif i <= 1 and t in WH:
+                    info = max(info, 1)
+                bare = _noun(b)
+                if bare in EVENT:
+                    event = True
+                if bare in RESOURCE or b in RESOURCE:
+                    resource = True
+                if bare in MATERIAL or b in MATERIAL:
+                    material = True
+                if b in INDEF and self._is_other_verb(tk[i + 1:i + 3]):
+                    other = True
+                if _POSSESS_YOU.match(t):
+                    possess = True
+                if b in CONTACT:
+                    contact = True
+
+        # أدلة عرض على مستوى الرسالة: «محتاج مساعده في بحثك؟»، «خلها علينا»
+        if offer < 2:
+            if _REASSURE.search(text):
+                offer, offer_tag, offer_clause = 2, "reassure", -1
+            elif possess and (question or contact) and not (best_req and best_req.self_benefit):
+                offer, offer_tag, offer_clause = 2, "your_work", -1
+
+        if offer >= 2:
+            # الطلب يغلب العرض فقط إن كان في بند آخر ومستفيده المتكلم صراحة
+            if not (best_req is not None and best_req.strength >= 2 and best_req.self_benefit
+                    and req_clause != offer_clause and offer_clause != -1):
+                return Frame(role="offer", strength=offer, tags=[offer_tag], need=need)
+        if best_req is not None:
+            best_req.role = "request"
+            best_req.need = need
+            best_req.later_clause = req_clause > 0
+            best_req.survives_negation = (
+                best_req.self_benefit or best_req.strength >= 3
+                or best_req.names_provider and need or question
+            )
+            return best_req
+        if self_act:
+            return Frame(role="self", strength=self_act, tags=["self_action"], need=need)
+        if info and not material:
+            return Frame(role="info", strength=info, tags=["info_question"], need=need)
+        if offer:
+            return Frame(role="offer", strength=1, tags=[offer_tag], need=need)
+        if other:
+            return Frame(role="other", strength=1, tags=["other_errand"], need=need)
+        if clauses[0][0][0] == "خلاص" and not need:     # «خلاص احد ساعدني في البحث»
+            return Frame(role="chatter", strength=1, tags=["settled"], need=False)
+        if (wish or voc) and event and not need and not resource:
+            return Frame(role="chatter", strength=1, tags=["wish_or_vocative"], need=False)
+        return Frame(need=need) if need else _EMPTY
+
+    # ── الطلب ────────────────────────────────────────────────────────────
+    def _benefit(self, tk: List[str], i: int, ben: str) -> str:
+        """المستفيد من فعل في الموضع i: لاحقته، أو «لي/لكم» خلال ثلاث كلمات بعده."""
+        if ben:
+            return ben
+        for t in tk[i + 1:i + 5]:
+            if t in _SELF_TOK:
+                return "S"
+            if t in _YOU_TOK:
+                return "Y"
+            if t in _OTHER_TOK:
+                return "O"
+        return ""
+
+    def needs_next(self, before: str) -> bool:
+        """هل تنتهي before بكلمة حاجة؟ («… وابي » قبل كلمة ما)"""
+        toks = before.split()
+        return bool(toks) and _bare(toks[-1]) in NEED_SELF
+
+    def _clause_request(
+        self, tk: List[str], ps: List[int], after: List[str], kin: bool, question: bool
+    ) -> Optional[Frame]:
+        n = len(tk)
+        bare = [_bare(t) for t in tk]
+        best: Optional[Frame] = None
+
+        def put(strength: int, i: int, j: int, tag: str, self_ben: bool = False, stem: str = "") -> None:
+            nonlocal best
+            if best is None or strength > best.strength:
+                best = Frame(strength=strength, trigger=tk[j], pos=ps[i], end=ps[j] + len(tk[j]),
+                             self_benefit=self_ben, inherent=stem in INHERENT_STEMS, tags=[tag],
+                             names_provider=bare[j].lstrip("ب") in self._providers)
+
+        need_i = next((i for i, t in enumerate(bare) if t in NEED_SELF
+                       and not self._need_negated(bare, i + 1)
+                       and not (i and (bare[i - 1] in REL or bare[i - 1] in UNIVERSAL
+                                       or bare[i - 1] in INDEF or bare[i - 1] == "من"))
+                       and not (i > 1 and (bare[i - 2] in UNIVERSAL))), -1)
+        kin_i = next((i for i, t in enumerate(bare) if _kin(t)), -1)
+
+        for i, t in enumerate(bare):
+            prev = bare[i - 1] if i else ""
+            nx = bare[i + 1] if i + 1 < n else ""
+            is_rel = t in REL
+            if t in INDEF or is_rel or (t == "من" and nx):
+                # «لقيت احد يسوي» حلّ لا طلب؛ «ما لقيت احد» طلب
+                if prev in FOUND and not (i > 1 and (bare[i - 2] in NEGATORS or bare[i - 2] in _CONDITION)):
+                    continue
+                if prev == "مع" or self._need_negated(bare, i):   # «ما ابي احد يسوي بحثي»
+                    continue
+                # «تبون احد يحل لكم / اي احد يبي / مين يحتاج» ليست حاجة المتكلم
+                if prev in NEED_YOU_SG and not kin or prev in NEED_YOU_PL:
+                    continue
+                if (nx in NEED_THIRD or nx in NEED_YOU_SG) and not (nx == "تعرف"):
+                    k = self._service_after(tk, i + 2, 3)
+                    if k is not None and k[2] == "S":     # «من يبي يسوي لي البحث»
+                        put(2, i, k[0], "agent_service", True, k[1])
+                    continue
+                window = 2 if t == "من" else 6
+                hit = self._service_after(tk, i + 1, window)
+                if hit is not None:
+                    j, stem, ben = hit
+                    if ben == "Y":
+                        continue
+                    if any(b in SELF_VERBS or b in WH for b in bare[i + 1:j] if b not in ABILITY):
+                        continue
+                    strong = ben == "S" or need_i >= 0 and need_i < i
+                    # «المعلمه اللي تشرح غايبه»: الموصول وصف، ولا يصير طلباً إلا
+                    # بحاجة قبله أو دعوة للتواصل بعده («اللي يقدر يحل يكلمني»)
+                    if is_rel and not strong and not any(b in CONTACT for b in bare[j + 1:] + after):
+                        continue
+                    put(3 if strong else 2, i, j, "agent_service", ben == "S", stem)
+                    continue
+                # «احد عنده ملخص الماده؟»، «مين عنده خبره في SPSS؟»
+                if not is_rel and nx in ("عنده", "عندها", "معه", "معها") and i + 2 < n and (
+                    bare[i + 2] in MATERIAL or bare[i + 2] in self._providers or bare[i + 2] == "خبره"
+                ):
+                    put(2, i, i + 2, "agent_has")
+                    continue
+                # «احد فاهم/شاطر بالاحصاء»، «مين يفهم في الشبكات»
+                for j in range(i + 1, min(n, i + 4)):
+                    if bare[j] in SKILLED:
+                        put(2, i, j, "agent_skilled")
+                        break
+                    if bare[j] in self._providers and (
+                        j == i + 1 or any(b in ABILITY or b in SEEK for b in bare[i + 1:j])
+                    ):
+                        put(2, i, j, "agent_provider")
+                        break
+            elif t in SEEK:
+                neg = i and bare[i - 1] in NEGATORS
+                for j in range(i + 1, min(n, i + 5)):
+                    if bare[j] in self._providers or (bare[j] in INDEF and not neg and j + 1 < n
+                                                      and t not in ("القي", "الاقي", "احصل")):
+                        put(2, i, j, "seek")
+                        break
+            else:
+                stem = self._imperative_to_self(t)
+                if stem and prev not in INDEF and prev not in REL and prev != "من" and not (nx in INDEF or nx.startswith("ال") and stem == "ساعد"):
+                    put(2, i, i, "imperative", True, stem)
+                    continue
+                v = self._verb(tk[i])
+                if v and v[0] == 3 and prev not in FOUND:
+                    ben = self._benefit(tk, i, v[2])
+                    # «تشرحين لي؟ / ممكن تساعدوني»: مخاطَب + مستفيد هو المتكلم
+                    if ben == "S" and t[:1] == "ت" and not prev.startswith("ال") and prev not in REL:
+                        # الجمع نداء للمجموعة؛ المفرد غالباً حديث مع شخص بعينه
+                        plural = "و" in t[len(v[1]) + 1:]
+                        put(2 if plural or need_i >= 0 else 1, i, i, "asked_you", True, v[1])
+
+        # حاجة + اسم مقدّم خدمة: «ابي مدرس فيزياء»، «اختي تحتاج معلمه»، «ابي خصوصي»
+        anchor = need_i
+        if anchor < 0 and kin_i >= 0:
+            anchor = next((k for k in range(kin_i + 1, min(n, kin_i + 6)) if bare[k] in NEED_THIRD), -1)
+            if anchor >= 0 and "ضعيف" in bare[anchor]:
+                put(1, kin_i, anchor, "kin_struggles")
+        if anchor >= 0:
+            for j in range(anchor + 1, min(n, anchor + 5)):
+                b = bare[j][1:] if bare[j][:1] == "ب" else bare[j]
+                if bare[j] in self._providers or b in self._providers:
+                    put(2, anchor, j, "need_provider")
+                    break
+                if bare[j] in HELP_NOUN or b in HELP_NOUN:
+                    put(1, anchor, j, "need_help")
+                    break
+                if bare[j] in MATERIAL and j + 1 < n and _noun(bare[j + 1]) in STUDY_UNIT:
+                    put(2, anchor, j + 1, "need_material", False, "حل")
+                    break
+        elif any(b in WISH for b in bare[:2]) and any(b.lstrip("ب") in self._providers for b in bare[1:4]):
+            j = next(k for k in range(1, 4) if bare[k].lstrip("ب") in self._providers)
+            put(2, 0, j, "need_provider")
+
+        if best is not None and best.strength >= 2:
+            return best
+
+        for i, t in enumerate(bare):
+            nx = bare[i + 1] if i + 1 < n else ""
+            if t in NEGATORS and nx in FAILED:
+                put(1, i, i + 1, "failed")
+            elif t in STRUGGLE and nx:
+                put(1, i, i, "failed")
+            elif t in LEARN:
+                v = self._verb(tk[i + 1]) if nx else None
+                if v and v[0] == 1:
+                    put(1, i, i + 1, "learn", False, v[1])
+            elif (t == "كم" and nx in PRICE_ASK) or t == "بكم":
+                # «كم سعر حل واجب؟» مشترٍ يسأل عن الخدمة نفسها
+                service = any(b.removeprefix("ال") in WORK_ITEM for b in bare[i + 1:i + 6]) or any(
+                    b in self._providers for b in bare[i + 1:i + 6])
+                put(2 if service else 1, i, i + (1 if t == "كم" else 0), "price_ask")
+        # «ممكن حل الواجب»، «لو سمحتوا ملخص الماده»
+        if any(b in POLITE for b in bare[:2]):
+            for j in range(1, min(n - 1, 4)):
+                if bare[j] in MATERIAL and _noun(bare[j + 1]) in STUDY_UNIT:
+                    put(2, 0, j + 1, "polite_material", False, "حل")
+                    break
+        # شظايا اسمية بلا فعل: «مدرس فيزياء ضروري»، «مساعده في الاحصاء»
+        if best is None and n <= 6:
+            if bare[0] in RESOURCE and (question or any(b in URGENT or b in INDEF for b in bare[1:])):
+                put(1, 0, 0, "fragment")
+            if bare[0] in HELP_NOUN and n >= 2 and (bare[1] == "في" or tk[1][:1] == "ب"):
+                put(1, 0, 0, "fragment")
+            elif bare[0] in self._providers and any(b in URGENT for b in bare):
+                put(2, 0, 0, "fragment")
+        return best
+
+    @staticmethod
+    def _need_negated(bare: List[str], i: int) -> bool:
+        """هل الحاجة التي تحكم الموضع i منفية؟ «ما عاد احتاج احد» نعم، «ما فهمت ابي احد» لا."""
+        for k in range(i - 1, max(-1, i - 4), -1):
+            if bare[k] in NEED_SELF:
+                before = bare[k - 1] if k else ""
+                return before in NEGATORS or (before == "عاد" and k > 1 and bare[k - 2] in NEGATORS)
+        return False
+
+    def _service_after(self, tk: List[str], start: int, window: int) -> Optional[Tuple[int, str, str]]:
+        """أول فعل خدمة لغير المتكلم خلال window كلمة: (الموضع، الجذع، المستفيد)."""
+        for j in range(start, min(len(tk), start + window)):
+            v = self._verb(tk[j])
+            if v is None or (v[1] == "حل" and j + 1 < len(tk) and tk[j + 1].startswith("محل")):
+                continue   # «تحل محلها» تعبير لا خدمة
+            if v[0] == 1:
+                return None
+            return j, v[1], self._benefit(tk, j, v[2])
+        return None
+
+    # ── العرض ────────────────────────────────────────────────────────────
+    def _clause_offer(self, tk: List[str], kin: bool) -> Tuple[int, str]:
+        n = len(tk)
+        bare = [_bare(t) for t in tk]
+        best, tag = 0, ""
+        for i, t in enumerate(bare):
+            prev = bare[i - 1] if i else ""
+            nx = bare[i + 1] if i + 1 < n else ""
+            # 1) فعل المتكلم: «احل لك»، «نسويه له»، «اسوي بحوث»
+            v = self._verb(tk[i])
+            if v and v[0] == 1:
+                ben = v[2]
+                if not ben and nx in _YOU_TOK:
+                    ben = "Y"
+                elif not ben and nx in _OTHER_TOK:
+                    ben = "O"
+                if ben == "Y" or (ben == "O" and prev not in GOVERNORS):
+                    return 2, "serves_you"
+                governed = prev in GOVERNORS or (i > 1 and bare[i - 2] in GOVERNORS and prev in GOVERNORS | INDEF)
+                if not governed and ben != "S" and v[1] not in _OWN_STUDY_STEMS and best < 1:
+                    best, tag = 1, "speaker_does"
+                    # «اسوي بحوث وتقارير» / «احل كويزات»: مفعول نكرة جمع ⇒ خدمة معروضة
+                    if nx.endswith("ات") and not nx.startswith("ال") or nx in ("بحوث", "تقارير", "مشاريع", "عروض"):
+                        best, tag = 2, "speaker_sells"
+            # «محتاج احد يحل عنك؟»: المنفّذ غير معيّن لكن المستفيد هو القارئ
+            if t in INDEF and prev not in NEGATORS:
+                k = self._service_after(tk, i + 1, 4)
+                if k is not None and k[2] == "Y":
+                    return 2, "serves_you"
+            # 2) حاجة المخاطَب: «تبون احد يحل لكم»، «تحتاج مساعده في واجبك؟»
+            if t in NEED_YOU_PL and prev not in NEGATORS:
+                return 2, "your_need"
+            if t in NEED_YOU_SG and prev not in NEGATORS and not kin and not any(
+                b in INDEF or b.startswith("ال") for b in bare[max(0, i - 3):i]
+            ):
+                return 2, "your_need"
+            # 3) حاجة جمهور: «اللي يبي»، «مين يحتاج»، «اي طالب محتاج»
+            if (t in NEED_THIRD or t in _THIRD_WISH) and i:
+                two = bare[max(0, i - 2):i]
+                open_group = (prev in REL or prev in INDEF or prev == "من" or prev in UNIVERSAL
+                              or two[0] in UNIVERSAL)
+                if t in _THIRD_WISH:
+                    open_group = prev in REL
+                if open_group and not any(b in NEED_SELF or _kin(b) for b in bare[max(0, i - 3):i]):
+                    k = self._service_after(tk, i + 1, 3)
+                    if not (k is not None and k[2] == "S"):
+                        return 2, "their_need"
+            # 4) «من عنده واجب يراسلني»، «اي طالب عنده بحث»
+            if t in ("عنده", "عندها", "عندهم") and i and _noun(nx) in WORK_ITEM:
+                if (prev in REL or prev == "من" or prev in INDEF or prev in UNIVERSAL) and any(
+                    b in CONTACT or b in NEED_THIRD for b in bare[i + 2:]
+                ):
+                    return 2, "their_need"
+            # 5) إحالة: «انصحكم بمدرس»، «هذا رقمه»
+            if t in REFERRAL and (t[:4] in ("انصح",) or prev in ("هذا", "يبي", "هذي")):
+                return 2, "referral"
+            # 6) «انا موجود / احنا جاهزين»
+            if t in READY and prev in _SPEAKER and best < 1:
+                best, tag = 1, "ready"
+            if t in ("حياكم", "ابشروا", "ابشر") and any(b in CONTACT for b in bare) and best < 2:
+                best, tag = 2, "welcome"
+        return best, tag
+
+
+__all__ = ["Frame", "RequestFrameAnalyzer"]

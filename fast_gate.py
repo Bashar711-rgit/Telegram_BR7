@@ -30,6 +30,8 @@ fast_gate.py — البوابة السريعة للفلترة (v16.0.0)
      الشجرة أو fuzzy (L1797-1808). أي نص تجد الأتمتة فيه إصابة
      مضمون دخوله التحليل الكامل؛ وأي نص صفري الإصابات لا يمكن أن
      يقبله المحرك (فحص rescue-fuzzy احتياطي قبل أي رفض).
+     v20.0.0: المدخل الخامس هو إطار الطلب (request_frame)؛ لا كلمات له
+     تُحصد، فتسأل البوابة flt.frame_requests(cleaned) قبل الرفض.
      مسارات التجاوز (allowlist/rule_allow) تُحسب في monitors.py بعد
      التحليل بشكل مستقل عن نتيجة الفلتر — لا تتأثر إطلاقاً.
 
@@ -205,6 +207,7 @@ class FastGate:
         self.fast_rejected = 0
         self.hit_passed = 0
         self.rescued_fuzzy = 0
+        self.rescued_frame = 0
         self.rejected_saved_ms = 0.0
         self.errors = 0
         self.build_count = 0
@@ -403,6 +406,14 @@ class FastGate:
                             return "analyze", meta
                     except Exception:
                         pass
+            # ── v20.0.0: مدخل الإطار — المحرك يقبل عبارة طلب مكتملة البنية بلا كلمة
+            # من القوائم («اللي يعرف يسوي بوربوينت يكلمني»)، فتسأله البوابة المحلل
+            # نفسه (≈20µs) بدل قائمة كلمات عامة كانت ستمرر أغلب الرسائل.
+            wants = getattr(flt, "frame_requests", None)
+            if wants is not None and wants(cleaned):
+                self.rescued_frame += 1
+                meta["reason"] = "rescue_frame"
+                return "analyze", meta
             # ══ الرفض الفوري — مكافئ لـno_keyword تماماً ══
             self.fast_rejected += 1
             self.rejected_saved_ms += scan_ms  # مسح البوابة نفسه (المقارنة عند القياس)
@@ -427,6 +438,7 @@ class FastGate:
             "fast_rejected": self.fast_rejected,
             "hit_passed": self.hit_passed,
             "rescued_fuzzy": self.rescued_fuzzy,
+            "rescued_frame": self.rescued_frame,
             "rebuilds": self.build_count,
             "build_ms": self.build_ms,
             "errors": self.errors,

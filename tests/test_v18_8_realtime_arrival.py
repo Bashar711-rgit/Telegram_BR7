@@ -497,5 +497,5 @@ def test_v177_flag_absent_when_username_already_valid(monkeypatch):
 def test_versions_unified_18_8_0():
     from config import BOT_VERSION
     from dashboard import DASHBOARD_VERSION
-    assert BOT_VERSION == "19.9.0"
-    assert DASHBOARD_VERSION == "19.9.0"
+    assert BOT_VERSION == "20.0.0"
+    assert DASHBOARD_VERSION == "20.0.0"
