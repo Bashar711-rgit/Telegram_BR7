@@ -234,5 +234,5 @@ def test_error_message_arabic_for_api_creds_invalid():
 def test_versions_unified_18_9_0():
     from config import BOT_VERSION
     from dashboard import DASHBOARD_VERSION
-    assert BOT_VERSION == "20.2.0"
-    assert DASHBOARD_VERSION == "20.2.0"
+    assert BOT_VERSION == "20.2.1"
+    assert DASHBOARD_VERSION == "20.2.1"

@@ -3827,6 +3827,20 @@ class EnhancedTelegramBot:
                 f"ActivityWatchdog start skipped: {type(_act_err).__name__}: {_act_err}"
             )
 
+        # v19.9.0: بناء كاشف اللغة المضغوط قبل التجميد — كان langdetect يُحمَّل
+        # كسولاً مع أول رسالة مختلطة (+64.6MB RSS و~300ms CPU للبناء مقاسة محلياً،
+        # بعد gc.freeze فتتتبع GC قوائمه الـ87.6 ألفاً في كل دورة كاملة).
+        # الآن ≈19MB، يُبنى في خيط (لا يحجب الحلقة)، ثم يُجمَّد مع أجسام الإقلاع.
+        try:
+            import lang_compact as _lc
+            if _lc.enabled() and await asyncio.to_thread(_lc.init_factory):
+                logger.info(f"lang_compact ready before gc.freeze: {_lc.stats()}")
+        except Exception as _lc_err:
+            logger.debug(f"lang_compact warm skipped: {type(_lc_err).__name__}: {_lc_err}")
+
+        # ⚠️ v20.2.1: لا await من هنا حتى نهاية initialize. الحلقات أدناه تدور ما
+        # دام is_running، وrun() يرفعه بعد العودة من هنا. أي await يسلّم الحلقة لها
+        # وهي False فتخرج كلها فوراً (v20.2.0 على الإنتاج: التقاط بلا معالجة).
         # Background Tasks (M-05/M-16: all tracked uniformly)
         self._consumer_task = self._track_task(self._consumer_loop(), "consumer")
         # v15.5.0: متحكم تخفيف الحمل — fuzzy/resolver تخفيض تلقائي عند تشبع الطابور
@@ -3888,16 +3902,6 @@ class EnhancedTelegramBot:
         # إلى جيل دائم لا يُمس دورة GC أصلاً — أقل scan لكل دورة GC لاحقة
         # (CPU أقل + churn أقل). بلا أي تأثير وظيفي — الأجسام المجمّدة
         # تبقى قابلة للاستخدام طبيعياً (الجديد فقط لا يدخل الجيل المجمد).
-        # v19.9.0: بناء كاشف اللغة المضغوط قبل التجميد — كان langdetect يُحمَّل
-        # كسولاً مع أول رسالة مختلطة (+64.6MB RSS و~300ms CPU للبناء مقاسة محلياً،
-        # بعد gc.freeze فتتتبع GC قوائمه الـ87.6 ألفاً في كل دورة كاملة).
-        # الآن ≈19MB، يُبنى في خيط (لا يحجب الحلقة)، ثم يُجمَّد مع أجسام الإقلاع.
-        try:
-            import lang_compact as _lc
-            if _lc.enabled() and await asyncio.to_thread(_lc.init_factory):
-                logger.info(f"lang_compact ready before gc.freeze: {_lc.stats()}")
-        except Exception as _lc_err:
-            logger.debug(f"lang_compact warm skipped: {type(_lc_err).__name__}: {_lc_err}")
         try:
             gc.collect()
             gc.freeze()

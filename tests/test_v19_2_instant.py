@@ -300,7 +300,7 @@ def test_lat_mark_first_wins():
 
 def test_version_19_2():
     from config import BOT_VERSION, CFG
-    assert BOT_VERSION in ("19.2.0", "19.3.0", "19.4.0", "19.9.0", "20.0.0", "20.1.0", "20.2.0")
+    assert BOT_VERSION in ("19.2.0", "19.3.0", "19.4.0", "19.9.0", "20.0.0", "20.1.0", "20.2.0", "20.2.1")
     assert CFG.FAST_LANE_ENABLED is False  # حتى نقل DB
     assert CFG.FAST_LANE_MAX_BACKLOG >= 0
     assert CFG.INSTANT_LABEL_SYNC is True
