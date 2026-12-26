@@ -237,3 +237,82 @@ def test_reload_rebuilds_analyzer(flt):
     before = flt._frames
     flt.reload_keywords()
     assert flt._frames is not before and flt._frames._stems == before._stems
+
+
+# ═══════════════════════ v20.1.0 ═══════════════════════
+def test_constants_are_in_normalized_form(flt):
+    """كلمة لا تخرج من التطبيع بصيغتها لا تُطابَق أبداً («اسئله» تصير «اسيله»)."""
+    import request_frame as RF
+    dead = {
+        (name, w) for name, words in vars(RF).items()
+        if isinstance(words, frozenset) and name != "_PUNCT"
+        for w in words if flt._clean(w)[0] != w
+    }
+    assert not dead
+
+
+@pytest.mark.parametrize("raw,clean", [
+    ("اااابي", "ابي"), ("ضروووري", "ضروري"), ("رياضياات", "رياضيات"), ("بهالواجب", "بالواجب"),
+    ("لهالماده", "للماده"), ("تعيين", "تعيين"), ("الله", "الله"), ("ممكن", "ممكن"),
+])
+def test_noisy_spelling_is_normalized(flt, raw, clean):
+    assert flt._clean(raw)[0] == clean
+
+
+@pytest.mark.parametrize("text,role", [
+    ("مافهمت الدرس", "request"), ("مابي احد يحل بحثي", ""),       # النافي الملتصق
+    ("امي معلمه وتساعدني بالواجب", ""),                           # هي، لا أنتِ
+    ("احد زملائي يشرح افضل من الدكتور", ""),                      # واحد من معلومين
+    ("احد يعطي دروس تقويه احياء", "request"),
+    ("في ناس تدفع لاحد يسوي مشروعها", "chatter"),                 # عمل لغائب
+    ("اللي مزنوق بمشروع يراسلني", "offer"),
+    ("احتاج دكتور اسنان", "other"),
+    ("وين احصل قهوه مختصه", "info"),                              # رأس الاسم قهوه
+    ("احد يشرح لي وش صار بالمباراه", ""),
+    ("شنو احسن مدرس كيمياء عندكم؟", "request"),
+    ("محد يعرف يحل هالمسأله؟", "request"),
+    ("ما عرفنا متى الاختبار", ""),                               # معلومة لا عجز دراسي
+])
+def test_roles_v20_1(flt, text, role):
+    assert _frame(flt, text).role == role
+
+
+@pytest.mark.parametrize("text", [
+    "ااابي احد يحل الواجب", "ممكن احد يساعدني بهالواجب",
+    "urgent ابي احد يسوي assignment",                             # العربية تحمل الطلب
+    "احد يحل فيزيا؟ ابي احد يشرحها",                               # همزة ساقطة
+    "عندنا عزيمه اليوم وباقي علي التقرير، احد يكمله عني؟",          # الضمير يعود على عمل سابق
+    "ما فهمت الفرق بين المتوسط والوسيط احد يوضح لي",
+    "صورت الاسئلة بالقروب، احد يحلها؟",
+    "ابغى بحث جاهز بسعر رمزي", "احد يشتغل على spss هنا؟",
+])
+def test_requests_accepted_v20_1(flt, gate, text):
+    r = _run(flt, text)
+    assert r["decision"] == "accept", (text, r["confidence"], r["reasons"])
+    assert gate.evaluate(text)[0] == "analyze"
+
+
+@pytest.mark.parametrize("text", [
+    "ابي احد يصلح لابتوبي",           # «لاب» داخل كلمة أخرى ليست موضوعاً
+    "ابغى مصمم ديكور لغرفتي", "احتاج دكتور اسنان شاطر بالرياض",
+    "احد زملائي يشرح افضل من الدكتور", "امي معلمه وتساعدني بالواجب",
+    "في ناس تدفع لاحد يسوي مشروعها وهذا غلط", "وين احصل قهوه مختصه",
+    "احد يشرح لي وش صار بالمباراه امس", "اللي مزنوق بمشروع يراسلني",
+    "بحث جاهز بسعر رمزي للتواصل واتساب", "حياكم خاص للبحوث",
+])
+def test_not_accepted_v20_1(flt, text):
+    assert _run(flt, text)["decision"] != "accept"
+
+
+def test_academic_struggle_is_never_dropped(flt):
+    r = _run(flt, "مو قادر استوعب درس الكسور")
+    assert r["decision"] == "review" and not r["valid"]
+
+
+def test_fully_english_policy_unchanged(flt):
+    assert _run(flt, "need help in statistics project")["decision"] == "ignore"
+
+
+def test_gate_scan_limit_uses_raw_length(gate):
+    """التنظيف يقلّص الحرف المكرر؛ النص الضخم يبقى خارج مسح البوابة."""
+    assert gate.evaluate("ا" * 20000)[0] == "analyze"

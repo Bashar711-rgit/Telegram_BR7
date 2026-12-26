@@ -100,20 +100,8 @@ async def test_capture_analysis_reused_only_for_same_text(v2):
 
 # ── كاش الذاكرة في قاعدة البيانات ─────────────────────────────────────────
 
-@pytest.fixture
-async def db(tmp_path, monkeypatch):
-    monkeypatch.setenv("DB_TYPE", "sqlite")
-    import database
-    d = database.EnhancedDatabase.__new__(database.EnhancedDatabase)
-    database.EnhancedDatabase.__init__(d)
-    d.db_type = "sqlite"
-    d.db_path = str(tmp_path / "cp.db")
-    assert await d.connect()
-    yield d
-    try:
-        await d.close()
-    except Exception:
-        pass
+# db: مُثبِّت conftest — قاعدة جديدة لكل اختبار تُحذف بعده. النسخة المحلية السابقة كانت
+# تضبط d.db_path الذي لا يقرؤه أحد، فتترك مصادر في الملف المشترك تُسقط اختبارات لاحقة.
 
 
 def _count_db(d):

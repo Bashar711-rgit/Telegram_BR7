@@ -145,6 +145,15 @@ _SENTINEL_CHARS: Final[frozenset] = frozenset(
 _MAX_CLITIC_LEN: Final[int] = 3
 
 _AR_REPEAT_4PLUS: Final = re.compile(r"([\u0621-\u064A])\1{3,}")
+# v20.1.0: التمطيط («محتاااج»، «تكفووون») يُرد إلى أصل الكلمة. «ه» مستثناة (ههه ضحك
+# وموجودة في قوائم التجاهل)، و«ل» إلى حرفين («الله»)، و«م» أول الكلمة («ممكن»).
+_AR_FINAL_HAMZA: Final = re.compile(r"اء(?!\w)")
+_AR_ELONGATED: Final = re.compile(
+    r"(?<!\w)م{3,}|ل{3,}|([\u0621-\u0643\u0645\u0646\u0648-\u064A])\1{2,}"
+    r"|(ا)ا|(ي)ي(?!\w)"   # حرفان يكفيان هنا: «رياضياات»، «ابيي» — بخلاف «تعيين»
+)
+# «بهالواجب» = «بالواجب»: اسم الإشارة بعد حرف جر/عطف
+_AR_HAL: Final = re.compile(r"(?<!\w)([وف]?)([بلك]?)هال(?=[\u0621-\u064A]{3})")
 _AR_DIGIT_MAP: Final = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
 
 
@@ -1131,6 +1140,14 @@ class EnhancedFilter:
                 self._academic_weights.setdefault(term, 1.0)
                 self._academic_objects_all.add(term)
 
+        if _request_frame_enabled():
+            # العامية تُسقط همزة آخر الاسم («فيزيا»، «كيميا»): صيغة مشتقة لا كلمة جديدة
+            for term, weight in list(self._academic_weights.items()):
+                short = _AR_FINAL_HAMZA.sub("ا", term)
+                if short != term and len(short) >= 4:
+                    self._academic_weights.setdefault(short, weight)
+                    self._academic_objects_all.add(short)
+
         self._expert_words: Set[str] = {"خبير", "متخصص", "مختص", "فاهم", "شاطر", "محترف"}
         roles = university_data.get("university_roles", [])
         if isinstance(roles, list):
@@ -1341,13 +1358,18 @@ class EnhancedFilter:
             return trie.search_valid(text, first_only=True)
         out = []
         for hit in trie.search_valid(text):
-            word, _w, pos = hit
-            i = end = pos + len(word)
-            while i < len(text) and "\u0621" <= text[i] <= "\u064a":
-                i += 1
-            if i == end or (len(word) > 2 and text[end:i] in self._WORD_SUFFIXES):
+            if self._ends_word(text, hit[2] + len(hit[0]), len(hit[0]) > 2):
                 out.append(hit)
         return out
+
+    def _ends_word(self, text: str, end: int, suffix_ok: bool = True) -> bool:
+        """هل تنتهي الكلمة عند end، أو بلاحقة ضمير/جمع؟ (مع تكرار الحرف الأخير: «بحثث»)"""
+        while end < len(text) and text[end] == text[end - 1]:
+            end += 1
+        i = end
+        while i < len(text) and "\u0621" <= text[i] <= "\u064a":
+            i += 1
+        return i == end or (suffix_ok and text[end:i] in self._WORD_SUFFIXES)
 
     @staticmethod
     def _search_best(
@@ -1374,6 +1396,9 @@ class EnhancedFilter:
         candidates = []
         seen: Set[str] = set()
         for word, _w, pos in self._context_trie.search_valid(text):
+            # جذع قصير داخل كلمة أخرى: «لاب» في «لابتوبي»، «طب» في «طبخ»
+            if self._frame_on and len(word) <= 3 and not self._ends_word(text, pos + len(word)):
+                continue
             if word in seen:
                 continue
             seen.add(word)
@@ -1489,12 +1514,24 @@ class EnhancedFilter:
         except re.error:
             return capped
 
+    @staticmethod
+    def _demonstrative(m: "re.Match") -> str:
+        conj, prep = m.group(1), m.group(2)
+        if not conj and not prep:
+            return m.group(0)          # «هالواجب» وحدها يعرفها _PREFIX_CLITICS
+        return conj + ("لل" if prep == "ل" else prep + "ال")
+
     def _clean(self, text: str) -> Tuple[str, str]:
         """Returns (cleaned_for_matching, original_preserved)."""
         original = text
         cleaned = WS_PATTERN.sub(" ", text).strip()
         cleaned = cleaned.lower()
         cleaned = self._normalize_arabic(cleaned)
+        if self._frame_on:
+            cleaned = _AR_ELONGATED.sub(
+                lambda m: m.group(1) or m.group(2) or m.group(3) or m.group(0)[:2], cleaned)
+            if "هال" in cleaned:
+                cleaned = _AR_HAL.sub(self._demonstrative, cleaned)
         if _AR_REPEAT_4PLUS.search(cleaned):
             cleaned = _AR_REPEAT_4PLUS.sub(r"\1\1\1", cleaned)
         cleaned = cleaned.translate(_AR_DIGIT_MAP)
@@ -1958,7 +1995,7 @@ class EnhancedFilter:
     _LOCATIVE_FACTOR: Final[float] = 0.3
 
     # v20.0.0 — دمج إطار الطلب (request_frame) في الدرجات
-    _FRAME_INTENT_WEIGHT: Final[Dict[int, float]] = {2: 0.85, 3: 0.95}
+    _FRAME_INTENT_WEIGHT: Final[Dict[int, float]] = {1: 0.3, 2: 0.85, 3: 0.95}
     _IMPLIED_OBJECT_WEIGHT: Final[float] = 0.7
     _NON_REQUEST_ROLES: Final = frozenset({"self", "info", "chatter", "other"})
 
@@ -1973,7 +2010,7 @@ class EnhancedFilter:
 
     def _frame_has_object(self, frame: Frame, cleaned: str) -> bool:
         """هل للطلب موضوع دراسي؟ اسم أكاديمي، أو مقدّم خدمة، أو فعل أكاديمي بطبيعته."""
-        if frame.names_provider or (frame.inherent and frame.strength >= 2):
+        if frame.names_provider or frame.study or frame.explicit or (frame.inherent and frame.strength >= 2):
             return True
         return self._search_first_valid(self._context_trie, cleaned) is not None
 
@@ -1983,6 +2020,23 @@ class EnhancedFilter:
             return False
         frame = self._frames.analyze(cleaned)
         return frame.role == "request" and self._frame_has_object(frame, cleaned)
+
+    def _asks_in_arabic(self, cleaned: str) -> bool:
+        """«urgent ابي احد يسوي assignment»: الطلب عربي والمصطلح إنجليزي. مرشح اللغة
+        يعدّ الحروف فيرفضها؛ الإطار العربي المكتمل دليل أقوى من نسبة الحروف.
+        الرسائل الإنجليزية بالكامل لا إطار فيها فتبقى سياستها كما هي."""
+        if not self._frame_on:
+            return False
+        frame = self._frames.analyze(cleaned)
+        return frame.role == "request" and frame.strength >= 2
+
+    @staticmethod
+    def _covers_message(hits: List[Tuple[str, float, int]], text: str) -> bool:
+        """هل كلمات المجاملة/الرد هي الرسالة نفسها، أم كلمة عابرة داخلها؟
+        «تسلم الله يعطيك العافيه» نعم؛ «مافهمت ولا كلمه من الشرح» لا."""
+        words = {i for w, _x, pos in hits
+                 for i in range(text.count(" ", 0, pos), text.count(" ", 0, pos + len(w)) + 1)}
+        return 2 * len(words) >= text.count(" ") + 1
 
     def _request_outside_topic(self, frame: Frame, masked: str, cleaned: str) -> bool:
         """v20.0.0: كلمة موضوع غير دراسي (سكن/حفله/سياره) لا تُسقط رسالة فيها طلب
@@ -2069,7 +2123,7 @@ class EnhancedFilter:
                 self._stats["processed"] += 1
 
             is_arabic, arabic_ratio = self._is_arabic(cleaned)
-            if CFG.LANGUAGE_FILTER and not is_arabic:
+            if CFG.LANGUAGE_FILTER and not is_arabic and not self._asks_in_arabic(cleaned):
                 return self._result("ignore", 0.0, ["non_arabic"], original_text=original_text)
 
             spam_score = await self._spam_score(cleaned)
@@ -2266,8 +2320,8 @@ class EnhancedFilter:
             keyword = frame.trigger
             intent_pos = frame.pos
             is_implicit = True
-            # بلا وزن نية هنا: الدليل الناقص (strength 1) يُدخل الرسالة للتقييم ولا
-            # يرفعها وحده، والمكتمل يأخذ _FRAME_INTENT_WEIGHT في المسار الكامل
+            # الدليل الناقص (strength 1) وزنه خفيف: يُدخل الرسالة للتقييم والموضوع يحسم
+            intent_weight = self._FRAME_INTENT_WEIGHT[frame.strength]
         if keyword and frame.role in ("self", "info") and frame.strength >= 2:
             # «ابي اشتري جوال» / «احد يعرف متى الاختبار»: كلمة طلب بلا طلب خدمة
             return (
@@ -2283,7 +2337,8 @@ class EnhancedFilter:
         if not keyword:
             result = FilterResult()
             result.original_text = original
-            if self._search_whole_word(self._ignore_trie, _ign_text):
+            _chat = self._search_whole_word(self._ignore_trie, _ign_text)
+            if _chat and (not self._frame_on or self._covers_message(_chat, _ign_text)):
                 result.valid = False
                 result.reason = "ignore_pattern"
                 return (
@@ -2355,13 +2410,18 @@ class EnhancedFilter:
             academic_weight *= self._LOCATIVE_FACTOR
 
         is_negated, neg_score, neg_reasons = self._detect_negation(cleaned, intent_pos)
-        if is_negated and neg_score > 0.7 and asks and frame.survives_negation and not (
-            neg_reasons[0].startswith("resolution_phrase")
+        # «لقيت مدرس للفيزياء بس ابي مدرس كيمياء»: طلب جديد مكتمل في بند لاحق
+        new_request = asks and frame.strength >= 2 and frame.survives_negation and frame.later_clause
+        if is_negated and new_request and neg_reasons[0].startswith("resolution_phrase_with_new_request"):
+            neg_score = 0.0
+        if is_negated and asks and (frame.stuck or frame.strength >= 2 and frame.survives_negation) and not (
+            neg_reasons[0].startswith(("resolution_phrase", "post_clause_with_new_request"))
         ):
             # «ما ابي مكاتب، ابي طالبه تشرح لي»: النفي يخص الحاجة الأولى لا الطلب
             neg_reasons = [f"negation_scoped: {neg_reasons[0]}"]
+            if neg_score > 0.7:
+                intent_pos = frame.pos
             is_negated, neg_score = False, 0.0
-            intent_pos = frame.pos
         if is_negated and neg_score > 0.7:
             return (
                 self._convert_result(
@@ -2379,10 +2439,16 @@ class EnhancedFilter:
             # وسيلة رد الطالب؛ العرض يظهر في الفاعل والمستفيد وقد خلا منهما الإطار
             offer_score = 0
         ad_score, ad_reasons = self._detect_advertisement(cleaned, offer_score=offer_score)
-        if asks and frame.strength >= 2 and ad_score <= 0.3 and all(
-            r.startswith(("medium_ad_signal", "cta_signal")) for r in ad_reasons
-        ):
-            ad_score = 0.0  # «ابي مدرس بسعر مناسب»: ميزانية الطالب لا سعر معلن
+        # «ابي مدرس بسعر مناسب» / «ابغى بحث بسعر رمزي»: ميزانية الطالب لا سعر معلن
+        budget = asks and frame.strength >= 2 and all(
+            r.startswith(("medium_ad_signal", "cta_signal")) or
+            (frame.need and r.startswith(("hard_ad_signal: بسعر", "hard_ad_signal: سعر"))) or
+            # «ابغى بحث جاهز»: العبارة نفسها مفعول الحاجة
+            (frame.tags[0] == "need_work" and r.startswith(f"hard_ad_signal: {frame.trigger}"))
+            for r in ad_reasons
+        )
+        if budget and ad_score <= 0.6:
+            ad_score = 0.0
         if ad_score > 0.6:
             return (
                 self._convert_result(
@@ -2396,7 +2462,7 @@ class EnhancedFilter:
         result = FilterResult()
         result.original_text = original
 
-        if self._is_blocked(cleaned, result, ad_score):
+        if self._is_blocked(cleaned, result, ad_score) and not budget:
             return (
                 self._convert_result(result, is_arabic, arabic_ratio, ad_score, start),
                 self._mark_rejected(stats_inc),
@@ -2405,19 +2471,19 @@ class EnhancedFilter:
 
         intent_end = (intent_pos or 0) + len(keyword or "")
         implied_object = False
+        if asks and not academic_word and (
+            frame.names_provider or frame.study or frame.explicit
+            or (frame.inherent and frame.strength >= 3)
+        ):
+            # «احد يشرح لي؟» / «ابي معلمه لولدي»: الإطار نفسه يحمل الموضوع
+            academic_weight = self._IMPLIED_OBJECT_WEIGHT
+            implied_object = True
         if asks and frame.strength >= 2:
             # الإطار المكتمل (منفّذ + فعل خدمة + مستفيد) دليل نية أقوى من كلمة مفردة،
             # والقرب يُقاس من نهاية الإطار لا من أول كلمة نية في الرسالة
             intent_weight = max(intent_weight, self._FRAME_INTENT_WEIGHT[frame.strength])
             if intent_pos is None or frame.pos >= intent_pos:
                 intent_end = max(intent_end, frame.end)
-            if not academic_word and (
-                frame.names_provider or frame.tags[0] in ("need_material", "polite_material")
-                or (frame.inherent and frame.strength >= 3)
-            ):
-                # «احد يشرح لي؟» / «ابي معلمه لولدي»: الإطار نفسه يحمل الموضوع
-                academic_weight = self._IMPLIED_OBJECT_WEIGHT
-                implied_object = True
 
         score = CFG.SCORE_DIRECT_MATCH if intent_word else 0
         context_boost = min(len(context_matches) * 5, CFG.SCORE_CONTEXT_MAX)
@@ -2592,15 +2658,21 @@ class EnhancedFilter:
             result.confidence = max(result.confidence, 0.42)
             result.decision = "review"
             result.reasons.append("f04: short_request_floor")
+        if result.decision == "ignore" and asks and frame.stuck and offer_score == 0 and (
+            academic_word or frame.study
+        ):
+            # «مو قادر استوعب درس الكسور»: عجز دراسي صريح لا يُهمل، ولا يكفي وحده للقبول
+            result.confidence = max(result.confidence, 0.42)
+            result.decision = "review"
+            result.reasons.append("stuck_review_floor")
         if (
             result.decision == "accept"
             and academic_word in getattr(self, "_expert_words", set())
             and not (self._academic_weights.get(academic_word, 0.0) >= 0.75)
+            and not (asks and frame.serves)   # «نبي احد يشرح لنا المحاضره» خدمة لا بحث عن شخص
         ):
             result.decision = "review"
             result.reasons.append("capped: expert_only_context")
-        # «لقيت مدرس للفيزياء بس ابي مدرس كيمياء»: طلب جديد مكتمل في بند لاحق
-        new_request = asks and frame.strength >= 2 and frame.survives_negation and frame.later_clause
         if result.decision == "accept" and not new_request and any(
             r.startswith(("resolution_phrase_with_new_request", "post_clause_with_new_request"))
             for r in result.reasons
@@ -2608,7 +2680,9 @@ class EnhancedFilter:
             result.decision = "review"
             result.reasons.append("capped: resolution_with_new_request")
 
-        if frame.role in self._NON_REQUEST_ROLES and not (frame.role == "other" and academic_word):
+        if frame.role in self._NON_REQUEST_ROLES and not (
+            frame.role == "other" and frame.strength < 2 and academic_word
+        ):
             # دليل غير قاطع على أنها ليست طلباً ⇒ تخفيض درجة واحدة لا حذف
             if result.decision != "ignore":
                 result.decision = "review" if result.decision == "accept" else "ignore"

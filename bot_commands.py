@@ -373,7 +373,7 @@ def _cfg(name: str, default: Any = None) -> Any:
 
 
 def _bot_version() -> str:
-    return str(_cfg("BOT_VERSION", "20.0.0"))  # v20.0.0: مواءمة الاحتياطي
+    return str(_cfg("BOT_VERSION", "20.1.0"))  # v20.1.0: مواءمة الاحتياطي
 
 
 def _monitors(ctx: CommandContext) -> List[Any]:

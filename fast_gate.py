@@ -381,7 +381,8 @@ class FastGate:
                 cleaned = _pair[0] if isinstance(_pair, tuple) else _pair
             except Exception:
                 cleaned = text
-            if not cleaned or len(cleaned) > _MAX_SCAN_CHARS:
+            # الطول الخام أيضاً: التنظيف قد يقلّص نصاً ضخماً من حرف مكرر
+            if not cleaned or max(len(cleaned), len(text)) > _MAX_SCAN_CHARS:
                 meta["reason"] = "empty_or_oversize"
                 self.checked += 1
                 return "analyze", meta
