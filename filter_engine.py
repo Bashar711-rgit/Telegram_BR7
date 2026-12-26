@@ -728,6 +728,9 @@ class EnhancedFilter:
         "emoji": EMOJI_PATTERN,
     }
 
+    # v20.2.0: فئة مستقلة بطلب المالك — ثلاثة شروط مجتمعة (انظر _is_critical)
+    CRITICAL_CLASS: Final = "critical_priority_requests"
+
     def __init__(self) -> None:
         self._stats: Dict[str, int] = {
             "processed": 0,
@@ -750,6 +753,7 @@ class EnhancedFilter:
             "keyword_reloads": 0,
             "feedback_events": 0,
             "anomalies_detected": 0,
+            self.CRITICAL_CLASS: 0,
         }
         self._stats_lock = asyncio.Lock()
         self._last_stats_reset = time.time()
@@ -2708,6 +2712,16 @@ class EnhancedFilter:
                             "capped: rescore_respects_resolution_ceiling"
                         )
 
+        if (
+            result.decision == "accept" and self._frame_on and not asks and not intent_word
+            and not help_match and implicit_match is not None
+            and implicit_match[0].startswith("عندي")
+        ):
+            # «عندي بحث بكره الله يعين»: وجود مهمة بلا طلب ولا عجز. القوة من اجتماع
+            # المهمة مع نية البحث عن منفّذ، لا من «عندي بحث» وحدها.
+            result.decision = "review"
+            result.reasons.append("capped: possession_only")
+
         # ═══ v14.9.0 (F-01): القاعدة الصارمة — عرض تجاري صريح يتجاوز الثقة ═══
         # تُطبّق بعد كل مسارات الرفع (review floor + clause_rescore) حتى لا
         # يعيد أي مسار رفع decision=accept لرسالة عرض تجاري (offer>=2).
@@ -2734,6 +2748,13 @@ class EnhancedFilter:
 
         result_dict = result.to_dict()
         result_dict["valid"] = result.valid
+        if result.valid and asks and frame.seeks_agent and (academic_word or implied_object) and (
+            offer_score == 0 and ad_score == 0.0 and not is_negated
+        ):
+            # منفّذ مطلوب + مهمة دراسية + لا أثر لمقدّم خدمة. «من يعرف شخص» أو
+            # «عندي بحث» وحدها لا تكفي. وسم وعدّاد فقط: لا يرفع قراراً ولا يتخطى فحصاً.
+            result_dict["request_class"] = self.CRITICAL_CLASS
+            stats_inc[self.CRITICAL_CLASS] = 1
         return result_dict, stats_inc, elapsed_ms, elapsed_ms
 
     # ── v10.0 Precision: clause re-scoring ────────────────────────────────

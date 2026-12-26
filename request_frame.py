@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-request_frame.py — v20.1.0: إطار الطلب («مَن يخدم مَن؟»).
+request_frame.py — v20.2.0: إطار الطلب («مَن يخدم مَن؟»).
 
 المشكلة التي يحلها
 ------------------
@@ -64,6 +64,8 @@ NEED_THIRD: Final = _s(
     "يبي يبغي يبغا يريد يحتاج يدور يبون يبغون يريدون يحتاجون يدورون محتاج محتاجه محتاجين "
     "تبي تبغي تحتاج تدور تريد بحاجه وده ودها ضعيف ضعيفه وضعيف وضعيفه ناقصه"
 )
+# المتكلم مزوّد: «نوفر لكم مختصين»، «لدينا مدرسين»
+_PROVIDES: Final = _s("نوفر اوفر نقدم لدينا يتوفر")
 _THIRD_WISH: Final = _s("حاب حابه حابين يرغب راغب")
 KIN: Final = _s(
     "اختي اخوي اخي اخواني خواتي ولدي بنتي عيالي اولادي بناتي ابني زوجتي زوجي امي ابوي خالي عمي "
@@ -110,9 +112,10 @@ GOVERNORS: Final = NEED_SELF | WISH | NEGATORS | _s(
     "يوم وانا خلوني خلونا ممكن مفروض المفروض عيزت اعجز نسيت تعبت طفشت كسلان اخلص متي وين وش ايش شنو شو"
 )
 LEARN: Final = _s("كيف شلون كيفيه")
+_HOW: Final = _s("كيف شلون وش ايش شنو شو")
 FAILED: Final = _s(
     "فهمت افهم فاهم فاهمه فاهمين عرفت اعرف عارف عارفه قدرت اقدر قادر قادره استطع استوعبت مستوعب ضبط ضبطت ضابط ضابطه لحقت "
-    "فهمنا نفهم عرفنا نعرف قدرنا نقدر استوعبنا لحقنا"
+    "فهمنا نفهم عرفنا نعرف قدرنا نقدر استوعبنا لحقنا راضي راضيه"
 )
 _COMPREHEND: Final = _s("فهمت افهم فاهم فاهمه فاهمين فهمنا نفهم استوعبت مستوعب استوعبنا")
 STRUGGLE: Final = _s("ضايع ضايعه تايه تايهه متوهق متورط متورطه طحت عجزت عيزت مزنوق محاصره واقف واقفه")
@@ -142,6 +145,11 @@ MATERIAL: Final = _s(
 STUDY_NOUN: Final[FrozenSet[str]] = (RESOURCE | STUDY_UNIT | WORK_ITEM) - _s(
     "حل حلول شرح شروحات مساعده فزعه مثال امثله"
 )
+# مهمة يحددها ما حولها: «عندي ملف» (بين يدي المتكلم)، «طلب جامعي / شغل جامعه»
+_OPEN_TASK: Final = _s("ملف ملفات")
+_VAGUE_TASK: Final = _s("طلب طلبات شغل عمل مهمه مهام")
+_CAMPUS: Final = _s("جامعي جامعيه جامعه دراسي دراسيه مدرسي مدرسيه")
+_ON_IT: Final = _s("عليه عليها عليهم فيه فيها فيهم")
 WH: Final = _s("متي وين اين كم هل ايش وش شنو شو ليش لماذا اي موعد اخر اذا ان انه")
 _WHEN_WHERE: Final = _s("متي وين اين كم هل")
 _ASK_WHICH: Final = _s("وش ايش شنو شو من مين منو")
@@ -172,6 +180,9 @@ CONTACT: Final = _s(
 _DOCTOR: Final = _s("دكتور دكتوره طبيب طبيبه")
 _MEDICAL: Final = _s("اسنان جلديه جلد عيون اطفال نساء عظام باطنيه باطني نفسي نفسيه تجميل بيطري تغذيه")
 _WELCOME: Final = _s("حياكم حياكن ابشروا ابشر ابشري")
+_AGENT_TAGS: Final = frozenset({
+    "agent_service", "agent_generic", "agent_skilled", "agent_provider", "need_provider", "need_solution", "seek",
+})
 _SERVICE_TAGS: Final = frozenset({"agent_service", "agent_generic", "imperative", "asked_you"})
 # خدمات توصيل/بيع/حمل: ليست خدمة دراسية وإن ذُكر كتاب أو مشروع
 _ERRANDS: Final = ("يوصل", "يشتري", "يبيع", "يجيب", "يشيل", "يودي", "يدفع", "يسلف", "يغسل", "ينقل", "يحجز")
@@ -231,7 +242,7 @@ _PUNCT: Final = frozenset("،؛,;.!؟?\n:")
 # «مافهمت/مابي/مادري» = «ما فهمت/ما ابي/ما ادري»: النافي الملتصق بأفعال العجز والحاجة
 _GLUED_NEG: Final[Dict[str, str]] = {
     "ما" + (w[1:] if w[0] == "ا" else w): w for w in FAILED | NEED_SELF | _s("لقيت حصلت ادري")
-}
+} | {"مدري": "ادري"}
 _CONTRAST: Final = _s("بس لكن لكنه لكنها")
 _POSSESS_YOU: Final = re.compile(
     r"^(?:ب|ل|في|وال|و)?(?:واجب|واجبات|بحث|بحوث|ابحاث|مشروع|مشاريع|تقرير|تقارير|رسالت|رسايل|اطروحت|"
@@ -253,6 +264,28 @@ def _noun(tok: str) -> str:
         if tok.startswith(pre) and len(tok) - len(pre) >= 2:
             return tok[len(pre):]
     return tok
+
+
+def _is_task(toks: List[str], k: int) -> bool:
+    """هل الكلمة k عمل/مادة دراسية، بنفسها أو بما يجاورها؟"""
+    t = _noun(toks[k])
+    if t in STUDY_NOUN:
+        return True
+    if t in _OPEN_TASK:
+        return k > 0 and toks[k - 1] == "عندي"
+    if t in _VAGUE_TASK and k + 1 < len(toks):
+        nx = toks[k + 1]
+        return (_noun(nx) if nx not in _CAMPUS else nx) in _CAMPUS
+    return False
+
+
+def _my_work(tok: str) -> bool:
+    """عمل المتكلم نفسه: «مشروعي»، «بحثنا»، «رسالتي»."""
+    for suf in ("ي", "نا"):
+        base = tok[: -len(suf)]
+        if tok.endswith(suf) and (base in WORK_ITEM or (base.endswith("ت") and base[:-1] + "ه" in WORK_ITEM)):
+            return True
+    return False
 
 
 def _kin(tok: str) -> bool:
@@ -280,6 +313,7 @@ class Frame:
     study: bool = False               # في الرسالة اسم عمل/مادة دراسية (واجب، ملخص، فصل)
     stuck: bool = False               # عجز («ما فهمت»، «كيف احل»): النافي دليل عليه لا ضده
     explicit: bool = False            # فعل لا يحتمل غير الدراسة («يترجم ملف»)
+    seeks_agent: bool = False         # يبحث عن منفّذ («ابي احد»، «من يعرف شخص»، «احتاج مختص»)
     serves: bool = False              # المطلوب فعل خدمة («يشرح لنا») لا شخص («دكتور»)
     tags: List[str] = field(default_factory=list)
 
@@ -383,7 +417,7 @@ class RequestFrameAnalyzer:
             verb = _GLUED_NEG.get(t) or (_GLUED_NEG.get(t[1:]) if t[0] in "وف" else None)
             if verb is not None:
                 toks += ["ما", verb]
-                poss += [m.start(), m.start() + t.index("ما") + 2]
+                poss += [m.start(), m.start() + t.index("م") + 1]
                 continue
             toks.append(t)
             poss.append(m.start())
@@ -431,7 +465,7 @@ class RequestFrameAnalyzer:
                     event = True
                 if bare in RESOURCE or b in RESOURCE:
                     resource = True
-                if bare in STUDY_NOUN:
+                if bare in STUDY_NOUN or _is_task(tk, i):
                     study = True
                 if bare in _DOCTOR and nx in _MEDICAL:
                     medical = True
@@ -463,6 +497,7 @@ class RequestFrameAnalyzer:
             best_req.stuck = best_req.tags[0] in ("failed", "learn")
             best_req.study = study or (best_req.stuck and material)   # «ما فهمنا طريقه الحل»
             best_req.serves = best_req.tags[0] in _SERVICE_TAGS
+            best_req.seeks_agent = best_req.strength >= 2 and best_req.tags[0] in _AGENT_TAGS
             best_req.survives_negation = (
                 best_req.self_benefit or best_req.strength >= 3
                 or best_req.tags[0].startswith("need_") or question
@@ -588,7 +623,7 @@ class RequestFrameAnalyzer:
                 # «ابي احد يكمل التقرير» — بلا قائمة أفعال، بالتركيب وحده
                 g = self._generic_service(
                     bare, i, need_i >= 0 and need_i < i or (kin and prev in NEED_THIRD),
-                    prior_study or any(_noun(b) in STUDY_NOUN for b in bare[:i]))
+                    prior_study or any(_is_task(bare, k) for k in range(i)))
                 if g is not None and not is_rel:
                     put(3, i, g, "agent_generic", True)
                     continue
@@ -651,6 +686,11 @@ class RequestFrameAnalyzer:
                 if bare[j] in self._providers or b in self._providers:
                     put(2, anchor, j, "need_provider")
                     break
+                if bare[j] == "حل" and bare[j - 1] in _OTHER_TOK and (
+                    prior_study or any(_is_task(bare, k) for k in range(anchor))
+                ):
+                    put(2, anchor, j, "need_solution", False, "حل")    # «عندي واجب وابي له حل»
+                    break
                 if bare[j] in HELP_NOUN or b in HELP_NOUN:
                     put(1, anchor, j, "need_help")
                     break
@@ -678,6 +718,12 @@ class RequestFrameAnalyzer:
             if t in NEGATORS and nx in FAILED:
                 if i + 2 >= n or bare[i + 2] not in _WHEN_WHERE:   # «ما عرفنا متى الاختبار»: معلومة
                     put(1, i, i + 1, "failed")
+            elif t in NEGATORS and i + 2 < n and (
+                nx in FOUND and _noun(bare[i + 2]) in MATERIAL                   # «ما لقيت حل»
+                or nx == "ادري" and i + 3 < n and bare[i + 2] in _HOW and (      # «مدري كيف ابدا»
+                    bare[i + 3] == "ابدا" or (self._verb(tk[i + 3]) or (0,))[0] == 1)
+            ):
+                put(1, i, i + 2, "failed")
             elif t in NEGATORS and nx == "عندي" and i + 2 < n and bare[i + 2] in _LACK:
                 put(1, i, i + 2, "failed")             # «ما عندي وقت اسوي العرض»
             elif t in STRUGGLE and nx and not (i and (bare[i - 1] in REL or bare[i - 1] in UNIVERSAL)):
@@ -725,9 +771,10 @@ class RequestFrameAnalyzer:
             if len(v) < 4 or v[0] != "ي" or v in _KNOWN or v.startswith(_ERRANDS):
                 return None
             tail = bare[j + 1:j + 6]
-            mine = needed or v.endswith(("لي", "لنا")) or any(t in _SELF_TOK for t in tail[:3])
+            own = any(_my_work(t) for t in tail[:3])
+            mine = needed or own or v.endswith(("لي", "لنا")) or any(t in _SELF_TOK for t in tail[:3])
             obj = any(_noun(t) in WORK_ITEM or _noun(t) in STUDY_UNIT or _noun(t) in MATERIAL for t in tail) or (
-                prior_study and v.endswith(("ه", "ها")))
+                own or prior_study and (v.endswith(("ه", "ها", "هم")) or tail[:1] and tail[0] in _ON_IT))
             return j if mine and obj else None
         return None
 
@@ -819,6 +866,13 @@ class RequestFrameAnalyzer:
                     b in CONTACT or b in NEED_THIRD for b in bare[i + 2:]
                 ):
                     return 2, "their_need"
+            if i <= 1 and prev not in NEED_SELF and prev not in NEGATORS:
+                served = bare[i + 1:i + 5]
+                if t in _PROVIDES and any(self._is_provider(b) or b in INDEF or b == "خدمات" for b in served):
+                    return 2, "provides"
+                # «اعرف شخص يحل واجبات ممتاز»: يدلّ على منفّذ ولا يبحث عنه
+                if t == "اعرف" and (nx in INDEF or nx in self._providers):
+                    return 2, "referral"
             # 5) إحالة: «انصحكم بمدرس»، «هذا رقمه»
             if t in REFERRAL and (t[:4] in ("انصح",) or prev in ("هذا", "يبي", "هذي")):
                 return 2, "referral"

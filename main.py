@@ -1947,6 +1947,9 @@ class EnhancedTelegramBot:
             },
             # ══ v15.6.0: البوابة السرعة + التقاط البوتات ══
             "fast_gate": _fast_gate_health_snapshot(),
+            # v20.2.0: طلبات اجتمع فيها البحث عن منفّذ + مهمة دراسية + لا أثر إعلان
+            "critical_priority_requests": int((getattr(
+                getattr(self, "filter", None), "_stats", None) or {}).get("critical_priority_requests", 0)),
             "capture_from_bots": bool(getattr(CFG, "CAPTURE_FROM_BOTS", True)),
             "bot_messages_captured": sum(
                 int(getattr(m, "_stats", {}).get("bot_messages_captured", 0) or 0)
