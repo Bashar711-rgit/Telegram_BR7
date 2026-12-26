@@ -90,7 +90,9 @@ from metrics import BoundedMetrics
 import latency_probe as _lp  # v19.6.0: قياس فقط
 import hotpath as _hp  # v19.6.0: مفتاح المسار الحرج
 from adaptive import AdaptiveWeights
-from request_frame import Frame, RequestFrameAnalyzer  # v20.0.0: مَن يخدم مَن
+from request_frame import (  # v20.0.0: مَن يخدم مَن
+    CAMPUS_LIFE, CAMPUS_PEOPLE, Frame, RequestFrameAnalyzer, _noun as _bare_noun, is_subject,
+)
 
 FILTER_ENGINE_VERSION: Final[str] = "14.5.1"
 
@@ -1995,6 +1997,7 @@ class EnhancedFilter:
         r"(?<!\w)(?:بحث|تقرير|مقال|مقاله|عرض|بوربوينت|بروجكت|مشروع|برزنتيشن|بوستر|ملخص|موضوع|تعبير)"
         r"(?: \w+){0,2} عن (?=\w)"
     )
+    _TIME_OF_RE: Final = re.compile(r"(?<!\w)(?:قبل|بعد|عقب|وقت|ايام|اثنا|خلال) (?:ال)?$")
     _INSTITUTION_WORDS: Final = frozenset({"جامعه", "الجامعه", "كليه", "الكليه", "مدرسه", "المدرسه", "معهد"})
     _LOCATIVE_FACTOR: Final[float] = 0.3
 
@@ -2012,6 +2015,11 @@ class EnhancedFilter:
         return self._LOCATIVE_RE.search(before) is not None or (
             word in self._INSTITUTION_WORDS and before.endswith(("لل", "لل ")))
 
+    def _study_term(self, word: str) -> bool:
+        # جذع قصير داخل كلمة أخرى («طب» في «طبي») لا يكفي
+        return any(len(hit) > 3 or hit == w for w in (word, _bare_noun(word))
+                   for hit, _w, _p in self._context_trie.search_valid(w))
+
     def _frame_has_object(self, frame: Frame, cleaned: str) -> bool:
         """هل للطلب موضوع دراسي؟ اسم أكاديمي، أو مقدّم خدمة، أو فعل أكاديمي بطبيعته."""
         if frame.names_provider or frame.study or frame.explicit or (frame.inherent and frame.strength >= 2):
@@ -2023,7 +2031,8 @@ class EnhancedFilter:
         if not self._frame_on:
             return False
         frame = self._frames.analyze(cleaned)
-        return frame.role == "request" and self._frame_has_object(frame, cleaned)
+        return frame.own_task is not None or (
+            frame.role == "request" and self._frame_has_object(frame, cleaned))
 
     def _asks_in_arabic(self, cleaned: str) -> bool:
         """«urgent ابي احد يسوي assignment»: الطلب عربي والمصطلح إنجليزي. مرشح اللغة
@@ -2049,12 +2058,17 @@ class EnhancedFilter:
         if frame.role not in ("", "request"):
             return False
         topics = [pos for _w, _x, pos in self._search_whole_word(self._ignore_strong_trie, masked)]
-        about = self._ABOUT_TOPIC_RE.search(masked) if frame.need else None
+        named = frame.need or frame.own_task is not None or frame.role == "request"
+        about = self._ABOUT_TOPIC_RE.search(masked) if named else None
         if about is not None and topics and min(topics) > about.start() and not (
             _NEG_PUNCT_BOUNDARY_RE.search(masked[about.start():max(topics)])
         ):
             return True   # «ابي بحث عن السيارات»: الكلمة موضوع البحث نفسه
-        if frame.role != "request" or frame.strength < 2:
+        if frame.role != "request":
+            # «احتاج دراسه جدوى لكوفي»: المطلوب نفسه دراسي والموضوع بعده
+            return frame.need and bool(topics) and self._need_is_study(cleaned) and (
+                self._frames.wanted(cleaned)[1] < min(topics))
+        if frame.strength < 2 and not frame.study_need:
             return False
         objects = [
             p for w, _w, p in self._search_all_valid(self._context_trie, cleaned)
@@ -2070,6 +2084,25 @@ class EnhancedFilter:
             if self._frames.needs_next(masked[:pos]):   # «… وابي سواق»: طلب آخر غير دراسي
                 return False
         return True
+
+    def _need_is_study(self, cleaned: str) -> bool:
+        """هل رأس المطلوب نفسه دراسي أو محتمل الدراسة؟ «ابي ملخص …» نعم، «ابي فستان تخرج» لا."""
+        head, pos, after = self._frames.wanted(cleaned)
+        # «نشره عن السكري»: ما يُطلب «عن» موضوع محتوى مكتوب، ولو كان اسمه غير معروف
+        return self._frames.may_be_study(head) or after == "عن" or any(
+            p <= pos + 2 and pos < p + len(w) and _bare_noun(w) not in CAMPUS_LIFE
+            for w, _w, p in self._search_all_valid(self._context_trie, cleaned))
+
+    def _off_study(self, frame: Frame, cleaned: str, academic: List[Tuple[str, float, int]], helped: bool) -> bool:
+        """المطلوب مسمّى وليس دراسياً: «ابغى قهوه»، «احد يعرف مشغل»، «ابي بشت تخرج»."""
+        if frame.study or helped:
+            return False
+        if not self._frames.wanted(cleaned)[0]:       # «يا بنات وش تلبسون بالعزيمه»
+            return not academic and not self._frames.names_nothing(cleaned)
+        if self._need_is_study(cleaned):
+            return False
+        # الاسم الدراسي مناسبة أو وقت لمطلوب آخر: «فستان تخرج»، «قهوه قبل المحاضره»
+        return all(_bare_noun(w) in CAMPUS_LIFE or self._TIME_OF_RE.search(cleaned[:p]) for w, _w, p in academic)
 
     async def analyze(self, text: str) -> Dict[str, Any]:
         start = time.perf_counter()
@@ -2318,6 +2351,9 @@ class EnhancedFilter:
         ) or (
             implicit_match[0] if implicit_match else None
         )
+        own_task = frame.own_task
+        if own_task is not None and not keyword:
+            keyword, intent_pos, is_implicit, intent_weight = frame.trigger, frame.pos, True, 0.7
         if asks and not keyword and self._frame_has_object(frame, cleaned):
             # عبارة طلب كاملة البنية لا تغطيها قوائم العبارات: «اللي يعرف يسوي
             # بوربوينت يكلمني»، «رشحوا لي مدرسه»، «كم سعر حل واجب»
@@ -2326,7 +2362,7 @@ class EnhancedFilter:
             is_implicit = True
             # الدليل الناقص (strength 1) وزنه خفيف: يُدخل الرسالة للتقييم والموضوع يحسم
             intent_weight = self._FRAME_INTENT_WEIGHT[frame.strength]
-        if keyword and frame.role in ("self", "info") and frame.strength >= 2:
+        if keyword and frame.role in ("self", "info", "chatter") and frame.strength >= 2:
             # «ابي اشتري جوال» / «احد يعرف متى الاختبار»: كلمة طلب بلا طلب خدمة
             return (
                 self._convert_result(
@@ -2669,7 +2705,18 @@ class EnhancedFilter:
             result.confidence = max(result.confidence, 0.42)
             result.decision = "review"
             result.reasons.append("stuck_review_floor")
+        clean_need = offer_score == 0 and ad_score == 0.0 and not is_negated
         if (
+            result.decision != "accept" and asks and frame.study_need and clean_need
+            and (frame.study or academic_word
+                 and _bare_noun(academic_word) not in CAMPUS_LIFE | CAMPUS_PEOPLE)
+        ):
+            # «ما فهمت محاضره اليوم» / «مساعده في الاحصاء»: صياغة ناقصة لحاجة دراسية
+            # معروفة الموضوع. تصل للأعضاء؛ وبلا موضوع تبقى في المراجعة
+            result.confidence = max(result.confidence, CFG.CONFIDENCE_ACCEPT_THRESHOLD)
+            result.decision = "accept"
+            result.reasons.append("study_need")
+        elif (
             result.decision == "accept"
             and academic_word in getattr(self, "_expert_words", set())
             and not (self._academic_weights.get(academic_word, 0.0) >= 0.75)
@@ -2712,15 +2759,26 @@ class EnhancedFilter:
                             "capped: rescore_respects_resolution_ceiling"
                         )
 
-        if (
-            result.decision == "accept" and self._frame_on and not asks and not intent_word
-            and not help_match and implicit_match is not None
-            and implicit_match[0].startswith("عندي")
+        if own_task is not None and clean_need and all(is_subject(w) or self._study_term(w) for w in own_task):
+            # «عندي كويز بكره» / «عندي فاينال فيزياء»: مهمة قائمة بلا كلام آخر
+            result.confidence = max(result.confidence, CFG.CONFIDENCE_ACCEPT_THRESHOLD)
+            result.decision = "accept"
+            result.reasons.append("own_task")
+        elif (
+            result.decision == "accept" and self._frame_on and not asks and not help_match
+            and (own_task is not None or not intent_word and implicit_match is not None
+                 and implicit_match[0].startswith("عندي"))
         ):
-            # «عندي بحث بكره الله يعين»: وجود مهمة بلا طلب ولا عجز. القوة من اجتماع
-            # المهمة مع نية البحث عن منفّذ، لا من «عندي بحث» وحدها.
+            # «عندي مشروع مع قروب ثاني»: في الرسالة كلام آخر قد يعني أنها ليست طلباً
             result.decision = "review"
             result.reasons.append("capped: possession_only")
+        elif (
+            result.decision != "ignore" and self._frame_on and own_task is None
+            and (not asks or frame.tags[0] == "agent_skilled" and not frame.need)
+            and self._off_study(frame, cleaned, context_matches, help_match is not None)
+        ):
+            result.decision = "ignore"
+            result.reasons.append("non_study_object")
 
         # ═══ v14.9.0 (F-01): القاعدة الصارمة — عرض تجاري صريح يتجاوز الثقة ═══
         # تُطبّق بعد كل مسارات الرفع (review floor + clause_rescore) حتى لا

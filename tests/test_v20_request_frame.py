@@ -127,11 +127,9 @@ def test_non_requests_ignored(flt, text):
     assert _run(flt, text)["decision"] == "ignore"
 
 
-@pytest.mark.parametrize("text", [
-    "ابي احد يساعدني", "ما فهمت محاضرة اليوم ابد", "مساعده في الاحصاء",
-])
-def test_incomplete_requests_go_to_review(flt, text):
-    assert _run(flt, text)["decision"] == "review"
+def test_request_without_any_topic_goes_to_review(flt):
+    # «ما فهمت محاضرة اليوم» و«مساعده في الاحصاء» تُقبلان منذ v20.3.0 (test_v20_3_study_need.py)
+    assert _run(flt, "ابي احد يساعدني")["decision"] == "review"
 
 
 def test_topic_word_with_its_own_need_still_vetoes(flt):
@@ -305,8 +303,9 @@ def test_not_accepted_v20_1(flt, text):
 
 
 def test_academic_struggle_is_never_dropped(flt):
+    # كانت مراجعة؛ بقرار المالك في v20.3.0 تصل للأعضاء
     r = _run(flt, "مو قادر استوعب درس الكسور")
-    assert r["decision"] == "review" and not r["valid"]
+    assert r["decision"] == "accept" and r["valid"] and "request_class" not in r
 
 
 def test_fully_english_policy_unchanged(flt):
@@ -389,9 +388,8 @@ def test_owner_patterns_are_critical(flt, gate, text):
 @pytest.mark.parametrize("text", [
     # «من يعرف شخص» وحدها، أو مع مهمة غير دراسية
     "من يعرف شخص", "من يعرف شخص يصلح مكيفات؟", "من يعرف احد يسوي كيك؟", "من يعرف شخص ينقل عفش",
-    # «عندي مهمة» وحدها
-    "عندي بحث", "عندي بحث بكره الله يعين", "عندي اختبار الاحد دعواتكم", "عندي واجب ما خلصته",
-    "عندي مشروع تخرج وتعبت منه", "عندي سياره ابي احد يغسلها",
+    # «عندي مهمة» مع دعاء أو كلام آخر (وحدها تُقبل منذ v20.3.0 بلا وسم أولوية قصوى)
+    "عندي بحث بكره الله يعين", "عندي اختبار الاحد دعواتكم", "عندي مشروع تخرج وتعبت منه", "عندي سياره ابي احد يغسلها",
     # مقدّم خدمة
     "عندي شخص يسوي بحوث اللي يبي يكلمني", "اعرف شخص يحل واجبات ممتاز اللي يبيه خاص",
     "نوفر شخص مختص لكل ماده", "من يبي شخص يسوي له بحث؟", "عندك بحث وتبي احد يسويه؟",

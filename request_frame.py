@@ -113,6 +113,7 @@ GOVERNORS: Final = NEED_SELF | WISH | NEGATORS | _s(
 )
 LEARN: Final = _s("كيف شلون كيفيه")
 _HOW: Final = _s("كيف شلون وش ايش شنو شو")
+_SETTLE: Final = _s("ضبط ضبطت ضابط ضابطه راضي راضيه")
 FAILED: Final = _s(
     "فهمت افهم فاهم فاهمه فاهمين عرفت اعرف عارف عارفه قدرت اقدر قادر قادره استطع استوعبت مستوعب ضبط ضبطت ضابط ضابطه لحقت "
     "فهمنا نفهم عرفنا نعرف قدرنا نقدر استوعبنا لحقنا راضي راضيه"
@@ -165,6 +166,8 @@ SELF_VERBS: Final = _s(
 )
 # أفعال ذاتية قد تخفي حاجة («ابي اخلص الواجب بكره»): تخفيض درجة لا رفض
 SELF_SOFT: Final = _s("اخلص اسلم اقدم انجح اتخرج ارفع اجيب اخذ اشوف احضر اعدي اضيف")
+# العجز عنها ليس تعثراً في الدراسة: «ما قدرت احضر المحاضره»
+_LIFE_VERBS: Final = SELF_VERBS - _s("اخلص اسلم اقدم انجح اعدي اسال اعرف")
 OTHER_VERBS_OK: Final = _s("يدرس يعطي يعطيني يعطينا يبي يبغي")
 VOCATIVE: Final = _s("شباب بنات ياشباب يابنات جماعه ياجماعه تكفون تكفي تكفين تكفا فضلكم فضلك")
 # أحداث يُحكى عنها ولا تُطلب
@@ -172,6 +175,32 @@ EVENT: Final = _s(
     "اختبار اختبارات امتحان امتحانات كويز ميد فاينل محاضره محاضرات دوام جدول درجه درجات معدل تخصص "
     "جامعه كليه تخرج ترم اجازه حضور غياب حرمان دكتور دكتوره شعبه"
 )
+# شؤون جامعية لا موضوع يُشرح أو يُحل: «ما فهمت نظام الحضور»، «ابي معدل عالي»
+CAMPUS_LIFE: Final = _s(
+    "دوام جدول درجه درجات معدل تخصص جامعه كليه مدرسه تخرج ترم اجازه حضور غياب حرمان شعبه تسجيل قبول"
+)
+CAMPUS_PEOPLE: Final = _s("دكتور دكتوره استاذ استاذه طالب طالبه طلاب طالبات")
+# أسماء مواد لا يحملها keywords.json مفردةً لأن بعضها كلمات عامة («عربي»، «علوم»).
+# تُعدّ دراسية فقط داخل حاجة أو مهمة: «مساعده في الاحياء»، «عندي اختبار عربي»
+SUBJECT: Final = _s(
+    "احياء علوم عربي فقه توحيد تفسير تجويد قران لغتي نحو بلاغه تسويق ماركتنج ماركتنق حاسب حاسوب جبر "
+    "اجتماعيات وطنيات فلسفه منطق استاتيكا ستاتيكا ديناميكا كالكولس فارما باثولوجي"
+)
+_EXAM: Final = _s("اختبار امتحان كويز كوز ميد ميدتيرم فاينل فاينال اوفرميد")
+# مهمة يُقال «عندي …» عنها
+_OWN_TASK: Final = WORK_ITEM | DELIVERABLE | _EXAM | _s("بريزنتيشن هوموورك اساينمنت مهمه")
+# ما يصاحب المهمة ولا يغيّر معناها: وقت، تحية، صفة، موعد تسليم
+_TASK_NEUTRAL: Final = VOCATIVE | URGENT | POLITE | _s(
+    "غدا اليوم الليله الان السبت الاحد الاثنين الثلاثا الاربعا الخميس الجمعه يوم يومين ايام "
+    "نفس اسبوع الاسبوع هالاسبوع اسبوعين الشهر الجاي الجايه القادم القادمه هذا هذي بعد قبل ساعه ساعتين الساعه الصبح "
+    "العصر الظهر المغرب الليل نهايه اول اخر موعد موعده تسليم التسليم تسليمه ديدلاين لازم اسلمه اسلمها ينتهي "
+    "صعب صعبه كبير كبيره طويل طويله كثير كثيره مهم مهمه نهاي نهاييه جامعي جامعيه واحد ثاني تخرج ماده مقرر تدريب تعاوني صيفي ميداني "
+    "في من ب ل علي السلام سلام عليكم ورحمه وبركاته مرحبا هلا اهلا صباح مسا الخير يا"
+)
+# أُنجزت أو سيفعلها بنفسه أو يطلب الدعاء: لا يبحث عن أحد
+_DONE: Final = _s("خلصت سلمت حليت انهيت كملت سويت كتبت بديت")
+_BY_MYSELF: Final = _s("بروح بخلص بذاكر بدرس بنفسي ادعوا ادعو ادعولي ادعي دعواتكم دعواتك دعاكم الدعا يارب رب")
+_BLESSING: Final = _s("يعين ييسر يوفق يسهل")
 CONTACT: Final = _s(
     "تواصل تواصلوا يتواصل خاص الخاص للخاص بالخاص خاصي راسلني راسلوني يراسلني يكلمني كلمني كلموني يجيني "
     "يجي يرسل يرسلي يرسلني واتس واتساب للتواصل"
@@ -266,6 +295,10 @@ def _noun(tok: str) -> str:
     return tok
 
 
+def is_subject(tok: str) -> bool:
+    return _noun(tok) in SUBJECT or tok[:1] == "ب" and tok[1:] in SUBJECT
+
+
 def _is_task(toks: List[str], k: int) -> bool:
     """هل الكلمة k عمل/مادة دراسية، بنفسها أو بما يجاورها؟"""
     t = _noun(toks[k])
@@ -314,11 +347,25 @@ class Frame:
     stuck: bool = False               # عجز («ما فهمت»، «كيف احل»): النافي دليل عليه لا ضده
     explicit: bool = False            # فعل لا يحتمل غير الدراسة («يترجم ملف»)
     seeks_agent: bool = False         # يبحث عن منفّذ («ابي احد»، «من يعرف شخص»، «احتاج مختص»)
+    study_need: bool = False          # تعثّر أو «مساعده في …»: يكفيه اسم دراسي ليكون طلباً
+    own_task: Optional[Tuple[str, ...]] = None   # «عندي كويز …»: ما بقي في الرسالة بلا تفسير
     serves: bool = False              # المطلوب فعل خدمة («يشرح لنا») لا شخص («دكتور»)
     tags: List[str] = field(default_factory=list)
 
 
 _EMPTY: Final = Frame()
+_PARTIAL_TAGS: Final = frozenset({"grasp", "need_help", "fragment", "learn", "price_ask", "kin_struggles"})
+_PLURAL_WORK: Final = _s("واجبات بحوث ابحاث تقارير مشاريع تكاليف عروض رسايل ملخصات")
+_OPEN_HEAD: Final = (
+    STUDY_NOUN | MATERIAL | RESOURCE | DELIVERABLE | _OWN_TASK | _VAGUE_TASK | _OPEN_TASK | PROVIDER_BASE
+    | CAMPUS_PEOPLE | INDEF
+)
+_OPEN_TASKS: Final = _OPEN_HEAD - INDEF
+_AUDIENCE: Final = _s("طلاب طالبات للطلاب للطالبات جميع لجميع")
+# كلمات لا تسمّي مطلوباً: «محتاج احد ضروري» بلا موضوع، بخلاف «محتاجه عبايه»
+_FUNCTION: Final = NEED_SELF | WISH | INDEF | ABILITY | VOCATIVE | POLITE | URGENT | _FILLER | THANKS | EXIST | HELP_NOUN | _s(
+    "من يا هنا موجود الله معي معاي تكرما رجا فضلا خاص ساعدني يساعدني تساعدني يفيدني"
+)
 
 
 class RequestFrameAnalyzer:
@@ -450,6 +497,8 @@ class RequestFrameAnalyzer:
                     wish = True
                 elif b in VOCATIVE:
                     voc = True
+                if b in FAILED and i and _bare(tk[i - 1]) in NEGATORS and nx in _LIFE_VERBS:
+                    self_act = 2                   # «ما قدرت احضر/اسجل»: ليس تعثراً في الدراسة
                 if (b in NEED_SELF or b in WISH) and nx in SELF_VERBS:
                     self_act = max(self_act, 1 if nx in SELF_SOFT else 2)
                 if t in ("اعرف", "يعرف", "تعرفون", "تعرفين", "يدري") and nx in WH or (
@@ -496,6 +545,11 @@ class RequestFrameAnalyzer:
             best_req.later_clause = req_clause > 0
             best_req.stuck = best_req.tags[0] in ("failed", "learn")
             best_req.study = study or (best_req.stuck and material)   # «ما فهمنا طريقه الحل»
+            if best_req.strength == 1 and best_req.tags[-1] in _PARTIAL_TAGS and any(
+                    is_subject(t) for tk, _ in clauses for t in tk):
+                best_req.study = True              # «مساعده في الاحياء»
+            best_req.study_need = best_req.strength == 1 and best_req.tags[-1] in _PARTIAL_TAGS and not (
+                self._advertises(clauses) or self._understood(clauses))
             best_req.serves = best_req.tags[0] in _SERVICE_TAGS
             best_req.seeks_agent = best_req.strength >= 2 and best_req.tags[0] in _AGENT_TAGS
             best_req.survives_negation = (
@@ -507,12 +561,17 @@ class RequestFrameAnalyzer:
             return Frame(role="self", strength=self_act, tags=["self_action"], need=need)
         if info and not material:
             return Frame(role="info", strength=info, tags=["info_question"], need=need)
+        task = None if need or question or info else self._own_task(clauses)
+        if task is not None and task.role == "chatter":
+            return task                            # «عندي واجب بروح احله» ليس عرضاً ولا طلباً
         if offer:
             return Frame(role="offer", strength=1, tags=[offer_tag], need=need)
         if medical:
             return Frame(role="other", strength=2, tags=["medical"], need=need)
         if other:
             return Frame(role="other", strength=1, tags=["other_errand"], need=need)
+        if task is not None:
+            return task
         if not need and not question and (
             clauses[0][0][0] == "خلاص" or any(t in THANKS for t in clauses[-1][0])
         ):   # «خلاص احد ساعدني في البحث»، «وحده ساعدتني مشكورين»
@@ -522,6 +581,93 @@ class RequestFrameAnalyzer:
         if (wish or voc) and event and not need and not resource:
             return Frame(role="chatter", strength=1, tags=["wish_or_vocative"], need=False)
         return Frame(need=need) if need else _EMPTY
+
+    # ── احتياج دراسي ناقص الصياغة ─────────────────────────────────────────
+    def _own_task(self, clauses: List[Tuple[List[str], List[int]]]) -> Optional[Frame]:
+        """«عندي كويز بكره»: مهمة على المتكلم. يعيد الكلمات التي لا يفسرها وقت أو
+        موعد أو موضوع («مع قروب»، «ونعسانه») ليحكم عليها المحرك، ويعيد chatter
+        إن أُنجزت المهمة أو سيؤديها بنفسه أو طلب الدعاء فقط."""
+        pos, left, settled = -1, [], False
+        for tk, ps in clauses:
+            i, n, topic = 0, len(tk), 0
+            while i < n:
+                t, b = tk[i], _bare(tk[i])
+                nx = _bare(tk[i + 1]) if i + 1 < n else ""
+                if b == "عندي" and pos < 0:
+                    k = next((k for k in range(i + 1, min(n, i + 4)) if self._task_noun(tk[k])), -1)
+                    if k > 0 and all(tk[m] in _TASK_NEUTRAL for m in range(i + 1, k)):
+                        pos, i = ps[i], k + 1
+                        continue
+                done = next((d for d in _DONE if b.startswith(d) and b[len(d):] in ("", "ه", "ها", "هم")), None)
+                if b in NEGATORS and any(nx.startswith(d) for d in _DONE):
+                    i += 2                          # «ولا سويت شي»، «ما خلصته»: المهمة باقية
+                    continue
+                # «خلصت المشروع لكن عندي اختبار»: المنجز قبل «عندي» عمل آخر
+                if done and pos >= 0 or b in _BY_MYSELF or nx in _BLESSING or self._will_do(b):
+                    settled = True
+                elif done or b == "عن":
+                    topic = 5
+                elif topic and b not in NEGATORS and b not in FOUND:
+                    topic -= 1
+                elif not (t in _TASK_NEUTRAL or b in _TASK_NEUTRAL or t[:1] == "ب" and t[1:] in _TASK_NEUTRAL or t.isdigit() or t == "شي" or self._task_noun(t)):
+                    left.append(t)
+                i += 1
+        if pos < 0:
+            return None
+        if settled:
+            return Frame(role="chatter", strength=2, tags=["settled_task"])
+        return Frame(trigger="عندي", pos=pos, end=pos + 4, tags=["own_task"], own_task=tuple(left))
+
+    @staticmethod
+    def _task_noun(tok: str) -> bool:
+        t = _noun(tok)
+        return t in _OWN_TASK or (t.endswith(("ين", "ات")) and t[:-2] in _OWN_TASK)
+
+    def _will_do(self, tok: str) -> bool:
+        """«بسويه/بحله/بكتبها»: سيفعله المتكلم بنفسه."""
+        return tok[:1] == "ب" and tok.endswith(("ه", "ها")) and any(
+            tok[1:1 + n] in self._stems and tok[1 + n:] in ("ه", "ها") for n in self._stem_lens)
+
+    @staticmethod
+    def _advertises(clauses: List[Tuple[List[str], List[int]]]) -> bool:
+        """«مساعده الطلاب في الواجبات والبحوث»: عنوان خدمة لا حاجة طالب."""
+        words = [_noun(_bare(t)) for tk, _ in clauses for t in tk]
+        return sum(w in _PLURAL_WORK for w in words) >= 2 or any(w in _AUDIENCE for w in words)
+
+    @staticmethod
+    def _understood(clauses: List[Tuple[List[str], List[int]]]) -> bool:
+        """«ما فهمت الدرس بعدين فهمته»."""
+        return any(t[:4] == "فهمت" and t[4:] in ("ه", "ها") and not (i and _bare(tk[i - 1]) in NEGATORS)
+                   for tk, _ in clauses for i, t in enumerate(tk))
+
+    def names_nothing(self, text: str) -> bool:
+        """هل الرسالة بلا مطلوب مسمّى («محتاج احد ضروري») أو بمطلوب مبهم («عندي طلب صغير»)؟"""
+        words = [_bare(t) for t in _TOKEN_RE.findall(text) if t not in _PUNCT]
+        return all(w in _FUNCTION for w in words) or any(_noun(w) in _OPEN_TASKS for w in words)
+
+    @staticmethod
+    def wanted(text: str) -> Tuple[str, int, str]:
+        """رأس المطلوب وموضعه وما بعده: «ابغى قهوه قبل المحاضره» و«من يعرف مشغل حلو»
+        ⇒ «قهوه» و«مشغل». فارغ إن لم تُسمِّ الرسالة مطلوباً بعد حاجة أو «يعرف»."""
+        toks = [(m.group(0), m.start()) for m in _TOKEN_RE.finditer(text)]
+        bare = [_bare(t) for t, _ in toks]
+        for i, b in enumerate(bare):
+            if b in NEED_SELF or b in WISH or b in ("تعرفون", "تعرفين") or (
+                b in ("يعرف", "تعرف", "عنده") and i and (bare[i - 1] in INDEF or bare[i - 1] == "من")
+            ):
+                j = i + 1
+                while j < len(bare) and (bare[j] in _FILLER or bare[j] in NEED_SELF):   # «ابي اطلب عشاء»
+                    j += 1
+                if j < len(bare) and bare[j] not in _PUNCT:
+                    return bare[j], toks[j][1], bare[j + 1] if j + 1 < len(bare) else ""
+                break
+        return "", -1, ""
+
+    @staticmethod
+    def may_be_study(head: str) -> bool:
+        """رأس لا يُحكم عليه بأنه غير دراسي: منفّذ أو شخص أو مادة أو مهمة مبهمة («ابي حل»)."""
+        h = _noun(head)
+        return not h or head in _FUNCTION or h in _OPEN_HEAD
 
     # ── الطلب ────────────────────────────────────────────────────────────
     def _benefit(self, tk: List[str], i: int, ben: str) -> str:
@@ -565,7 +711,7 @@ class RequestFrameAnalyzer:
             nonlocal best
             if best is None or strength > best.strength:
                 best = Frame(strength=strength, trigger=tk[j], pos=ps[i], end=ps[j] + len(tk[j]),
-                             self_benefit=self_ben, inherent=stem in INHERENT_STEMS, tags=[tag],
+                             self_benefit=self_ben, inherent=stem in INHERENT_STEMS, tags=tag.split("+"),
                              explicit=stem in EXPLICIT_STEMS,
                              names_provider=self._is_provider(bare[j]) and bare[j] not in _ANY_FIELD)
 
@@ -716,18 +862,23 @@ class RequestFrameAnalyzer:
         for i, t in enumerate(bare):
             nx = bare[i + 1] if i + 1 < n else ""
             if t in NEGATORS and nx in FAILED:
-                if i + 2 >= n or bare[i + 2] not in _WHEN_WHERE:   # «ما عرفنا متى الاختبار»: معلومة
-                    put(1, i, i + 1, "failed")
+                obj = bare[i + 2] if i + 2 < n else ""
+                if obj in _LIFE_VERBS:
+                    continue
+                if obj not in _WHEN_WHERE:                          # «ما عرفنا متى الاختبار»: معلومة
+                    put(1, i, i + 1, "failed+grasp" if self._grasp(tk, bare, i + 1) else "failed")
             elif t in NEGATORS and i + 2 < n and (
                 nx in FOUND and _noun(bare[i + 2]) in MATERIAL                   # «ما لقيت حل»
                 or nx == "ادري" and i + 3 < n and bare[i + 2] in _HOW and (      # «مدري كيف ابدا»
                     bare[i + 3] == "ابدا" or (self._verb(tk[i + 3]) or (0,))[0] == 1)
             ):
-                put(1, i, i + 2, "failed")
+                # «ما لقيت حل» وحدها لا تسمّي موضوعاً؛ «ما لقيت حل للواجب» تسمّيه
+                named = nx not in FOUND or any(_noun(b) in STUDY_NOUN for b in bare[i + 3:])
+                put(1, i, i + 2, "failed+grasp" if named else "failed")
             elif t in NEGATORS and nx == "عندي" and i + 2 < n and bare[i + 2] in _LACK:
-                put(1, i, i + 2, "failed")             # «ما عندي وقت اسوي العرض»
+                put(1, i, i + 2, "failed+grasp")       # «ما عندي وقت اسوي العرض»
             elif t in STRUGGLE and nx and not (i and (bare[i - 1] in REL or bare[i - 1] in UNIVERSAL)):
-                put(1, i, i, "failed")
+                put(1, i, i, "failed+grasp")
             elif t in LEARN:
                 # «ما ادري كيف احل»: النافي جزء من العجز نفسه
                 v = self._verb(tk[i + 1]) if nx else None
@@ -752,13 +903,24 @@ class RequestFrameAnalyzer:
             if bare[0] in RESOURCE and (question or any(b in URGENT or b in INDEF for b in bare[1:])):
                 # «تلخيص الفصل الاول ضروري»: الاستعجال في آخر الشظية حاجةٌ لا خبر
                 put(2 if n > 2 and bare[-1] in URGENT else 1, 0, 0, "fragment")
-            if bare[0] in HELP_NOUN and n >= 2 and (bare[1] == "في" or tk[1][:1] == "ب"):
+            if bare[0] in HELP_NOUN and n >= 2 and (
+                bare[1] == "في" or tk[1][:1] == "ب" or any(_noun(b) in STUDY_NOUN for b in bare[1:4])
+            ):
                 put(1, 0, 0, "fragment")
             elif bare[0] in self._providers and (
                 any(b in URGENT or b in POLITE for b in bare) or (question and n <= 3)
             ):
                 put(2, 0, 0, "fragment")
         return best
+
+    def _grasp(self, tk: List[str], bare: List[str], j: int) -> bool:
+        """هل العجز عن الفهم أو عن أداء العمل نفسه؟ «ما فهمت الدرس»، «ما قدرت احل»."""
+        obj = bare[j + 1] if j + 1 < len(bare) else ""
+        if bare[j] in _COMPREHEND:
+            return obj not in WH
+        v = self._verb(tk[j + 1]) if obj else None
+        return bool(v and v[0] == 1) or obj in ("استوعب", "افهم") or (
+            bare[j] in _SETTLE and any(_noun(b) in STUDY_NOUN or b in MATERIAL for b in bare[j + 1:j + 4]))
 
     @staticmethod
     def _generic_service(bare: List[str], i: int, needed: bool, prior_study: bool) -> Optional[int]:
